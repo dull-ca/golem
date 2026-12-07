@@ -1112,6 +1112,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "scroll-format",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",
