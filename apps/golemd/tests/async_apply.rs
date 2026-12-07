@@ -147,6 +147,7 @@ fn manifest_bytes() -> Vec<u8> {
         name: "h1".into(),
         policy: None,
         notifies: vec![],
+        poll_secs: None,
         contents: Contents::Glyphs(vec![Glyph::AptPackage {
             name: "nginx".into(),
         }]),

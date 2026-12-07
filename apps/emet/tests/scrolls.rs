@@ -30,6 +30,7 @@ main =
             name: "web".into(),
             policy: None,
             notifies: vec![],
+            poll_secs: None,
             contents: Contents::Glyphs(vec![
                 Glyph::AptPackage {
                     name: "nginx".into()
@@ -46,6 +47,7 @@ main =
             name: "db".into(),
             policy: None,
             notifies: vec![],
+            poll_secs: None,
             contents: Contents::Glyphs(vec![Glyph::AptPackage {
                 name: "postgresql".into()
             }]),

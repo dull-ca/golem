@@ -2793,6 +2793,7 @@ fn leaf_as_scroll(unit: &LeafUnit<'_>) -> Scroll {
         name: unit.path.last().cloned().unwrap_or_default(),
         policy: None,
         notifies: unit.notifies.clone(),
+        poll_secs: unit.poll_secs,
         contents: Contents::Glyphs(unit.glyphs.to_vec()),
     }
 }
@@ -3107,6 +3108,7 @@ fn empty_scroll(host: &str) -> Scroll {
         name: host.to_string(),
         policy: None,
         notifies: vec![],
+        poll_secs: None,
         contents: scroll_format::Contents::Glyphs(vec![]),
     }
 }

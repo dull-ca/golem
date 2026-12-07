@@ -276,6 +276,7 @@ fn eval(env: &Env, e: &Spanned<Expr>, depth: &mut u64) -> Result<Value, EvalErro
             name: name_expr,
             policy,
             notifies,
+            poll,
             contents,
         } => {
             let name = as_identifier(eval(env, name_expr, depth)?, "name", &name_expr.1)?;
@@ -287,6 +288,10 @@ fn eval(env: &Env, e: &Spanned<Expr>, depth: &mut u64) -> Result<Value, EvalErro
             let notifies = match notifies {
                 Some(n) => as_identifiers(eval(env, n, depth)?, "notifies", &n.1)?,
                 None => Vec::new(),
+            };
+            let poll_secs = match poll {
+                Some(p) => Some(as_poll_secs(as_int(eval(env, p, depth)?), &p.1)?),
+                None => None,
             };
             let contents = match contents {
                 ContentsExpr::Glyphs(glyphs) => {
@@ -300,6 +305,7 @@ fn eval(env: &Env, e: &Spanned<Expr>, depth: &mut u64) -> Result<Value, EvalErro
                 name,
                 policy,
                 notifies,
+                poll_secs,
                 contents,
             })
         }
@@ -436,6 +442,21 @@ fn reject_invalid_scroll_name(name: &str, span: &Span) -> Result<(), EvalError> 
         });
     }
     Ok(())
+}
+
+const MIN_POLL_SECS: i64 = 60;
+
+fn as_poll_secs(seconds: i64, span: &Span) -> Result<u64, EvalError> {
+    if seconds < MIN_POLL_SECS {
+        return Err(EvalError {
+            msg: format!(
+                "`poll = {seconds}` is too frequent — golem polls a scroll at most once a minute, \
+                 so `poll` must be at least {MIN_POLL_SECS} seconds"
+            ),
+            span: span.clone(),
+        });
+    }
+    Ok(seconds as u64)
 }
 
 fn match_pattern(pat: &Pattern, value: &Value, bindings: &mut Vec<(String, Value)>) -> bool {

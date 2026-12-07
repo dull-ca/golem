@@ -200,6 +200,7 @@ pub enum Expr {
         name: Box<Spanned<Expr>>,
         policy: Option<Box<Spanned<Expr>>>,
         notifies: Option<Box<Spanned<Expr>>>,
+        poll: Option<Box<Spanned<Expr>>>,
         contents: ContentsExpr,
     },
     /// The braceless policy shorthand `rollback` / `keep` — an `on_exhaust`

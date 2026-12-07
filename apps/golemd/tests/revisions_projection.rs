@@ -42,6 +42,7 @@ fn manifest(glyphs: Vec<Glyph>) -> Vec<u8> {
             name: "h1".into(),
             policy: None,
             notifies: vec![],
+            poll_secs: None,
             contents: scroll_format::Contents::Glyphs(glyphs),
         }],
         "test",

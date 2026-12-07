@@ -55,6 +55,7 @@ fn a_secret_bearing_glyph_round_trips_through_a_manifest() {
             name: "app".to_string(),
             policy: None,
             notifies: vec![],
+            poll_secs: None,
             contents: Contents::Glyphs(vec![
                 file_with(sealed(&[1, 2, 3])),
                 Glyph::LineInFile {
@@ -181,6 +182,7 @@ fn a_secret_bearing_manifest_decodes_and_reports_the_current_format_version() {
             name: "app".to_string(),
             policy: None,
             notifies: vec![],
+            poll_secs: None,
             contents: Contents::Glyphs(vec![file_with(sealed(&[9, 9]))]),
         }],
         "0.1.0",
@@ -297,6 +299,7 @@ fn manifest_of(glyph: Glyph) -> Manifest {
             name: "app".to_string(),
             policy: None,
             notifies: vec![],
+            poll_secs: None,
             contents: Contents::Glyphs(vec![glyph]),
         }],
         "0.1.0",

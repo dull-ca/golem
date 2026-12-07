@@ -264,3 +264,32 @@ main = [ scroll { name = "web", notifies = units, glyphs = [ aptPackage { name =
         vec!["nginx.service", "telegraf.service"]
     );
 }
+
+#[test]
+fn poll_lowers_to_seconds_on_the_scroll() {
+    let src = r#"main = [ scroll { name = "web", poll = 3600, glyphs = [ aptPackage { name = "one" } ] } ]"#;
+    assert_eq!(scrolls(src)[0].poll_secs, Some(3600));
+}
+
+#[test]
+fn poll_absent_is_none() {
+    let src = r#"main = [ scroll { name = "web", glyphs = [ aptPackage { name = "one" } ] } ]"#;
+    assert_eq!(scrolls(src)[0].poll_secs, None);
+}
+
+#[test]
+fn poll_below_60_is_a_compile_error() {
+    let src = r#"main = [ scroll { name = "web", poll = 59, glyphs = [ aptPackage { name = "one" } ] } ]"#;
+    let e = err(src);
+    assert_eq!(e.phase, Phase::Analyze);
+    assert!(e.msg.contains("59"), "got: {}", e.msg);
+    assert!(e.msg.contains("60"), "got: {}", e.msg);
+}
+
+#[test]
+fn poll_must_be_an_int() {
+    let src = r#"main = [ scroll { name = "web", poll = "hourly", glyphs = [ aptPackage { name = "one" } ] } ]"#;
+    let e = err(src);
+    assert_eq!(e.phase, Phase::Type);
+    assert!(e.msg.contains("`poll`"), "got: {}", e.msg);
+}

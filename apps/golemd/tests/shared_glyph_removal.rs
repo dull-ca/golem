@@ -204,6 +204,7 @@ fn ingress_unit(name: &str) -> Scroll {
         name: name.into(),
         policy: None,
         notifies: vec!["golem-nftables.service".into()],
+        poll_secs: None,
         contents: Contents::Glyphs(glyphs),
     }
 }
@@ -214,6 +215,7 @@ fn two_unit_manifest() -> Vec<u8> {
             name: "scaly".into(),
             policy: None,
             notifies: vec![],
+            poll_secs: None,
             contents: Contents::Groups(vec![
                 ingress_unit("alpha.example"),
                 ingress_unit("bravo.example"),
@@ -229,6 +231,7 @@ fn empty_manifest() -> Vec<u8> {
             name: "scaly".into(),
             policy: None,
             notifies: vec![],
+            poll_secs: None,
             contents: Contents::Glyphs(vec![]),
         }],
         "test",

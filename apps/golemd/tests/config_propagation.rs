@@ -115,6 +115,7 @@ fn notifying_manifest(glyphs: Vec<Glyph>, notifies: &[&str]) -> Vec<u8> {
             name: "h1".into(),
             policy: None,
             notifies: notifies.iter().map(|u| u.to_string()).collect(),
+            poll_secs: None,
             contents: scroll_format::Contents::Glyphs(glyphs),
         }],
         "test",

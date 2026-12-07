@@ -19,6 +19,7 @@ fn manifest_bytes() -> Vec<u8> {
         name: "h1".into(),
         policy: None,
         notifies: vec![],
+        poll_secs: None,
         contents: Contents::Glyphs(vec![apt("ok")]),
     };
     scroll_format::to_bytes(&Manifest::from_scrolls(vec![host], "test"))

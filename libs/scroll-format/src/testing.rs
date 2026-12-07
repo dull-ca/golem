@@ -104,6 +104,7 @@ pub fn leaf(name: &str, glyphs: Vec<Glyph>) -> Scroll {
         name: name.into(),
         policy: None,
         notifies: vec![],
+        poll_secs: None,
         contents: Contents::Glyphs(glyphs),
     }
 }
@@ -113,6 +114,7 @@ pub fn branch(name: &str, children: Vec<Scroll>) -> Scroll {
         name: name.into(),
         policy: None,
         notifies: vec![],
+        poll_secs: None,
         contents: Contents::Groups(children),
     }
 }

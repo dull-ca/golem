@@ -22,6 +22,7 @@ fn scroll_of(host: &str) -> Scroll {
         name: host.to_string(),
         policy: None,
         notifies: vec![],
+        poll_secs: None,
         contents: Contents::Glyphs(vec![Glyph::AptPackage {
             name: format!("{host}-pkg"),
         }]),
@@ -134,6 +135,7 @@ fn sealed_scroll(host: &str) -> Scroll {
         name: host.to_string(),
         policy: None,
         notifies: vec![],
+        poll_secs: None,
         contents: Contents::Glyphs(vec![Glyph::Filesystem {
             path: "/etc/app/creds.conf".into(),
             entry: Entry::File {

@@ -308,6 +308,7 @@ pub struct Scroll {
     /// whole reason it sits here: rewiring a notification must not perturb a
     /// glyph's content id and force a spurious re-write (ADR 0036).
     pub notifies: Vec<String>,
+    pub poll_secs: Option<u64>,
     pub contents: Contents,
 }
 
@@ -377,6 +378,7 @@ pub struct LeafUnit<'a> {
     pub glyphs: &'a [Glyph],
     pub policy_chain: Vec<&'a Policy>,
     pub notifies: Vec<String>,
+    pub poll_secs: Option<u64>,
 }
 
 /// Union `added` into `accumulated`, append-if-absent so the result keeps
@@ -437,7 +439,13 @@ impl Scroll {
     /// the effective policy nearest-wins over each unit's chain.
     pub fn leaf_units(&self) -> Vec<LeafUnit<'_>> {
         let mut out = Vec::new();
-        self.collect_leaves(&mut Vec::new(), &mut Vec::new(), &mut Vec::new(), &mut out);
+        self.collect_leaves(
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            None,
+            &mut out,
+        );
         out
     }
 
@@ -446,8 +454,10 @@ impl Scroll {
         path: &mut Vec<String>,
         policy_chain: &mut Vec<&'a Policy>,
         notifies: &mut Vec<String>,
+        inherited_poll_secs: Option<u64>,
         out: &mut Vec<LeafUnit<'a>>,
     ) {
+        let poll_secs = self.poll_secs.or(inherited_poll_secs);
         path.push(self.name.clone());
         if let Some(p) = &self.policy {
             policy_chain.push(p);
@@ -459,10 +469,11 @@ impl Scroll {
                 glyphs: g,
                 policy_chain: policy_chain.clone(),
                 notifies: notifies.clone(),
+                poll_secs,
             }),
             Contents::Groups(children) => {
                 for child in children {
-                    child.collect_leaves(path, policy_chain, notifies, out);
+                    child.collect_leaves(path, policy_chain, notifies, poll_secs, out);
                 }
             }
         }
@@ -624,6 +635,17 @@ mod tests {
     }
 
     #[test]
+    fn leaf_inherits_the_nearest_poll() {
+        let mut fast = leaf("fast", vec![apt("nginx")]);
+        fast.poll_secs = Some(120);
+        let mut service = branch("service", vec![fast, leaf("inherits", vec![apt("htop")])]);
+        service.poll_secs = Some(3600);
+        let host = branch("host", vec![service, leaf("unpolled", vec![apt("curl")])]);
+        let polls: Vec<Option<u64>> = host.leaf_units().iter().map(|u| u.poll_secs).collect();
+        assert_eq!(polls, vec![Some(120), Some(3600), None]);
+    }
+
+    #[test]
     fn policy_chain_is_root_to_leaf() {
         let child = Scroll {
             name: "client-2".to_string(),
@@ -632,6 +654,7 @@ mod tests {
                 ..Policy::default()
             }),
             notifies: vec![],
+            poll_secs: None,
             contents: Contents::Glyphs(vec![apt("stockfish")]),
         };
         let host = Scroll {
@@ -641,6 +664,7 @@ mod tests {
                 ..Policy::default()
             }),
             notifies: vec![],
+            poll_secs: None,
             contents: Contents::Groups(vec![child]),
         };
         let units = host.leaf_units();

@@ -90,14 +90,12 @@ fn free_vars_expr(
             name,
             policy,
             notifies,
+            poll,
             contents,
         } => {
             free_vars_expr(name, bound, names, refs);
-            if let Some(p) = policy {
-                free_vars_expr(p, bound, names, refs);
-            }
-            if let Some(n) = notifies {
-                free_vars_expr(n, bound, names, refs);
+            for optional in [policy, notifies, poll].into_iter().flatten() {
+                free_vars_expr(optional, bound, names, refs);
             }
             match contents {
                 ContentsExpr::Glyphs(glyphs) => free_vars_expr(glyphs, bound, names, refs),
