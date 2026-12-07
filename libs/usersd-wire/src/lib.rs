@@ -76,6 +76,12 @@ pub trait UsersdClient: Send + Sync {
     fn call(&self, request: &Request) -> Result<Response, ClientError>;
 }
 
+impl<C: UsersdClient + ?Sized> UsersdClient for std::sync::Arc<C> {
+    fn call(&self, request: &Request) -> Result<Response, ClientError> {
+        (**self).call(request)
+    }
+}
+
 pub fn declaration_file_name(kind: AccountKind, name: &str) -> String {
     let prefix = match kind {
         AccountKind::User => "user",

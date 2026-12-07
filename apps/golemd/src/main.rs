@@ -20,7 +20,7 @@ use std::time::Instant;
 use tokio::net::TcpListener;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
-use usersd_wire::{SocketClient, SOCKET_PATH};
+use usersd_wire::{SocketClient, DECLARATION_DIR, SOCKET_PATH};
 
 /// Which reconciler enacts glyphs. `Fake` is the default: it records intent
 /// without touching the host, so golemd is safe to run anywhere by default;
@@ -128,11 +128,18 @@ async fn main() -> Result<()> {
     let push_keyring = load_keyring(key_file)?;
     let (reconciler, tags, ids): (Box<dyn Reconciler>, Box<dyn TagLister>, Box<dyn AccountIds>) =
         match cli.reconciler {
-            ReconcilerKind::Host => (
-                Box::new(HostReconciler::system().with_keyring(keyring)),
-                Box::new(SkopeoTags::new(SystemCommandRunner)),
-                Box::new(UsersdIds::new(SocketClient::new(SOCKET_PATH))),
-            ),
+            ReconcilerKind::Host => {
+                let usersd = Arc::new(SocketClient::new(SOCKET_PATH));
+                (
+                    Box::new(
+                        HostReconciler::system()
+                            .with_keyring(keyring)
+                            .with_usersd(usersd.clone(), DECLARATION_DIR),
+                    ),
+                    Box::new(SkopeoTags::new(SystemCommandRunner)),
+                    Box::new(UsersdIds::new(usersd)),
+                )
+            }
             ReconcilerKind::Fake => (
                 Box::new(FakeReconciler::new().with_keyring(keyring)),
                 Box::new(NoRegistry::because("no registry in fake mode")),

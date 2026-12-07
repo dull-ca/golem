@@ -34,4 +34,5 @@ pub mod report;
 pub mod secrets;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+pub mod user_declarations;
 pub mod wal;

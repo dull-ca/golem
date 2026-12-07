@@ -54,6 +54,8 @@ use crate::journal::{GlyphOp, Inverse, Outcome};
 use crate::observe::{Observation, Observations, Unknowable};
 use crate::reconciler::{EnactError, EnactResult, PrepareOutcome, Reconciler};
 use crate::secrets::Keyring;
+use crate::user_declarations::UserDeclarations;
+use usersd_wire::{DeclarationResult, UsersdClient};
 
 /// Enacts the four glyph kinds on a real host, driving apt and systemd through a
 /// [`CommandRunner`] `R` (the `system()` constructor uses the real one; tests
@@ -88,6 +90,7 @@ pub struct HostReconciler<R: CommandRunner> {
     daemon_reload: std::sync::Mutex<()>,
     line_locks:
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
+    declarations: Option<UserDeclarations>,
 }
 
 impl HostReconciler<SystemCommandRunner> {
@@ -104,12 +107,97 @@ impl<R: CommandRunner> HostReconciler<R> {
             apt: std::sync::Mutex::new(()),
             daemon_reload: std::sync::Mutex::new(()),
             line_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
+            declarations: None,
         }
     }
 
     pub fn with_keyring(mut self, keyring: Keyring) -> Self {
         self.keyring = keyring;
         self
+    }
+
+    pub fn with_usersd(
+        mut self,
+        client: std::sync::Arc<dyn UsersdClient>,
+        declaration_dir: impl Into<PathBuf>,
+    ) -> Self {
+        self.declarations = Some(UserDeclarations::new(client, declaration_dir));
+        self
+    }
+
+    fn prepare_apt_batch(&self, ops: &[GlyphOp]) -> std::collections::HashSet<String> {
+        let names = apt_install_names(ops);
+        if names.is_empty() {
+            return std::collections::HashSet::new();
+        }
+        let absent_before: Vec<String> = names
+            .iter()
+            .filter(|n| !self.apt_installed(n).unwrap_or(false))
+            .cloned()
+            .collect();
+        if let Err(e) = self.batch_install(&names) {
+            warn!(
+                error = %format!("{e:?}"),
+                "batch install (and its per-glyph fallback) reported a failure; \
+                 per-unit enact will classify the still-unresolved packages"
+            );
+        }
+        let mut batch_installed = std::collections::HashSet::new();
+        for name in absent_before {
+            if self.apt_installed(&name).unwrap_or(false) {
+                batch_installed.insert(name);
+            }
+        }
+        batch_installed
+    }
+
+    fn prepare_declarations(
+        &self,
+        ops: &[GlyphOp],
+    ) -> (
+        std::collections::BTreeMap<String, Inverse>,
+        std::collections::BTreeMap<String, DeclarationResult>,
+    ) {
+        let mut written = std::collections::BTreeMap::new();
+        let Some(declarations) = &self.declarations else {
+            return (written, std::collections::BTreeMap::new());
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut paths: Vec<String> = Vec::new();
+        for op in ops {
+            let Some(path) = declarations.declared_path(op.glyph()) else {
+                continue;
+            };
+            if !seen.insert(path.to_string()) {
+                continue;
+            }
+            match op {
+                GlyphOp::Noop { .. } => paths.push(path.to_string()),
+                GlyphOp::Install { cid, glyph }
+                | GlyphOp::Replace {
+                    new_cid: cid,
+                    glyph,
+                    ..
+                } => match self.apply(glyph, *cid) {
+                    Ok(outcome) => {
+                        paths.push(path.to_string());
+                        if outcome.changed {
+                            written.insert(path.to_string(), outcome.inverse);
+                        }
+                    }
+                    Err(e) => warn!(
+                        %path,
+                        error = %e.reason(),
+                        "writing a user declaration failed; its unit will classify the failure"
+                    ),
+                },
+                GlyphOp::Remove { .. } => {}
+            }
+        }
+        if paths.is_empty() {
+            return (written, std::collections::BTreeMap::new());
+        }
+        (written, declarations.sync(&paths))
     }
 
     /// Install `names` in one `apt-get install` invocation, falling back to a
@@ -673,29 +761,13 @@ impl<R: CommandRunner> Reconciler for HostReconciler<R> {
     /// the set, and its later per-unit `apply_apt` classifies the failure and
     /// retries the ordinary way.
     fn prepare(&self, ops: &[GlyphOp]) -> EnactResult<PrepareOutcome> {
-        let names = apt_install_names(ops);
-        if names.is_empty() {
-            return Ok(PrepareOutcome::default());
-        }
-        let absent_before: Vec<String> = names
-            .iter()
-            .filter(|n| !self.apt_installed(n).unwrap_or(false))
-            .cloned()
-            .collect();
-        if let Err(e) = self.batch_install(&names) {
-            warn!(
-                error = %format!("{e:?}"),
-                "batch install (and its per-glyph fallback) reported a failure; \
-                 per-unit enact will classify the still-unresolved packages"
-            );
-        }
-        let mut batch_installed = std::collections::HashSet::new();
-        for name in absent_before {
-            if self.apt_installed(&name).unwrap_or(false) {
-                batch_installed.insert(name);
-            }
-        }
-        Ok(PrepareOutcome { batch_installed })
+        let batch_installed = self.prepare_apt_batch(ops);
+        let (declarations_written, declarations) = self.prepare_declarations(ops);
+        Ok(PrepareOutcome {
+            batch_installed,
+            declarations,
+            declarations_written,
+        })
     }
 
     /// One pass over `ops`: the apt batch runs once up front
@@ -755,6 +827,18 @@ impl<R: CommandRunner> Reconciler for HostReconciler<R> {
 
     fn restart_unit(&self, unit: &str) -> EnactResult<()> {
         self.try_restart(unit)
+    }
+
+    fn resync_user_declarations(&self, changed: &[Glyph]) {
+        let Some(declarations) = &self.declarations else {
+            return;
+        };
+        if changed
+            .iter()
+            .any(|glyph| declarations.declared_path(glyph).is_some())
+        {
+            declarations.resync();
+        }
     }
 
     fn converge_service(&self, unit: &str, sink: &mut CommandSink<'_>) -> EnactResult<bool> {

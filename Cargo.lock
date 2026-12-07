@@ -1132,6 +1132,7 @@ dependencies = [
  "chrono",
  "clap",
  "fastrand",
+ "golem-usersd",
  "golemd",
  "hex",
  "nix",
