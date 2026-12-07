@@ -1,0 +1,149 @@
+---
+title: Deploying by push
+description: Let CI tell a host which image version to run, through golem-hookd and a hook token.
+---
+
+CI can push a release to a host. The host then deploys that version on its
+next tick, without a new apply.
+
+## Declare the image
+
+Use `imagePushed` from the [Quadlet library](/reference/workloads/):
+
+```emet fragment
+imagePushed "ghcr.io" "dull/app" "app" (Secretspec.get "APP_HOOK_TOKEN") "^1.4"
+```
+
+The arguments are the registry, the name, the hook, the token, and the range.
+The hook is one URL path segment. The token must come from `Secretspec.get`; a
+plain string is a compile error.
+
+Before the first push, the host runs the highest tag in the range, the same as
+`imageIn`. After a push, the host runs the pushed version. A push can move the
+version down. golemd keeps the pushed version across restarts. It ignores the
+version, but keeps it, while the version is outside the range. Then the host
+runs the highest tag in the range.
+
+If the registry does not list an in-range pushed version, golemd uses the tag
+it already deployed for that push. If it has not deployed it, golemd holds the
+unit: the old version keeps running. golemd never deploys a different version
+in place of a push.
+
+## Run golem-hookd
+
+golemd listens only on loopback. `golem-hookd` is the public side. It forwards
+`POST /hooks/<hook>` to golemd and holds no credentials.
+
+```sh
+nix build   # golem-hookd is in ./result/bin
+install -m 0755 result/bin/golem-hookd /usr/local/bin/
+install -m 0644 packaging/golem-hookd.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now golem-hookd
+```
+
+It listens on `127.0.0.1:7475`. Put Caddy in front of it for TLS:
+
+```text
+deploy.example.com {
+  reverse_proxy 127.0.0.1:7475
+}
+```
+
+Caddy must be the edge: the first proxy that the internet reaches. golem-hookd
+identifies a client by the last `X-Forwarded-For` entry that Caddy adds. Behind
+a CDN or another proxy, all callers share one identity, and junk traffic can
+block CI. Local callers without the header also share one identity.
+
+| Flag | Default | Limit |
+| --- | --- | --- |
+| `--per-client-per-second` | 2 | Pushes per second for each client. |
+| `--per-client-burst` | 4 | Pushes a client can send at once. |
+| `--failures-before-block` | 5 | golemd `401`, `404` or `422` answers before a block. |
+| `--failure-window-secs` | 600 | The time in which the failures count. Maximum 86400. |
+| `--block-secs` | 600 | The time a blocked client gets `429`. Maximum 86400. |
+| `--max-clients` | 10000 | Clients tracked. The client seen longest ago is dropped. |
+| `--max-in-flight` | 4 | Pushes forwarded at once, for all clients. |
+| `--upstream-timeout-secs` | 60 | The time golem-hookd waits for golemd. |
+
+IPv6 clients are grouped by /64. A `2xx` answer clears a client's failures.
+
+## Push from CI
+
+Push each host. golem does not share a pushed version between hosts.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -d '{"version":"1.4.3"}' \
+  https://deploy.example.com/hooks/app
+```
+
+A `202` means "recorded and queued", not "deployed". The queued units deploy
+on the next 30-second tick. If golemd restarts first, it deploys them on the
+first tick after the start. At start, golemd queues only the units whose push
+is in range and not yet deployed.
+
+| Status | Meaning |
+| --- | --- |
+| `202` | Recorded. The body lists the queued units: `{"units":[…]}`. |
+| `400` | The body is not `{"version":"<string>"}`. |
+| `401` | The token is wrong, or the hook token is unusable. |
+| `404` | No hook with that name in the applied scroll. |
+| `413` | The body is larger than 4 KiB. |
+| `422` | The version is not semver, is outside the range, or the registry does not list it. |
+| `429` | golem-hookd: too many pushes from this client, or the client is blocked after failures. |
+| `500` | golemd could not read or record. |
+| `502` | golem-hookd: golemd did not answer. |
+| `503` | golem-hookd: too many pushes in flight. |
+| `504` | golem-hookd: golemd did not answer in time. golemd can still have queued the push. |
+
+## When a push fails
+
+Read the golemd log first: `journalctl -u golemd -n 50`. Every refusal that
+is not the caller's fault writes a `push refused` or `push hook is unusable`
+warning.
+
+- **`401`** — Compare `$TOKEN` with the secretspec value that the manifest
+  sealed. If the log says `push hook is unusable`, the token cannot be opened
+  on this host (wrong fleet key, no fleet key, or several holes seal different
+  tokens for one hook). Fix the secret, compile, and apply again. golemd warns
+  once per manifest.
+- **`404`** — Check the hook name in the URL against the Emet source. Check
+  that the host has applied the manifest that declares the hook.
+- **`422`** — Check that the version is in the range of every image that uses
+  the hook. Check that the registry lists the tag:
+  `skopeo list-tags docker://ghcr.io/dull/app`.
+- **`429`** — Wait and push again. After repeated `401`, `404` or `422`
+  answers, the block lasts `--block-secs`. If CI shares an address with other
+  callers, their failures can block it too.
+- **`503`** — Wait and push again. Other traffic to golem-hookd can cause it.
+- **`500`** — The log names the planroom error. Check the disk and the
+  planroom database. Push again after the fix.
+- **`502`** — Check golemd: `systemctl status golemd`. Check that the
+  `--golemd` URL of golem-hookd matches the golemd `--listen` address.
+- **`504`** — golemd can still have recorded and queued the push. Check
+  `golemctl` or the report before you push again.
+
+## After a push is accepted
+
+- If the pushed version fails to start, golem rolls the unit back to the old
+  tag and keeps the record. It tries the pushed version again at each poll and
+  apply. Push the previous version to stop this.
+- A newer registry tag never replaces a push.
+- A record is keyed by the hook name only. If you use a hook name for another
+  image, the old record applies to it when its version is in range and listed.
+  Use one hook for each image.
+- The apply and poll report marks a pushed pick with its hook. It also says
+  when the recorded push could not be used.
+- golemd accepts a push when it cannot reach the registry. It does not check
+  the tag then.
+- A queued unit that is held tries again with backoff: on the next tick, then
+  after 2, 4, 8 … ticks of 30 s. The gap is at most the unit's poll interval
+  or 15 minutes, whichever is shorter. This applies when the registry cannot
+  be reached, no tag matches the range, the range is not valid, or golemd
+  cannot read the pushed version. A new push, an apply, or a poll in which the
+  unit resolves resets the backoff.
+- A unit held because the registry does not list the pushed tag tries again
+  only at its poll, at an apply, or after a new push.
+
+The token is a sealed secret. golemd's `/state` and debug output show its
+ciphertext, never the plaintext.
