@@ -1,6 +1,6 @@
 use proptest::prelude::*;
-use scroll_format::testing::{image_tag, pin_line, pushed_image_tag};
-use scroll_format::{Chunk, HostValue, Secret, Text};
+use scroll_format::testing::{file, image_tag, leaf, pin_line, pushed_image_tag, quadlet_path};
+use scroll_format::{from_bytes, to_bytes, Chunk, HostValue, Manifest, Secret, Text};
 
 fn app_tag() -> Chunk {
     image_tag("reg.example/app", "^1.3")
@@ -112,4 +112,35 @@ fn a_pushed_tag_displays_without_its_token() {
     let shown = pushed.to_string();
     assert!(!shown.contains("fleet-2026"), "{shown}");
     assert!(!shown.contains("[1, 2, 3]"), "{shown}");
+}
+
+#[test]
+fn user_and_group_ids_round_trip_through_postcard() {
+    let line = Text::composed(vec![
+        Chunk::Resolve(HostValue::UserId {
+            name: "inwardtravel".to_string(),
+        }),
+        Chunk::Lit(":".to_string()),
+        Chunk::Resolve(HostValue::GroupId {
+            name: "www-data".to_string(),
+        }),
+    ]);
+    let manifest = Manifest::from_scrolls(
+        vec![leaf("app", vec![file(&quadlet_path("app"), line)])],
+        "0.1.0",
+    );
+    assert_eq!(from_bytes(&to_bytes(&manifest)).unwrap(), manifest);
+}
+
+#[test]
+fn user_and_group_ids_have_distinct_key_fragments() {
+    let line = Text::composed(vec![
+        Chunk::Resolve(HostValue::UserId {
+            name: "a".to_string(),
+        }),
+        Chunk::Resolve(HostValue::GroupId {
+            name: "a".to_string(),
+        }),
+    ]);
+    assert_eq!(line.key_fragment(), "<uid:a><gid:a>");
 }

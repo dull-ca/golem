@@ -106,6 +106,12 @@ pub enum HostValue {
         range: String,
         source: TagSource,
     },
+    UserId {
+        name: String,
+    },
+    GroupId {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +221,8 @@ impl Chunk {
                 range,
                 source,
             }) => format!("<tag:{image}:{range}:{}>", source.key_fragment()),
+            Chunk::Resolve(HostValue::UserId { name }) => format!("<uid:{name}>"),
+            Chunk::Resolve(HostValue::GroupId { name }) => format!("<gid:{name}>"),
         }
     }
 }
@@ -270,6 +278,8 @@ impl fmt::Display for HostValue {
             HostValue::ImageTag { image, range, .. } => {
                 write!(f, "<latest tag of {image} in {range}>")
             }
+            HostValue::UserId { name } => write!(f, "<uid of {name}>"),
+            HostValue::GroupId { name } => write!(f, "<gid of {name}>"),
         }
     }
 }

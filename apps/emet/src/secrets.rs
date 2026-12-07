@@ -12,6 +12,29 @@ pub const GET: &str = "Secretspec.get";
 pub const IS_SECRET: &str = "String.isSecret";
 pub const LATEST_TAG: &str = "Registry.latestTag";
 pub const PUSHED_TAG: &str = "Registry.pushedTag";
+pub const UID_OF: &str = "Users.uidOf";
+pub const GID_OF: &str = "Users.gidOf";
+pub const CHECKED_NAME: &str = "Users.checkedName";
+
+const LONGEST_ACCOUNT_NAME: usize = 32;
+
+pub fn account_name(builtin: &str, name: &str) -> Result<(), String> {
+    let mut characters = name.chars();
+    let starts_well = characters
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase() || first == '_');
+    let continues_well =
+        characters.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    if starts_well && continues_well && name.len() <= LONGEST_ACCOUNT_NAME {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{builtin}` needs a valid account name, but {name:?} is not one: use a lowercase \
+             letter or _ first, then lowercase letters, digits, _ or -, at most \
+             {LONGEST_ACCOUNT_NAME} characters"
+        ))
+    }
+}
 
 const MANIFEST_FILE: &str = "secretspec.toml";
 

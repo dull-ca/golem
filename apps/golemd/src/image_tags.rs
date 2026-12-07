@@ -301,7 +301,13 @@ fn resolve_unit(
             image,
             range,
             source,
-        } = value;
+        } = value
+        else {
+            return Err(UnresolvedUnit {
+                reason: "user and group ids are not supported yet".to_string(),
+                cause: Unresolvable::Held("user and group ids are not supported yet".to_string()),
+            });
+        };
         let TagChoice { tag, pushed } =
             resolver
                 .tag_for(range, image, source)

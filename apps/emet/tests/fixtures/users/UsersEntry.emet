@@ -1,0 +1,14 @@
+module Main exposing (..)
+
+import Users
+
+main : List Scroll
+main =
+  [ scroll
+      { name = "host"
+      , glyphs =
+          [ Users.user { name = "inwardtravel", groups = [ "www-data", "docker" ] }
+          , Users.group { name = "deploy" }
+          ]
+      }
+  ]

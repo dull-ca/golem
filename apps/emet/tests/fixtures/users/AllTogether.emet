@@ -1,0 +1,15 @@
+module Main exposing (..)
+
+import Users
+
+main : List Scroll
+main =
+  [ scroll
+      { name = "host"
+      , glyphs =
+          [ Users.user { name = "inwardtravel", groups = [ "www-data" ] }
+          , Users.group { name = "deploy" }
+          , lineInFile { path = "/etc/app.env", line = "uid=" ++ Users.uidOf "inwardtravel" }
+          ]
+      }
+  ]
