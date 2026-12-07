@@ -4,7 +4,11 @@ use std::sync::Arc;
 
 use scroll_format::{Entry, Glyph};
 use tracing::warn;
-use usersd_wire::{DeclarationResult, Request, Response, UsersdClient, DECLARATION_DIR};
+
+use crate::observe::{Observation, Unknowable};
+use usersd_wire::{
+    CheckVerdict, DeclarationResult, Request, Response, UsersdClient, DECLARATION_DIR,
+};
 
 pub fn is_user_declaration(path: &str) -> bool {
     is_declaration_in(Path::new(DECLARATION_DIR), path)
@@ -56,6 +60,21 @@ impl UserDeclarations {
             .collect()
     }
 
+    pub fn check(&self) -> CheckedDeclarations {
+        CheckedDeclarations(match self.client.call(&Request::Check) {
+            Ok(Response::Check(answer)) => Ok(answer.verdicts),
+            Ok(Response::Error { reason }) => Err(format!(
+                "golem-usersd refused to check the declarations: {reason}"
+            )),
+            Ok(other) => Err(format!(
+                "golem-usersd answered the check request with {other:?}"
+            )),
+            Err(error) => Err(format!(
+                "cannot ask golem-usersd to check the declarations: {error}"
+            )),
+        })
+    }
+
     pub fn resync(&self) {
         let failed: Vec<(String, String)> = match self.client.call(&Request::Sync) {
             Ok(Response::Sync(answer)) => answer
@@ -71,6 +90,33 @@ impl UserDeclarations {
         };
         for (declaration, reason) in failed {
             warn!(%declaration, %reason, "golem-usersd did not sync a declaration after a removal or rollback");
+        }
+    }
+}
+
+pub struct CheckedDeclarations(Result<BTreeMap<String, CheckVerdict>, String>);
+
+impl CheckedDeclarations {
+    pub fn observe(&self, path: &str) -> (Observation, Option<String>) {
+        let name = Path::new(path)
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let unreadable =
+            |reason: String| (Observation::Unknown(Unknowable::Unreadable), Some(reason));
+        match &self.0 {
+            Err(reason) => unreadable(reason.clone()),
+            Ok(verdicts) => match verdicts.get(&name) {
+                Some(CheckVerdict::Matches) => (Observation::Realized, None),
+                Some(CheckVerdict::Drifted { what }) => {
+                    (Observation::Divergent, Some(what.clone()))
+                }
+                Some(CheckVerdict::Missing) => (Observation::Absent, None),
+                Some(CheckVerdict::Failed { reason }) => {
+                    unreadable(format!("golem-usersd could not check {name}: {reason}"))
+                }
+                None => unreadable(format!("golem-usersd gave no verdict for {name}")),
+            },
         }
     }
 }

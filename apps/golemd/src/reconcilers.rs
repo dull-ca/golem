@@ -670,6 +670,24 @@ impl<R: CommandRunner> HostReconciler<R> {
         }
     }
 
+    fn declaration_verdict(
+        &self,
+        op: &GlyphOp,
+        file_verdict: Observation,
+        checked: &mut Option<crate::user_declarations::CheckedDeclarations>,
+    ) -> Option<(Observation, Option<String>)> {
+        let declarations = self.declarations.as_ref()?;
+        let path = declarations.declared_path(op.glyph())?;
+        if matches!(op, GlyphOp::Remove { .. }) || file_verdict != Observation::Realized {
+            return None;
+        }
+        Some(
+            checked
+                .get_or_insert_with(|| declarations.check())
+                .observe(path),
+        )
+    }
+
     fn observe_systemd(&self, unit: &str, presence_only: bool) -> Observation {
         match self.observe_systemd_verdict(unit, presence_only) {
             Ok(observation) => observation,
@@ -785,13 +803,20 @@ impl<R: CommandRunner> Reconciler for HostReconciler<R> {
         let mut line_cache: std::collections::BTreeMap<String, Result<Option<String>, ()>> =
             std::collections::BTreeMap::new();
         let apt_probe = self.observe_apt_batch(ops);
+        let mut checked = None;
         for op in ops {
             let key = op.key();
             if !seen.insert(key.clone()) {
                 continue;
             }
             let observation = self.observe_op(op, &mut line_cache, &apt_probe);
-            observations.record(key, observation);
+            match self.declaration_verdict(op, observation, &mut checked) {
+                Some((observation, Some(detail))) => {
+                    observations.record_with_detail(key, observation, detail)
+                }
+                Some((observation, None)) => observations.record(key, observation),
+                None => observations.record(key, observation),
+            }
         }
         observations
     }

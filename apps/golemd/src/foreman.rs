@@ -609,6 +609,7 @@ impl Foreman {
                 let planned_op = match &observations {
                     Some(observations) => planned_op
                         .observed_as(observations.get(&op.key()))
+                        .detailed_as(observations.detail(&op.key()))
                         .started_if_declared_service_is_down(op),
                     None => planned_op,
                 };
