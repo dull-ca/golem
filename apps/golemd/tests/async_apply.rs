@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +10,10 @@ use golemd::journal::{GlyphOp, Outcome};
 use golemd::planroom::MemoryPlanRoom;
 use golemd::progress::{EventKind, EventLevel};
 use golemd::reconciler::{inverse_of, EnactError, EnactResult, Reconciler};
-use golemd::report::GlyphOutcome;
+use golemd::testing::{
+    failed_units_json, foreman_over, keep_on_exhaust, rebuilt_latest_report, ContainerHost,
+};
+use scroll_format::testing::{apt, file, leaf, manifest_bytes as manifest_bytes_of, service};
 use scroll_format::{ContentId, Contents, Glyph, Manifest, Scroll};
 
 fn quiet_retry() -> RetryConfig {
@@ -99,10 +103,13 @@ impl Reconciler for StreamingOk {
     }
 }
 
-struct Refuses(fn() -> EnactError);
+struct Refuses {
+    refusal: fn(usize) -> EnactError,
+    calls: AtomicUsize,
+}
 impl Reconciler for Refuses {
     fn apply(&self, _glyph: &Glyph, _cid: ContentId) -> EnactResult<Outcome> {
-        Err((self.0)())
+        Err((self.refusal)(self.calls.fetch_add(1, Ordering::SeqCst)))
     }
     fn reverse(&self, _o: &Outcome) -> EnactResult<()> {
         Ok(())
@@ -442,88 +449,72 @@ fn a_panic_in_the_reconcile_is_contained_and_the_daemon_keeps_serving() {
     assert_ne!(next_id, id, "the next apply opens a fresh attempt");
 }
 
-fn failed_units_json(report: &golemd::report::ReconcileReport) -> Vec<serde_json::Value> {
-    let mut units: Vec<serde_json::Value> = report
-        .units
-        .iter()
-        .filter(|unit| !unit.failures.is_empty())
-        .map(|unit| {
-            serde_json::json!({
-                "unit_path": unit.unit_path,
-                "outcome": unit.outcome,
-                "failures": unit.failures,
-                "failed_glyphs": unit
-                    .glyphs
-                    .iter()
-                    .filter(|line| line.outcome == GlyphOutcome::Failed)
-                    .collect::<Vec<_>>(),
-            })
-        })
-        .collect();
-    units.sort_by_key(|unit| unit["unit_path"].to_string());
-    units
+struct RefusalCase {
+    case: &'static str,
+    refusal: fn(usize) -> EnactError,
+    class: &'static str,
+    attempts: u32,
+    message: &'static str,
 }
 
-fn keeping_retry(max_attempts: u32) -> RetryConfig {
-    RetryConfig {
-        max_attempts,
-        base_delay_ms: 0,
-        on_exhaust: golemd::config::OnExhaustConfig::Keep,
-        ..Default::default()
+#[test]
+fn a_rebuilt_report_matches_the_live_one_for_each_way_an_apply_is_refused() {
+    let cases = [
+        RefusalCase {
+            case: "a fatal failure",
+            refusal: |_| EnactError::Fatal("dpkg lock is corrupt".into()),
+            class: "fatal",
+            attempts: 1,
+            message: "dpkg lock is corrupt",
+        },
+        RefusalCase {
+            case: "retries run out",
+            refusal: |_| EnactError::Retryable("mirror timed out".into()),
+            class: "retries-exhausted",
+            attempts: 3,
+            message: "mirror timed out",
+        },
+        RefusalCase {
+            case: "a fatal failure after a retry",
+            refusal: |call| match call {
+                0 => EnactError::Retryable("mirror timed out".into()),
+                _ => EnactError::Fatal("package is corrupt".into()),
+            },
+            class: "fatal",
+            attempts: 1,
+            message: "package is corrupt",
+        },
+    ];
+    for RefusalCase {
+        case,
+        refusal,
+        class,
+        attempts,
+        message,
+    } in cases
+    {
+        let room = Arc::new(MemoryPlanRoom::new());
+        let refuses = Refuses {
+            refusal,
+            calls: AtomicUsize::new(0),
+        };
+
+        let live = foreman_over(room.clone(), refuses)
+            .with_retry_config(keep_on_exhaust(3))
+            .apply_manifest(&manifest_bytes())
+            .unwrap();
+
+        let live = failed_units_json(&live);
+        let failure = &live[0]["failures"][0];
+        assert_eq!(failure["class"], class, "{case}");
+        assert_eq!(failure["attempts"], attempts, "{case}");
+        assert_eq!(failure["message"], message, "{case}");
+        assert_eq!(
+            failed_units_json(&rebuilt_latest_report(room)),
+            live,
+            "{case}"
+        );
     }
-}
-
-fn rebuilt_report(
-    room: Arc<MemoryPlanRoom>,
-    reconciler: impl Reconciler + 'static,
-) -> golemd::report::ReconcileReport {
-    let restarted = Foreman::new("h1".into(), Box::new(room), Box::new(reconciler));
-    let id = restarted.latest_reconcile_id().unwrap().unwrap();
-    restarted
-        .progress_projection(id, 0)
-        .unwrap()
-        .unwrap()
-        .report
-        .unwrap()
-}
-
-fn live_and_rebuilt_units(
-    refusal: fn() -> EnactError,
-    max_attempts: u32,
-) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
-    let room = Arc::new(MemoryPlanRoom::new());
-    let live = Foreman::new(
-        "h1".into(),
-        Box::new(room.clone()),
-        Box::new(Refuses(refusal)),
-    )
-    .with_retry_config(keeping_retry(max_attempts))
-    .apply_manifest(&manifest_bytes())
-    .unwrap();
-    let rebuilt = rebuilt_report(room, Refuses(refusal));
-    (failed_units_json(&live), failed_units_json(&rebuilt))
-}
-
-#[test]
-fn a_rebuilt_report_matches_the_live_one_for_a_fatal_failure() {
-    let (live, rebuilt) =
-        live_and_rebuilt_units(|| EnactError::Fatal("dpkg lock is corrupt".into()), 3);
-
-    assert_eq!(live[0]["failures"][0]["class"], "fatal");
-    assert_eq!(live[0]["failures"][0]["attempts"], 1);
-    assert_eq!(live[0]["failures"][0]["message"], "dpkg lock is corrupt");
-    assert_eq!(rebuilt, live);
-}
-
-#[test]
-fn a_rebuilt_report_matches_the_live_one_when_retries_run_out() {
-    let (live, rebuilt) =
-        live_and_rebuilt_units(|| EnactError::Retryable("mirror timed out".into()), 3);
-
-    assert_eq!(live[0]["failures"][0]["class"], "retries-exhausted");
-    assert_eq!(live[0]["failures"][0]["attempts"], 3);
-    assert_eq!(live[0]["failures"][0]["message"], "mirror timed out");
-    assert_eq!(rebuilt, live);
 }
 
 struct RefusesToRemove;
@@ -539,64 +530,149 @@ impl Reconciler for RefusesToRemove {
 #[test]
 fn a_rebuilt_report_matches_the_live_one_for_a_failed_removal() {
     let room = Arc::new(MemoryPlanRoom::new());
-    let f = Foreman::new(
-        "h1".into(),
-        Box::new(room.clone()),
-        Box::new(RefusesToRemove),
-    )
-    .with_retry_config(keeping_retry(1));
+    let f = foreman_over(room.clone(), RefusesToRemove).with_retry_config(keep_on_exhaust(1));
     f.apply_manifest(&manifest_bytes()).unwrap();
-    let empty = Scroll {
-        name: "h1".into(),
-        policy: None,
-        notifies: vec![],
-        contents: Contents::Glyphs(vec![]),
-    };
 
     let live = f
-        .apply_manifest(&scroll_format::to_bytes(&Manifest::from_scrolls(
-            vec![empty],
-            "test",
-        )))
+        .apply_manifest(&manifest_bytes_of(leaf("h1", vec![])))
         .unwrap();
-    let rebuilt = rebuilt_report(room, RefusesToRemove);
 
     let live = failed_units_json(&live);
     assert_eq!(live[0]["failures"][0]["phase"], "reverse");
-    assert_eq!(failed_units_json(&rebuilt), live);
+    assert_eq!(failed_units_json(&rebuilt_latest_report(room)), live);
 }
 
-#[derive(Default)]
-struct RetryableThenFatal {
-    calls: std::sync::atomic::AtomicU32,
+const APP_QUADLET: &str = "/etc/containers/systemd/app.container";
+const WEB_QUADLET: &str = "/etc/containers/systemd/web.container";
+
+fn app_running(image: &str) -> Vec<u8> {
+    manifest_bytes_of(leaf(
+        "h1",
+        vec![file(APP_QUADLET, image), service("app.service")],
+    ))
 }
-impl Reconciler for RetryableThenFatal {
-    fn apply(&self, _glyph: &Glyph, _cid: ContentId) -> EnactResult<Outcome> {
-        match self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-            0 => Err(EnactError::Retryable("mirror timed out".into())),
-            _ => Err(EnactError::Fatal("package is corrupt".into())),
-        }
-    }
-    fn reverse(&self, _o: &Outcome) -> EnactResult<()> {
-        Ok(())
+
+fn web_without_its_service(image: &str) -> Vec<u8> {
+    manifest_bytes_of(leaf("h1", vec![file(WEB_QUADLET, image), apt("curl")]))
+}
+
+struct FailedServiceCase {
+    case: &'static str,
+    retry: RetryConfig,
+    before: Vec<u8>,
+    after: Vec<u8>,
+    failing: fn(&ContainerHost),
+    glyph_key: &'static str,
+    class: &'static str,
+    message: &'static str,
+}
+
+#[test]
+fn a_rebuilt_report_matches_the_live_one_for_each_failed_restart_or_start() {
+    let cases = [
+        FailedServiceCase {
+            case: "an in-unit restart",
+            retry: keep_on_exhaust(1),
+            before: app_running("Image=reg/app:1.4.2"),
+            after: app_running("Image=reg/app:1.4.3"),
+            failing: |rec| rec.fail_restart_of("app.service", "1.4.3"),
+            glyph_key: "restart:app.service",
+            class: "retries-exhausted",
+            message: "app.service failed to restart",
+        },
+        FailedServiceCase {
+            case: "an end-of-apply restart",
+            retry: keep_on_exhaust(1),
+            before: web_without_its_service("Image=reg/web:3.1.0"),
+            after: web_without_its_service("Image=reg/web:3.2.0"),
+            failing: |rec| rec.fail_restart_of("web.service", "3.2.0"),
+            glyph_key: "restart:web.service",
+            class: "fatal",
+            message: "web.service failed to restart",
+        },
+        FailedServiceCase {
+            case: "a start",
+            retry: keep_on_exhaust(1),
+            before: app_running("Image=reg/app:1.4.2"),
+            after: app_running("Image=reg/app:1.4.2"),
+            failing: |rec| rec.fail_start_of("app.service", "1.4.2"),
+            glyph_key: "systemd:app.service",
+            class: "retries-exhausted",
+            message: "app.service failed to start",
+        },
+    ];
+    for FailedServiceCase {
+        case,
+        retry,
+        before,
+        after,
+        failing,
+        glyph_key,
+        class,
+        message,
+    } in cases
+    {
+        let room = Arc::new(MemoryPlanRoom::new());
+        let rec = ContainerHost::new();
+        let f = foreman_over(room.clone(), rec.clone()).with_retry_config(retry);
+        f.apply_manifest(&before).unwrap();
+        failing(&rec);
+
+        let live = failed_units_json(&f.apply_manifest(&after).unwrap());
+
+        let failure = live
+            .iter()
+            .flat_map(|unit| unit["failures"].as_array().unwrap())
+            .find(|failure| failure["glyph_key"] == glyph_key)
+            .unwrap_or_else(|| panic!("{case}: no failure for {glyph_key} in {live:?}"));
+        assert_eq!(failure["class"], class, "{case}");
+        assert!(
+            failure["message"].as_str().unwrap().contains(message),
+            "{case}: {}",
+            failure["message"]
+        );
+        assert_eq!(
+            failed_units_json(&rebuilt_latest_report(room)),
+            live,
+            "{case}"
+        );
     }
 }
 
 #[test]
-fn a_rebuilt_report_matches_the_live_one_for_a_fatal_failure_after_a_retry() {
+fn a_rebuilt_report_keeps_the_class_reason_and_attempts_of_a_failed_restart_onto_the_restored_config(
+) {
     let room = Arc::new(MemoryPlanRoom::new());
-    let live = Foreman::new(
-        "h1".into(),
-        Box::new(room.clone()),
-        Box::new(RetryableThenFatal::default()),
-    )
-    .with_retry_config(keeping_retry(3))
-    .apply_manifest(&manifest_bytes())
-    .unwrap();
-    let rebuilt = rebuilt_report(room, RetryableThenFatal::default());
+    let rec = ContainerHost::new();
+    let f = foreman_over(room.clone(), rec.clone());
+    f.apply_manifest(&app_running("Image=reg/app:1.4.2"))
+        .unwrap();
+    rec.fail_restart_of("app.service", "Image=reg/app");
 
-    let live = failed_units_json(&live);
-    assert_eq!(live[0]["failures"][0]["class"], "fatal");
-    assert_eq!(live[0]["failures"][0]["attempts"], 1);
-    assert_eq!(failed_units_json(&rebuilt), live);
+    let live = f
+        .apply_manifest(&app_running("Image=reg/app:1.4.3"))
+        .unwrap();
+
+    let restored = |report: &golemd::report::ReconcileReport| {
+        failed_units_json(report)
+            .iter()
+            .flat_map(|unit| unit["failures"].as_array().unwrap().clone())
+            .filter(|failure| failure["glyph_key"] == "restart-restored:app.service")
+            .map(|failure| {
+                (
+                    failure["class"].clone(),
+                    failure["attempts"].clone(),
+                    failure["message"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let live_restored = restored(&live);
+    assert_eq!(live_restored.len(), 1);
+    assert!(live_restored[0]
+        .2
+        .as_str()
+        .unwrap()
+        .contains("could not restart app.service onto the restored config"));
+    assert_eq!(restored(&rebuilt_latest_report(room)), live_restored);
 }

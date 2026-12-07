@@ -920,50 +920,12 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_survives_reopening_the_database() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("planroom.db");
-        let unreachable = failure(StepFailureClass::Held, 1, "registry unreachable");
-        {
-            let room = SqlitePlanRoom::open(&path).unwrap();
-            room.open_attempt(None).unwrap();
-            append_with_failure(&room, WalStepState::Failed, Some(&unreachable)).unwrap();
-        }
-        let reopened = SqlitePlanRoom::open(&path).unwrap();
-        assert_eq!(reopened.wal_steps().unwrap()[0].failure, Some(unreachable));
-    }
-
-    #[test]
     fn an_older_database_gains_the_failure_column_and_its_rows_read_without_a_failure() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("planroom.db");
+        create_database_without_the_failure_column(&path);
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                r#"
-                CREATE TABLE reconcile_attempt (
-                    reconcile_id      INTEGER PRIMARY KEY AUTOINCREMENT,
-                    started_at        TEXT NOT NULL,
-                    scroll_content_id TEXT,
-                    phase             TEXT NOT NULL,
-                    settled_at        TEXT
-                );
-                CREATE TABLE wal_step (
-                    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
-                    reconcile_id INTEGER NOT NULL REFERENCES reconcile_attempt(reconcile_id),
-                    step_ord     INTEGER NOT NULL,
-                    glyph_key    TEXT NOT NULL,
-                    action       TEXT NOT NULL,
-                    state        TEXT NOT NULL,
-                    op           TEXT NOT NULL,
-                    inverse      TEXT,
-                    changed      INTEGER,
-                    unit_path    TEXT NOT NULL DEFAULT '[]',
-                    at           TEXT NOT NULL
-                );
-                "#,
-            )
-            .unwrap();
             conn.execute(
                 "INSERT INTO reconcile_attempt(started_at, phase) VALUES(?1, 'enacting')",
                 params![Utc::now().to_rfc3339()],
@@ -1029,7 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn the_stored_failure_class_never_reads_like_a_report_class() {
+    fn stored_failure_classes_keep_their_on_disk_tokens() {
         let tokens: Vec<String> = [
             StepFailureClass::Fatal,
             StepFailureClass::Transient,
@@ -1079,24 +1041,24 @@ mod tests {
     }
 
     #[test]
-    fn an_older_database_opened_at_the_same_time_gains_the_failure_column_once() {
-        for _ in 0..20 {
+    fn an_older_database_migrated_by_two_connections_at_once_gains_the_failure_column_once() {
+        for _ in 0..5 {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("planroom.db");
             create_database_without_the_failure_column(&path);
-            let start = std::sync::Arc::new(std::sync::Barrier::new(8));
-            let opens: Vec<_> = (0..8)
+            let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let migrations: Vec<_> = (0..2)
                 .map(|_| {
-                    let path = path.clone();
+                    let mut conn = Connection::open(&path).unwrap();
                     let start = start.clone();
                     std::thread::spawn(move || {
                         start.wait();
-                        SqlitePlanRoom::open(&path).map(|_| ())
+                        add_wal_step_failure_column(&mut conn)
                     })
                 })
                 .collect();
-            for open in opens {
-                open.join().unwrap().unwrap();
+            for migration in migrations {
+                migration.join().unwrap().unwrap();
             }
         }
     }

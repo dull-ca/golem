@@ -1359,24 +1359,13 @@ mod tests {
         ];
         ops.insert(2, op(&["web", "extra"], "apt:jq", Action::Install));
         PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
             against_revision: Some(12),
-            ops,
             reloads: vec![PredictedReload {
                 unit: "nginx.service".into(),
                 kind: "restart".into(),
                 triggered_by: vec!["file:/etc/systemd/system/nginx.service".into()],
             }],
-            summary: PlanSummary {
-                install: 4,
-                replace: 2,
-                remove: 1,
-                noop: 42,
-            },
-            reality: None,
-            picks: vec![],
-            unresolved: vec![],
+            ..plan_of(ops)
         }
     }
 
@@ -1468,7 +1457,7 @@ mod tests {
     #[test]
     fn a_restart_action_parses_and_renders_under_its_unit() {
         let action: Action = serde_json::from_str("\"restart\"").unwrap();
-        let plan = install_only(vec![
+        let plan = plan_of(vec![
             op(
                 &["web"],
                 "file:/etc/containers/systemd/app.container",
@@ -1487,25 +1476,10 @@ mod tests {
 
     #[test]
     fn a_service_started_for_two_units_renders_a_start_step_and_counts_one_start() {
-        let plan = PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
-            against_revision: None,
-            ops: vec![
-                op(&["web"], "systemd:app.service", Action::Start),
-                op(&["worker"], "systemd:app.service", Action::Start),
-            ],
-            reloads: vec![],
-            summary: PlanSummary {
-                install: 0,
-                replace: 0,
-                remove: 0,
-                noop: 0,
-            },
-            reality: None,
-            picks: vec![],
-            unresolved: vec![],
-        };
+        let plan = plan_of(vec![
+            op(&["web"], "systemd:app.service", Action::Start),
+            op(&["worker"], "systemd:app.service", Action::Start),
+        ]);
 
         let rendered = render(&plan, &RenderOptions::default());
 
@@ -1521,22 +1495,7 @@ mod tests {
 
     #[test]
     fn a_nested_render_with_nothing_to_do_is_two_lines() {
-        let plan = PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
-            against_revision: None,
-            ops: vec![op(&["web"], "apt:nginx", Action::Noop)],
-            reloads: vec![],
-            summary: PlanSummary {
-                install: 0,
-                replace: 0,
-                remove: 0,
-                noop: 1,
-            },
-            reality: None,
-            picks: vec![],
-            unresolved: vec![],
-        };
+        let plan = plan_of(vec![op(&["web"], "apt:nginx", Action::Noop)]);
         let rendered = render(
             &plan,
             &RenderOptions {
@@ -1580,23 +1539,13 @@ mod tests {
             "juliett", "kilo",
         ];
         let plan = PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
             against_revision: Some(12),
-            ops: names
-                .iter()
-                .map(|n| op(&["web"], &format!("apt:{n}"), Action::Install))
-                .collect(),
-            reloads: vec![],
-            summary: PlanSummary {
-                install: names.len(),
-                replace: 0,
-                remove: 0,
-                noop: 0,
-            },
-            reality: None,
-            picks: vec![],
-            unresolved: vec![],
+            ..plan_of(
+                names
+                    .iter()
+                    .map(|n| op(&["web"], &format!("apt:{n}"), Action::Install))
+                    .collect(),
+            )
         };
         let rendered = render(
             &plan,
@@ -1645,7 +1594,7 @@ mod tests {
 
     #[test]
     fn each_image_pick_and_each_unresolved_unit_renders_under_the_footer() {
-        let mut plan = install_only(vec![op(
+        let mut plan = plan_of(vec![op(
             &["web", "app"],
             "file:/etc/containers/systemd/app.container",
             Action::Install,
@@ -1675,22 +1624,7 @@ mod tests {
 
     #[test]
     fn a_plan_with_no_changes_still_reports_its_unchanged_count() {
-        let plan = PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
-            against_revision: None,
-            ops: vec![op(&["web"], "apt:nginx", Action::Noop)],
-            reloads: vec![],
-            summary: PlanSummary {
-                install: 0,
-                replace: 0,
-                remove: 0,
-                noop: 1,
-            },
-            reality: None,
-            picks: vec![],
-            unresolved: vec![],
-        };
+        let plan = plan_of(vec![op(&["web"], "apt:nginx", Action::Noop)]);
         let rendered = render(&plan, &RenderOptions::default());
         assert_eq!(
             rendered,
@@ -1713,7 +1647,7 @@ mod tests {
             ..Default::default()
         };
 
-        let rendered = render(&install_only(vec![changed]), &options);
+        let rendered = render(&plan_of(vec![changed]), &options);
 
         assert!(
             rendered.contains("golemd sent no file contents for --diff"),
@@ -1721,7 +1655,7 @@ mod tests {
         );
     }
 
-    fn install_only(ops: Vec<PlannedOp>) -> PlanResponse {
+    fn plan_of(ops: Vec<PlannedOp>) -> PlanResponse {
         PlanResponse {
             host: "web-01".into(),
             scroll_content_id: "3f9c1adeadbeef".into(),
@@ -1742,7 +1676,7 @@ mod tests {
 
     #[test]
     fn a_glyph_shared_by_several_units_renders_once_with_a_dedup_marker() {
-        let plan = install_only(vec![
+        let plan = plan_of(vec![
             op(&["farm", "one"], "apt:podman", Action::Install),
             op(&["farm", "two"], "apt:podman", Action::Install),
             op(&["farm", "three"], "apt:podman", Action::Install),
@@ -1774,7 +1708,7 @@ mod tests {
 
     #[test]
     fn numbered_siblings_collapse_into_braces_and_keep_their_zero_padding() {
-        let plan = install_only(vec![
+        let plan = plan_of(vec![
             op(&["web"], "systemd:worker-010.service", Action::Install),
             op(&["web"], "systemd:worker-002.service", Action::Install),
             op(&["web"], "systemd:worker-001.service", Action::Install),
@@ -1792,7 +1726,7 @@ mod tests {
 
     #[test]
     fn a_deduped_member_never_collapses_into_a_brace_group() {
-        let plan = install_only(vec![
+        let plan = plan_of(vec![
             op(&["farm", "one"], "apt:node-1", Action::Install),
             op(&["farm", "two"], "apt:node-1", Action::Install),
             op(&["farm", "one"], "apt:node-2", Action::Install),
@@ -1806,7 +1740,7 @@ mod tests {
 
     #[test]
     fn a_file_member_dims_its_directory_and_leaves_the_basename_bright() {
-        let plan = install_only(vec![op(
+        let plan = plan_of(vec![op(
             &["web"],
             "file:/etc/containers/systemd/fishnet-canary.container",
             Action::Install,
@@ -1831,7 +1765,7 @@ mod tests {
 
     #[test]
     fn a_reload_trigger_path_is_two_toned_too() {
-        let mut plan = install_only(vec![]);
+        let mut plan = plan_of(vec![]);
         plan.reloads = vec![PredictedReload {
             unit: "nginx.service".into(),
             kind: "restart".into(),
@@ -1854,7 +1788,7 @@ mod tests {
 
     #[test]
     fn the_provenance_list_collapses_numbered_units_too() {
-        let plan = install_only(vec![
+        let plan = plan_of(vec![
             op(
                 &["scaly", "fishnet-move", "client-1"],
                 "apt:podman",
@@ -2192,20 +2126,8 @@ mod tests {
             None,
         ));
         let plan = PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
-            against_revision: None,
-            ops,
-            reloads: vec![],
-            summary: PlanSummary {
-                install: 17,
-                replace: 0,
-                remove: 0,
-                noop: 0,
-            },
             reality: Some(reality(17, 0, 0, 0, 0, 0, true)),
-            picks: vec![],
-            unresolved: vec![],
+            ..plan_of(ops)
         };
         let rendered = render(
             &plan,
@@ -2290,24 +2212,14 @@ mod tests {
             ),
         ];
         let plan = PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
             against_revision: Some(12),
-            ops,
             reloads: vec![PredictedReload {
                 unit: "nginx.service".into(),
                 kind: "restart".into(),
                 triggered_by: vec!["file:/etc/systemd/system/nginx.service".into()],
             }],
-            summary: PlanSummary {
-                install: 3,
-                replace: 2,
-                remove: 1,
-                noop: 1,
-            },
             reality: Some(reality(3, 1, 1, 1, 0, 1, false)),
-            picks: vec![],
-            unresolved: vec![],
+            ..plan_of(ops)
         };
         let rendered = render(
             &plan,
@@ -2345,10 +2257,9 @@ mod tests {
     #[test]
     fn a_journal_noop_that_the_host_contradicts_appears_in_the_host_block() {
         let plan = PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
             against_revision: Some(5),
-            ops: vec![
+            reality: Some(reality(1, 1, 0, 0, 0, 0, false)),
+            ..plan_of(vec![
                 observed_op(
                     &["web", "base"],
                     "apt:nginx",
@@ -2363,17 +2274,7 @@ mod tests {
                     Observed::Divergent,
                     None,
                 ),
-            ],
-            reloads: vec![],
-            summary: PlanSummary {
-                install: 1,
-                replace: 0,
-                remove: 0,
-                noop: 1,
-            },
-            reality: Some(reality(1, 1, 0, 0, 0, 0, false)),
-            picks: vec![],
-            unresolved: vec![],
+            ])
         };
         let rendered = render(
             &plan,
@@ -2396,10 +2297,9 @@ mod tests {
     #[test]
     fn a_remove_whose_resource_is_gone_renders_as_gone_not_missing() {
         let plan = PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
             against_revision: Some(5),
-            ops: vec![
+            reality: Some(reality(1, 0, 0, 0, 1, 0, true)),
+            ..plan_of(vec![
                 observed_op(
                     &["web", "<removes>"],
                     "fileline:/etc/hosts:10.0.0.3 oldhost",
@@ -2414,17 +2314,7 @@ mod tests {
                     Observed::Realized,
                     None,
                 ),
-            ],
-            reloads: vec![],
-            summary: PlanSummary {
-                install: 1,
-                replace: 0,
-                remove: 1,
-                noop: 0,
-            },
-            reality: Some(reality(1, 0, 0, 0, 1, 0, true)),
-            picks: vec![],
-            unresolved: vec![],
+            ])
         };
         let rendered = render(
             &plan,
@@ -2444,26 +2334,15 @@ mod tests {
     #[test]
     fn a_remove_whose_resource_remains_renders_as_present() {
         let plan = PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
             against_revision: Some(5),
-            ops: vec![observed_op(
+            reality: Some(reality(0, 0, 0, 0, 0, 1, false)),
+            ..plan_of(vec![observed_op(
                 &["web", "<removes>"],
                 "fileline:/etc/hosts:10.0.0.3 oldhost",
                 Action::Remove,
                 Observed::Realized,
                 None,
-            )],
-            reloads: vec![],
-            summary: PlanSummary {
-                install: 0,
-                replace: 0,
-                remove: 1,
-                noop: 0,
-            },
-            reality: Some(reality(0, 0, 0, 0, 0, 1, false)),
-            picks: vec![],
-            unresolved: vec![],
+            )])
         };
         let rendered = render(
             &plan,
@@ -2479,26 +2358,15 @@ mod tests {
     #[test]
     fn an_unknown_row_names_the_glyph_and_the_reason() {
         let plan = PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
             against_revision: Some(5),
-            ops: vec![observed_op(
+            reality: Some(reality(0, 0, 0, 1, 0, 0, false)),
+            ..plan_of(vec![observed_op(
                 &["web", "nginx"],
                 "file:/etc/app/creds.conf",
                 Action::Install,
                 Observed::Unknown,
                 Some(Unobservable::Sealed),
-            )],
-            reloads: vec![],
-            summary: PlanSummary {
-                install: 1,
-                replace: 0,
-                remove: 0,
-                noop: 0,
-            },
-            reality: Some(reality(0, 0, 0, 1, 0, 0, false)),
-            picks: vec![],
-            unresolved: vec![],
+            )])
         };
         let rendered = render(
             &plan,
@@ -2531,20 +2399,9 @@ mod tests {
             })
             .collect();
         let plan = PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
             against_revision: Some(5),
-            ops,
-            reloads: vec![],
-            summary: PlanSummary {
-                install: 30,
-                replace: 0,
-                remove: 0,
-                noop: 0,
-            },
             reality: Some(reality(0, 0, 0, 30, 0, 0, false)),
-            picks: vec![],
-            unresolved: vec![],
+            ..plan_of(ops)
         };
         let rendered = render(
             &plan,
@@ -2563,10 +2420,9 @@ mod tests {
 
     fn tri_kind_matched_plan() -> PlanResponse {
         PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
             against_revision: Some(5),
-            ops: vec![
+            reality: Some(reality(3, 0, 0, 0, 0, 0, true)),
+            ..plan_of(vec![
                 observed_op(
                     &["web"],
                     "apt:nginx",
@@ -2588,17 +2444,7 @@ mod tests {
                     Observed::Realized,
                     None,
                 ),
-            ],
-            reloads: vec![],
-            summary: PlanSummary {
-                install: 3,
-                replace: 0,
-                remove: 0,
-                noop: 0,
-            },
-            reality: Some(reality(3, 0, 0, 0, 0, 0, true)),
-            picks: vec![],
-            unresolved: vec![],
+            ])
         }
     }
 
@@ -2644,7 +2490,7 @@ mod tests {
 
     #[test]
     fn a_plan_with_no_prior_revision_and_no_flag_hints_at_against_host() {
-        let mut plan = install_only(vec![op(&["web"], "apt:nginx", Action::Install)]);
+        let mut plan = plan_of(vec![op(&["web"], "apt:nginx", Action::Install)]);
         plan.against_revision = None;
         let rendered = render(&plan, &RenderOptions::default());
         assert!(rendered
@@ -2668,8 +2514,8 @@ mod tests {
         // column [`render`] then declines to draw (`show_host` there is
         // `options.against_host && plan.reality.is_some()`), or a caller
         // reads "against the host" and finds nothing under it.
-        let plan = install_only(vec![op(&["web"], "apt:nginx", Action::Install)]);
-        assert!(plan.reality.is_none(), "install_only carries no reality");
+        let plan = plan_of(vec![op(&["web"], "apt:nginx", Action::Install)]);
+        assert!(plan.reality.is_none(), "plan_of carries no reality");
         let rendered = render(
             &plan,
             &RenderOptions {
@@ -2688,20 +2534,9 @@ mod tests {
         // With no ops there are no host steps and no host summary line, so a
         // lone "host" heading with nothing under it would be pure noise.
         let plan = PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
             against_revision: Some(5),
-            ops: vec![],
-            reloads: vec![],
-            summary: PlanSummary {
-                install: 0,
-                replace: 0,
-                remove: 0,
-                noop: 0,
-            },
             reality: Some(reality(0, 0, 0, 0, 0, 0, false)),
-            picks: vec![],
-            unresolved: vec![],
+            ..plan_of(vec![])
         };
         let rendered = render(
             &plan,
@@ -2718,7 +2553,7 @@ mod tests {
 
     #[test]
     fn a_plan_against_a_revision_does_not_hint() {
-        let mut plan = install_only(vec![op(&["web"], "apt:nginx", Action::Install)]);
+        let mut plan = plan_of(vec![op(&["web"], "apt:nginx", Action::Install)]);
         plan.against_revision = Some(2);
         let rendered = render(&plan, &RenderOptions::default());
         assert!(!rendered.contains("--against-host"), "{rendered}");
@@ -2754,26 +2589,15 @@ mod tests {
     #[test]
     fn no_color_mode_emits_no_sgr_codes_in_the_host_block() {
         let plan = PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
             against_revision: Some(5),
-            ops: vec![observed_op(
+            reality: Some(reality(0, 1, 0, 0, 0, 0, false)),
+            ..plan_of(vec![observed_op(
                 &["web"],
                 "apt:nginx",
                 Action::Install,
                 Observed::Divergent,
                 None,
-            )],
-            reloads: vec![],
-            summary: PlanSummary {
-                install: 1,
-                replace: 0,
-                remove: 0,
-                noop: 0,
-            },
-            reality: Some(reality(0, 1, 0, 0, 0, 0, false)),
-            picks: vec![],
-            unresolved: vec![],
+            )])
         };
         let plain = render(
             &plan,

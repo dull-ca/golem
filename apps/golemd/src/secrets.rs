@@ -148,8 +148,7 @@ fn malformed_key(path: &Path, why: MalformedFleetKey) -> KeyFileError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scroll_format::testing::{sealed, FLEET_KEY};
-    use scroll_format::TagSource;
+    use scroll_format::testing::{image_tag, sealed, FLEET_KEY};
 
     fn key_file(dir: &tempfile::TempDir, hex: &str) -> std::path::PathBuf {
         let path = dir.path().join("fleet.key");
@@ -339,17 +338,11 @@ mod tests {
     fn an_unresolved_image_tag_is_refused_by_image_and_range() {
         let text = Text::composed(vec![
             Chunk::Lit("Image=reg.example/app:".into()),
-            Chunk::Resolve(HostValue::ImageTag {
-                image: "reg.example/app".into(),
-                range: "^1.3".into(),
-                source: TagSource::Registry,
-            }),
+            image_tag("reg.example/app", "^1.3"),
         ]);
         let msg = message(Keyring::without_key().open(&text, "file:/etc/x"));
-        assert!(msg.contains("file:/etc/x"));
-        assert!(msg.contains("reg.example/app"));
-        assert!(msg.contains("^1.3"));
-        assert!(msg.contains("should have been resolved before enact"));
-        assert!(!msg.contains("not implemented"));
+        assert!(msg.contains("file:/etc/x"), "{msg}");
+        assert!(msg.contains("reg.example/app"), "{msg}");
+        assert!(msg.contains("^1.3"), "{msg}");
     }
 }

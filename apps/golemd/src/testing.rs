@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use scroll_format::testing::{branch, manifest_bytes};
@@ -6,7 +6,10 @@ use scroll_format::{content_id, ContentId, Entry, Glyph, Perms, Scroll, Text};
 
 use crate::config::{OnExhaustConfig, RetryConfig};
 use crate::foreman::Foreman;
+use crate::host::CommandSink;
+use crate::image_tags::{TagError, TagLister};
 use crate::journal::{AttemptPhase, GlyphOp, Inverse, Outcome, WalAction, WalStepState};
+use crate::observe::{Observation, Observations, Unknowable};
 use crate::planroom::{MemoryPlanRoom, PlanRoom};
 use crate::reconciler::{inverse_of, EnactError, EnactResult, Reconciler};
 use crate::report::{FailPhase, GlyphLine, GlyphOutcome, ReconcileReport, UnitOutcome};
@@ -38,6 +41,15 @@ pub fn rollback_on_exhaust(max_attempts: u32) -> RetryConfig {
         max_attempts,
         base_delay_ms: 0,
         on_exhaust: OnExhaustConfig::Rollback,
+        ..Default::default()
+    }
+}
+
+pub fn keep_on_exhaust(max_attempts: u32) -> RetryConfig {
+    RetryConfig {
+        max_attempts,
+        base_delay_ms: 0,
+        on_exhaust: OnExhaustConfig::Keep,
         ..Default::default()
     }
 }
@@ -108,6 +120,77 @@ pub fn failed_units(report: &ReconcileReport) -> Vec<FailedUnitView> {
             (unit.unit_path.clone(), unit.outcome, undone, failures)
         })
         .collect()
+}
+
+pub fn failed_units_json(report: &ReconcileReport) -> Vec<serde_json::Value> {
+    let mut units: Vec<serde_json::Value> = report
+        .units
+        .iter()
+        .filter(|unit| !unit.failures.is_empty())
+        .map(|unit| {
+            serde_json::json!({
+                "unit_path": unit.unit_path,
+                "outcome": unit.outcome,
+                "failures": unit.failures,
+                "failed_glyphs": unit
+                    .glyphs
+                    .iter()
+                    .filter(|line| line.outcome == GlyphOutcome::Failed)
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    units.sort_by_key(|unit| unit["unit_path"].to_string());
+    units
+}
+
+#[derive(Default)]
+pub struct FakeRegistry {
+    tags: Mutex<BTreeMap<String, Vec<String>>>,
+    unreachable: Mutex<BTreeSet<String>>,
+    listed: Mutex<Vec<String>>,
+}
+
+impl FakeRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn publish(&self, image: &str, tags: &[&str]) {
+        self.tags
+            .lock()
+            .unwrap()
+            .entry(image.to_string())
+            .or_default()
+            .extend(tags.iter().map(|tag| tag.to_string()));
+    }
+
+    pub fn go_dark(&self, image: &str) {
+        self.unreachable.lock().unwrap().insert(image.to_string());
+    }
+
+    pub fn listed(&self) -> Vec<String> {
+        self.listed.lock().unwrap().clone()
+    }
+}
+
+impl TagLister for FakeRegistry {
+    fn list_tags(&self, image: &str) -> Result<Vec<String>, TagError> {
+        self.listed.lock().unwrap().push(image.to_string());
+        if self.unreachable.lock().unwrap().contains(image) {
+            return Err(TagError::SkopeoFailed {
+                image: image.to_string(),
+                detail: "registry unreachable".to_string(),
+            });
+        }
+        Ok(self
+            .tags
+            .lock()
+            .unwrap()
+            .get(image)
+            .cloned()
+            .unwrap_or_default())
+    }
 }
 
 pub struct CrashedAttempt<'r> {
@@ -434,5 +517,125 @@ impl Reconciler for MemoryHost {
             )));
         }
         Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct ContainerHost {
+    files: MemoryFiles,
+    stopped: Mutex<BTreeSet<String>>,
+    restarts: Mutex<Vec<String>>,
+    failing_restarts: Mutex<BTreeMap<String, String>>,
+    failing_starts: Mutex<BTreeMap<String, String>>,
+}
+
+impl ContainerHost {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn file(&self, path: &str) -> Option<String> {
+        self.files.read(path)
+    }
+
+    pub fn restarts(&self) -> Vec<String> {
+        self.restarts.lock().unwrap().clone()
+    }
+
+    pub fn fail_restart_of(&self, unit: &str, while_a_file_holds: &str) {
+        self.failing_restarts
+            .lock()
+            .unwrap()
+            .insert(unit.to_string(), while_a_file_holds.to_string());
+    }
+
+    pub fn fail_start_of(&self, unit: &str, while_a_file_holds: &str) {
+        self.failing_starts
+            .lock()
+            .unwrap()
+            .insert(unit.to_string(), while_a_file_holds.to_string());
+    }
+
+    pub fn stop_unit(&self, unit: &str) {
+        self.stopped.lock().unwrap().insert(unit.to_string());
+    }
+
+    pub fn is_running(&self, unit: &str) -> bool {
+        !self.stopped.lock().unwrap().contains(unit)
+    }
+
+    fn scripted_to_fail(&self, failing: &Mutex<BTreeMap<String, String>>, unit: &str) -> bool {
+        failing
+            .lock()
+            .unwrap()
+            .get(unit)
+            .is_some_and(|needle| self.files.any_holds(needle))
+    }
+}
+
+impl Reconciler for ContainerHost {
+    fn apply(&self, glyph: &Glyph, cid: ContentId) -> EnactResult<Outcome> {
+        let (inverse, changed) = match glyph {
+            Glyph::Filesystem {
+                path,
+                entry: Entry::File { contents, perms },
+            } => self.files.write(path, contents, perms)?,
+            Glyph::LineInFile { line, .. } if line.plain().is_none() => {
+                return Err(EnactError::Fatal("unresolved line".to_string()))
+            }
+            _ => (inverse_of(glyph), true),
+        };
+        Ok(Outcome {
+            op: GlyphOp::Install {
+                cid,
+                glyph: glyph.clone(),
+            },
+            cid,
+            inverse,
+            changed,
+        })
+    }
+
+    fn reverse(&self, outcome: &Outcome) -> EnactResult<()> {
+        self.files.reverse(&outcome.inverse);
+        Ok(())
+    }
+
+    fn observe(&self, ops: &[GlyphOp]) -> Observations {
+        ops.iter()
+            .map(|op| {
+                let observation = match op.glyph() {
+                    Glyph::Filesystem {
+                        path,
+                        entry: Entry::File { contents, .. },
+                    } => match contents.plain() {
+                        None => Observation::Unknown(Unknowable::Sealed),
+                        Some(wanted) if self.files.read(path).as_deref() == Some(wanted) => {
+                            Observation::Realized
+                        }
+                        Some(_) => Observation::Divergent,
+                    },
+                    _ => Observation::Realized,
+                };
+                (op.key(), observation)
+            })
+            .collect()
+    }
+
+    fn restart_unit(&self, unit: &str) -> EnactResult<()> {
+        self.restarts.lock().unwrap().push(unit.to_string());
+        if self.scripted_to_fail(&self.failing_restarts, unit) {
+            return Err(EnactError::Retryable(format!(
+                "{unit} failed to restart: image not found"
+            )));
+        }
+        Ok(())
+    }
+
+    fn converge_service(&self, unit: &str, _sink: &mut CommandSink<'_>) -> EnactResult<bool> {
+        if self.scripted_to_fail(&self.failing_starts, unit) {
+            return Err(EnactError::Retryable(format!("{unit} failed to start")));
+        }
+        Ok(self.stopped.lock().unwrap().remove(unit))
     }
 }

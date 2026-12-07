@@ -1,33 +1,9 @@
-use std::fs;
-use std::path::PathBuf;
-
 use emet::{compile_file, compile_file_all, Phase};
 
-struct Project {
-    root: PathBuf,
+mod support {
+    pub mod project;
 }
-
-impl Project {
-    fn new(tag: &str) -> Project {
-        let root = std::env::temp_dir().join(format!("emet_libpath_{tag}_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        Project { root }
-    }
-
-    fn write(&self, rel: &str, contents: &str) -> PathBuf {
-        let path = self.root.join(rel);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, contents).unwrap();
-        path
-    }
-}
-
-impl Drop for Project {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
+use support::project::Project;
 
 fn scroll_keys(c: &emet::Compiled) -> Vec<String> {
     c.scrolls
@@ -38,7 +14,7 @@ fn scroll_keys(c: &emet::Compiled) -> Vec<String> {
 
 #[test]
 fn library_in_search_path_imports_from_a_different_directory() {
-    let p = Project::new("crossdir");
+    let p = Project::new();
     p.write("emet.json", r#"{ "source-directories": ["lib"] }"#);
     p.write(
         "lib/Pkgs.emet",
@@ -55,7 +31,7 @@ fn library_in_search_path_imports_from_a_different_directory() {
 
 #[test]
 fn exposing_across_the_search_path_brings_name_unqualified() {
-    let p = Project::new("exposing");
+    let p = Project::new();
     p.write("emet.json", r#"{ "source-directories": ["lib"] }"#);
     p.write(
         "lib/Pkgs.emet",
@@ -72,7 +48,7 @@ fn exposing_across_the_search_path_brings_name_unqualified() {
 
 #[test]
 fn entry_directory_wins_over_a_library_of_the_same_name() {
-    let p = Project::new("precedence");
+    let p = Project::new();
     p.write("emet.json", r#"{ "source-directories": ["lib"] }"#);
     p.write(
         "lib/Pkgs.emet",
@@ -93,7 +69,7 @@ fn entry_directory_wins_over_a_library_of_the_same_name() {
 
 #[test]
 fn a_cycle_across_the_search_path_is_rejected() {
-    let p = Project::new("cycle");
+    let p = Project::new();
     p.write("emet.json", r#"{ "source-directories": ["lib"] }"#);
     p.write(
         "lib/Ring.emet",
@@ -114,7 +90,7 @@ fn a_cycle_across_the_search_path_is_rejected() {
 
 #[test]
 fn manifest_is_discovered_by_walking_up_from_the_entry() {
-    let p = Project::new("walkup");
+    let p = Project::new();
     p.write("emet.json", r#"{ "source-directories": ["lib"] }"#);
     p.write(
         "lib/Pkgs.emet",
@@ -131,7 +107,7 @@ fn manifest_is_discovered_by_walking_up_from_the_entry() {
 
 #[test]
 fn without_a_manifest_only_the_entry_directory_resolves() {
-    let p = Project::new("nomanifest");
+    let p = Project::new();
     p.write(
         "lib/Pkgs.emet",
         "module Pkgs exposing (web)\nweb : AptPackage\nweb = aptPackage { name = \"nginx\" }\n",
@@ -153,7 +129,7 @@ fn without_a_manifest_only_the_entry_directory_resolves() {
 
 #[test]
 fn parse_error_msg_has_no_filename_prefix() {
-    let p = Project::new("noprefix");
+    let p = Project::new();
     let entry = p.write("Main.emet", "main = [ \"a\" ");
 
     let errors = compile_file_all(&entry).expect_err("unclosed bracket is a parse error");
@@ -172,7 +148,7 @@ fn parse_error_msg_has_no_filename_prefix() {
 
 #[test]
 fn parse_error_identifies_the_imported_module() {
-    let p = Project::new("importedparse");
+    let p = Project::new();
     p.write("emet.json", r#"{ "source-directories": ["lib"] }"#);
     p.write(
         "lib/Pkgs.emet",

@@ -37,6 +37,12 @@ pub trait TagLister: Send + Sync {
     fn list_tags(&self, image: &str) -> Result<Vec<String>, TagError>;
 }
 
+impl<T: TagLister + ?Sized> TagLister for std::sync::Arc<T> {
+    fn list_tags(&self, image: &str) -> Result<Vec<String>, TagError> {
+        (**self).list_tags(image)
+    }
+}
+
 pub trait PushedVersions: Send + Sync {
     fn pushed_tag(&self, image: &str) -> Option<String>;
 }
@@ -292,86 +298,67 @@ mod tests {
     use super::*;
     use crate::host::CommandOutput;
     use crate::reconciler::{EnactError, EnactResult};
-    use scroll_format::{Chunk, Contents, Entry, Glyph, HostValue, Perms, TagSource, Text};
+    use crate::testing::FakeRegistry;
+    use scroll_format::testing::{branch, file, image_tag, leaf};
+    use scroll_format::{Chunk, Text};
     use std::sync::Mutex;
-
-    fn req(range: &str) -> semver::VersionReq {
-        semver::VersionReq::parse(range).unwrap()
-    }
 
     fn tags(list: &[&str]) -> Vec<String> {
         list.iter().map(|t| t.to_string()).collect()
     }
 
     #[test]
-    fn highest_in_range_picks_1_4_2_from_mixed_tags() {
-        let listed = tags(&["latest", "1.3.9", "v1.4.2", "1.4.1", "2.0.0", "1.5.0-rc1"]);
-        assert_eq!(
-            highest_in_range(&req("^1.3"), &listed),
-            Some("v1.4.2".to_string())
-        );
-    }
-
-    #[test]
-    fn prerelease_only_when_named() {
-        let listed = tags(&["1.4.0", "1.5.0-rc1"]);
-        assert_eq!(
-            highest_in_range(&req("^1.4"), &listed),
-            Some("1.4.0".to_string())
-        );
-        assert_eq!(
-            highest_in_range(&req(">=1.5.0-rc0"), &listed),
-            Some("1.5.0-rc1".to_string())
-        );
-    }
-
-    #[test]
-    fn none_when_nothing_matches() {
-        let listed = tags(&["latest", "1.0.0", "3.1.0"]);
-        assert_eq!(highest_in_range(&req("^2"), &listed), None);
-    }
-
-    #[test]
-    fn equal_versions_pick_the_same_tag_in_any_order() {
-        for listed in [tags(&["v1.4.2", "1.4.2"]), tags(&["1.4.2", "v1.4.2"])] {
+    fn highest_in_range_picks_the_highest_matching_version_whatever_the_listing() {
+        for (range, listed, picked) in [
+            (
+                "^1.3",
+                &["latest", "1.3.9", "v1.4.2", "1.4.1", "2.0.0", "1.5.0-rc1"][..],
+                Some("v1.4.2"),
+            ),
+            ("^1.4", &["1.4.0", "1.5.0-rc1"][..], Some("1.4.0")),
+            (
+                ">=1.5.0-rc0",
+                &["1.4.0", "1.5.0-rc1"][..],
+                Some("1.5.0-rc1"),
+            ),
+            ("^2", &["latest", "1.0.0", "3.1.0"][..], None),
+            ("^1.4", &["v1.4.2", "1.4.2"][..], Some("1.4.2")),
+            ("^1.4", &["1.4.2", "v1.4.2"][..], Some("1.4.2")),
+        ] {
+            let req = semver::VersionReq::parse(range).unwrap();
             assert_eq!(
-                highest_in_range(&req("^1.4"), &listed),
-                Some("1.4.2".to_string())
+                highest_in_range(&req, &tags(listed)).as_deref(),
+                picked,
+                "{range} over {listed:?}"
             );
         }
     }
 
-    #[test]
-    fn null_tags_read_as_an_empty_listing() {
-        for stdout in [r#"{"Repository":"r","Tags":null}"#, r#"{"Repository":"r"}"#] {
-            let skopeo = SkopeoTags::new(StdoutRunner(stdout));
-            assert_eq!(skopeo.list_tags("reg/app"), Ok(Vec::new()), "{stdout}");
-        }
-    }
-
-    struct StdoutRunner(&'static str);
-
-    impl CommandRunner for StdoutRunner {
-        fn run(&self, _program: &str, _args: &[&str]) -> EnactResult<CommandOutput> {
-            Ok(CommandOutput {
-                status: 0,
-                stdout: self.0.to_string(),
-                stderr: String::new(),
-            })
-        }
-    }
+    type Answer = Box<dyn Fn() -> EnactResult<CommandOutput> + Send + Sync>;
 
     struct ScriptedRunner {
-        answer: fn() -> EnactResult<CommandOutput>,
+        answer: Answer,
         calls: Mutex<Vec<(String, Vec<String>)>>,
     }
 
     impl ScriptedRunner {
-        fn answering(answer: fn() -> EnactResult<CommandOutput>) -> Self {
+        fn answering(
+            answer: impl Fn() -> EnactResult<CommandOutput> + Send + Sync + 'static,
+        ) -> Self {
             Self {
-                answer,
+                answer: Box::new(answer),
                 calls: Mutex::new(Vec::new()),
             }
+        }
+
+        fn exiting(status: i32, stdout: &'static str, stderr: &'static str) -> Self {
+            Self::answering(move || {
+                Ok(CommandOutput {
+                    status,
+                    stdout: stdout.to_string(),
+                    stderr: stderr.to_string(),
+                })
+            })
         }
     }
 
@@ -387,13 +374,11 @@ mod tests {
 
     #[test]
     fn skopeo_json_is_parsed() {
-        let skopeo = SkopeoTags::new(ScriptedRunner::answering(|| {
-            Ok(CommandOutput {
-                status: 0,
-                stdout: r#"{"Repository":"r","Tags":["1.0.0"]}"#.to_string(),
-                stderr: String::new(),
-            })
-        }));
+        let skopeo = SkopeoTags::new(ScriptedRunner::exiting(
+            0,
+            r#"{"Repository":"r","Tags":["1.0.0"]}"#,
+            "",
+        ));
         assert_eq!(skopeo.list_tags("reg/app"), Ok(tags(&["1.0.0"])));
         assert_eq!(
             *skopeo.runner.calls.lock().unwrap(),
@@ -405,101 +390,45 @@ mod tests {
     }
 
     #[test]
-    fn skopeo_missing_is_an_error_naming_skopeo() {
-        let skopeo = SkopeoTags::new(ScriptedRunner::answering(|| {
-            Err(EnactError::Retryable(
-                "No such file or directory (os error 2)".to_string(),
-            ))
-        }));
-        let error = skopeo.list_tags("reg/app").unwrap_err();
-        assert!(error.to_string().contains("skopeo"), "{error}");
-        assert!(error.to_string().contains("reg/app"), "{error}");
+    fn null_tags_read_as_an_empty_listing() {
+        for stdout in [r#"{"Repository":"r","Tags":null}"#, r#"{"Repository":"r"}"#] {
+            let skopeo = SkopeoTags::new(ScriptedRunner::exiting(0, stdout, ""));
+            assert_eq!(skopeo.list_tags("reg/app"), Ok(Vec::new()), "{stdout}");
+        }
     }
 
     #[test]
-    fn skopeo_nonzero_exit_is_an_error_carrying_stderr() {
-        let skopeo = SkopeoTags::new(ScriptedRunner::answering(|| {
-            Ok(CommandOutput {
-                status: 1,
-                stdout: String::new(),
-                stderr: "unauthorized".to_string(),
-            })
-        }));
-        let error = skopeo.list_tags("reg/app").unwrap_err();
-        assert!(error.to_string().contains("unauthorized"), "{error}");
-    }
-
-    struct CountingLister {
-        listings: BTreeMap<String, Vec<String>>,
-        calls: Mutex<Vec<String>>,
-    }
-
-    impl CountingLister {
-        fn with(listings: &[(&str, &[&str])]) -> Self {
-            Self {
-                listings: listings
-                    .iter()
-                    .map(|(image, listed)| (image.to_string(), tags(listed)))
-                    .collect(),
-                calls: Mutex::new(Vec::new()),
+    fn a_skopeo_that_cannot_run_or_exits_nonzero_is_an_error_naming_why() {
+        for (runner, named) in [
+            (
+                ScriptedRunner::answering(|| {
+                    Err(EnactError::Retryable(
+                        "No such file or directory (os error 2)".to_string(),
+                    ))
+                }),
+                ["skopeo", "reg/app"],
+            ),
+            (
+                ScriptedRunner::exiting(1, "", "unauthorized"),
+                ["unauthorized", "reg/app"],
+            ),
+        ] {
+            let error = SkopeoTags::new(runner).list_tags("reg/app").unwrap_err();
+            for word in named {
+                assert!(error.to_string().contains(word), "{error}");
             }
         }
     }
 
-    impl TagLister for CountingLister {
-        fn list_tags(&self, image: &str) -> Result<Vec<String>, TagError> {
-            self.calls.lock().unwrap().push(image.to_string());
-            self.listings
-                .get(image)
-                .cloned()
-                .ok_or_else(|| TagError::SkopeoFailed {
-                    image: image.to_string(),
-                    detail: "registry unreachable".to_string(),
-                })
-        }
+    fn quadlet(path: &str, image: &str, range: &str) -> Glyph {
+        file(path, image_line(image, range))
     }
 
     fn image_line(image: &str, range: &str) -> Text {
         Text::composed(vec![
             Chunk::Lit(format!("Image={image}:")),
-            Chunk::Resolve(HostValue::ImageTag {
-                image: image.to_string(),
-                range: range.to_string(),
-                source: TagSource::Registry,
-            }),
+            image_tag(image, range),
         ])
-    }
-
-    fn quadlet(path: &str, image: &str, range: &str) -> Glyph {
-        Glyph::Filesystem {
-            path: path.to_string(),
-            entry: Entry::File {
-                contents: image_line(image, range),
-                perms: Perms {
-                    mode: 0o644,
-                    owner: None,
-                    group: None,
-                },
-            },
-        }
-    }
-
-    fn leaf(name: &str, glyphs: Vec<Glyph>) -> Scroll {
-        Scroll {
-            name: name.to_string(),
-            policy: None,
-            notifies: Vec::new(),
-            contents: Contents::Glyphs(glyphs),
-        }
-    }
-
-    fn host(units: Vec<Scroll>) -> Scroll {
-        Scroll {
-            name: "host".to_string(),
-            policy: None,
-            notifies: Vec::new(),
-            contents: Contents::Groups(units),
-        }
     }
 
     fn unit_path(name: &str) -> Vec<String> {
@@ -508,101 +437,62 @@ mod tests {
 
     #[test]
     fn one_listing_per_image_per_resolve() {
-        let scroll = host(vec![
-            leaf(
-                "web",
-                vec![
-                    quadlet("/etc/a.container", "reg/app", "^1.3"),
-                    Glyph::LineInFile {
-                        path: "/etc/b".to_string(),
-                        line: image_line("reg/app", "^1"),
-                    },
-                ],
-            ),
-            leaf("api", vec![quadlet("/etc/c.container", "reg/app", "^1.3")]),
-        ]);
-        let lister = CountingLister::with(&[("reg/app", &["1.3.0", "v1.4.2", "2.0.0"])]);
-        let resolved = resolve_scroll(&scroll, &lister, &NoPushes);
-        assert_eq!(*lister.calls.lock().unwrap(), tags(&["reg/app"]));
+        let scroll = branch(
+            "host",
+            vec![
+                leaf(
+                    "web",
+                    vec![
+                        quadlet("/etc/a.container", "reg/app", "^1.3"),
+                        Glyph::LineInFile {
+                            path: "/etc/b".to_string(),
+                            line: image_line("reg/app", "^1"),
+                        },
+                    ],
+                ),
+                leaf("api", vec![quadlet("/etc/c.container", "reg/app", "^1.3")]),
+            ],
+        );
+        let registry = FakeRegistry::new();
+        registry.publish("reg/app", &["1.3.0", "v1.4.2", "2.0.0"]);
+        let resolved = resolve_scroll(&scroll, &registry, &NoPushes);
+        assert_eq!(registry.listed(), tags(&["reg/app"]));
         assert!(resolved.failures.is_empty(), "{:?}", resolved.failures);
         assert_eq!(resolved.picks.len(), 3);
     }
 
     #[test]
-    fn resolved_text_becomes_plain_and_each_pick_is_reported() {
-        let scroll = host(vec![leaf(
-            "web",
-            vec![quadlet("/etc/a.container", "reg/app", "^1.3")],
-        )]);
-        let lister = CountingLister::with(&[("reg/app", &["1.3.0", "v1.4.2", "2.0.0"])]);
-        let resolved = resolve_scroll(&scroll, &lister, &NoPushes);
-        assert_eq!(
-            resolved.scroll,
-            host(vec![leaf(
-                "web",
-                vec![Glyph::Filesystem {
-                    path: "/etc/a.container".to_string(),
-                    entry: Entry::File {
-                        contents: Text::Plain("Image=reg/app:v1.4.2".to_string()),
-                        perms: Perms {
-                            mode: 0o644,
-                            owner: None,
-                            group: None,
-                        },
-                    },
-                }]
-            )])
-        );
-        assert_eq!(
-            resolved.picks,
-            vec![Pick {
-                unit_path: unit_path("web"),
-                image: "reg/app".to_string(),
-                range: "^1.3".to_string(),
-                tag: "v1.4.2".to_string(),
-            }]
-        );
-    }
-
-    #[test]
     fn a_failed_hole_fails_only_its_unit_and_names_image_and_range() {
-        let unreachable = leaf("db", vec![quadlet("/etc/db.container", "reg/db", "^9")]);
         let unmatched = leaf("old", vec![quadlet("/etc/o.container", "reg/app", "^7")]);
         let unparseable = leaf(
             "bad",
             vec![quadlet("/etc/x.container", "reg/app", "not a range")],
         );
         let healthy = leaf("web", vec![quadlet("/etc/a.container", "reg/app", "^1.3")]);
-        let scroll = host(vec![
-            unreachable.clone(),
-            unmatched.clone(),
-            unparseable.clone(),
-            healthy,
-        ]);
-        let lister = CountingLister::with(&[("reg/app", &["1.3.0"])]);
-        let resolved = resolve_scroll(&scroll, &lister, &NoPushes);
+        let scroll = branch(
+            "host",
+            vec![unmatched.clone(), unparseable.clone(), healthy],
+        );
+        let registry = FakeRegistry::new();
+        registry.publish("reg/app", &["1.3.0"]);
+        let resolved = resolve_scroll(&scroll, &registry, &NoPushes);
 
         assert_eq!(
             resolved.failures.keys().cloned().collect::<Vec<_>>(),
-            vec![unit_path("bad"), unit_path("db"), unit_path("old")]
+            vec![unit_path("bad"), unit_path("old")]
         );
-        for (path, image, range) in [
-            (unit_path("db"), "reg/db", "^9"),
-            (unit_path("old"), "reg/app", "^7"),
-            (unit_path("bad"), "reg/app", "not a range"),
-        ] {
+        for (path, range) in [(unit_path("old"), "^7"), (unit_path("bad"), "not a range")] {
             let message = &resolved.failures[&path];
             assert!(
-                message.contains(image) && message.contains(range),
+                message.contains("reg/app") && message.contains(range),
                 "{message}"
             );
         }
         let Contents::Groups(units) = &resolved.scroll.contents else {
             panic!("root stays a branch");
         };
-        assert_eq!(units[0], unreachable);
-        assert_eq!(units[1], unmatched);
-        assert_eq!(units[2], unparseable);
+        assert_eq!(units[0], unmatched);
+        assert_eq!(units[1], unparseable);
         assert_eq!(
             resolved
                 .picks

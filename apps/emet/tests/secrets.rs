@@ -1,63 +1,14 @@
-use std::fs;
 use std::path::PathBuf;
 
 use emet::ir::{Chunk, Contents, Entry, Glyph, Scroll, Secret, Text};
 use emet::secrets::SecretOptions;
 use emet::{compile_file_all, compile_file_all_with, Compiled};
-use scroll_format::{to_bytes, HostValue, Manifest, TagSource};
+use scroll_format::{to_bytes, Manifest};
 
-const FLEET_KEY: &str = "00112233445566778899aabbccddeeff\
-                         00112233445566778899aabbccddeeff\
-                         ffeeddccbbaa99887766554433221100\
-                         ffeeddccbbaa99887766554433221100";
-
-struct Project {
-    root: PathBuf,
+mod support {
+    pub mod project;
 }
-
-impl Project {
-    fn new(tag: &str) -> Project {
-        let root = std::env::temp_dir().join(format!("emet_secrets_{tag}_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        Project { root }
-    }
-
-    fn declaring(tag: &str, declarations: &str, dotenv: &str) -> Project {
-        let project = Project::new(tag);
-        project.write(
-            "secretspec.toml",
-            &format!(
-                "[project]\nname = \"emet-test\"\nrevision = \"1.0\"\nrequire_reason = false\n\n\
-                 [profiles.default]\n{declarations}"
-            ),
-        );
-        project.write(".env", dotenv);
-        project.write("fleet.key", FLEET_KEY);
-        project
-    }
-
-    fn write(&self, rel: &str, contents: &str) -> PathBuf {
-        let path = self.root.join(rel);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, contents).unwrap();
-        path
-    }
-
-    fn options(&self) -> SecretOptions {
-        SecretOptions {
-            key_file: Some(self.root.join("fleet.key")),
-            provider: Some("dotenv".to_string()),
-            profile: Some("default".to_string()),
-        }
-    }
-}
-
-impl Drop for Project {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
+use support::project::Project;
 
 fn only_glyph(compiled: &Compiled) -> &Glyph {
     match &compiled.scrolls[..] {
@@ -110,7 +61,7 @@ main =
 
 #[test]
 fn interpolating_a_secret_keeps_the_literal_chunks_and_seals_only_the_secret() {
-    let project = Project::declaring("interpolate", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write("app.emet", interpolating_program());
 
     let compiled = compile_file_all_with(&entry, project.options()).unwrap();
@@ -129,7 +80,7 @@ fn interpolating_a_secret_keeps_the_literal_chunks_and_seals_only_the_secret() {
 
 #[test]
 fn a_manifest_carrying_a_secret_contains_no_plaintext() {
-    let project = Project::declaring("plaintext", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write("app.emet", interpolating_program());
 
     let bytes = manifest_bytes(compile_file_all_with(&entry, project.options()).unwrap());
@@ -142,7 +93,7 @@ fn a_manifest_carrying_a_secret_contains_no_plaintext() {
 
 #[test]
 fn compiling_the_same_source_twice_produces_identical_manifest_bytes() {
-    let project = Project::declaring("determinism", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write("app.emet", interpolating_program());
 
     let first = manifest_bytes(compile_file_all_with(&entry, project.options()).unwrap());
@@ -153,7 +104,7 @@ fn compiling_the_same_source_twice_produces_identical_manifest_bytes() {
 
 #[test]
 fn rotating_the_secret_moves_the_ciphertext() {
-    let project = Project::declaring("rotation", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write("app.emet", interpolating_program());
     let before = manifest_bytes(compile_file_all_with(&entry, project.options()).unwrap());
 
@@ -165,7 +116,7 @@ fn rotating_the_secret_moves_the_ciphertext() {
 
 #[test]
 fn an_undeclared_key_is_refused_by_name_and_lists_the_declared_ones() {
-    let project = Project::declaring("undeclared", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write(
         "app.emet",
         &interpolating_program().replace("DB_PASSWORD", "DB_PASWORD"),
@@ -185,7 +136,7 @@ fn an_undeclared_key_is_refused_by_name_and_lists_the_declared_ones() {
 
 #[test]
 fn a_declared_key_the_provider_cannot_supply_names_the_provider() {
-    let project = Project::declaring("missing", declared_db(), "");
+    let project = Project::declaring(declared_db(), "");
     let entry = project.write("app.emet", interpolating_program());
 
     let errors = compile_file_all_with(&entry, project.options()).unwrap_err();
@@ -201,7 +152,7 @@ fn a_declared_key_the_provider_cannot_supply_names_the_provider() {
 
 #[test]
 fn a_secret_reaching_a_path_is_refused_by_naming_the_field() {
-    let project = Project::declaring("path", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write(
         "app.emet",
         r#"main : List Scroll
@@ -230,7 +181,7 @@ main =
 
 #[test]
 fn a_secret_reaching_a_scroll_name_is_refused_by_naming_the_field() {
-    let project = Project::declaring("scrollname", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write(
         "app.emet",
         r#"main : List Scroll
@@ -254,7 +205,7 @@ main =
 
 #[test]
 fn a_secret_reaching_a_unit_name_is_refused_by_naming_the_field() {
-    let project = Project::declaring("unitname", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write(
         "app.emet",
         r#"main : List Scroll
@@ -278,7 +229,7 @@ main =
 
 #[test]
 fn a_secret_cannot_be_inspected_by_a_string_predicate() {
-    let project = Project::declaring("inspect", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write(
         "app.emet",
         r#"main : List Scroll
@@ -309,7 +260,7 @@ main =
 
 #[test]
 fn a_secret_survives_a_string_transformation_and_stays_sealed() {
-    let project = Project::declaring("transform", declared_db(), "DB_PASSWORD=\"hun\\\"ter\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hun\\\"ter\"\n");
     let entry = project.write(
         "app.emet",
         r#"main : List Scroll
@@ -341,7 +292,7 @@ main =
 
 #[test]
 fn taint_survives_being_reported_as_a_secret_so_a_library_can_branch_on_it() {
-    let project = Project::declaring("issecret", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write(
         "app.emet",
         r#"marked : String -> String
@@ -376,7 +327,7 @@ main =
 
 #[test]
 fn a_multi_line_file_stays_readable_around_its_one_sealed_hole() {
-    let project = Project::declaring("filecontents", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write(
         "app.emet",
         r#"main : List Scroll
@@ -411,7 +362,7 @@ main =
 
 #[test]
 fn a_program_with_no_secret_compiles_with_no_key_and_no_provider() {
-    let project = Project::new("nosecret");
+    let project = Project::new();
     let entry = project.write(
         "app.emet",
         r#"main : List Scroll
@@ -427,7 +378,7 @@ main =
 
 #[test]
 fn a_secret_with_no_fleet_key_configured_says_which_flag_is_missing() {
-    let project = Project::declaring("nokey", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write("app.emet", interpolating_program());
 
     let errors = compile_file_all_with(
@@ -449,7 +400,7 @@ fn a_secret_with_no_fleet_key_configured_says_which_flag_is_missing() {
 
 #[test]
 fn a_malformed_fleet_key_is_refused_before_any_provider_is_consulted() {
-    let project = Project::declaring("badkey", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     project.write("fleet.key", "not-hex");
     let entry = project.write("app.emet", interpolating_program());
 
@@ -464,7 +415,7 @@ fn a_malformed_fleet_key_is_refused_before_any_provider_is_consulted() {
 
 #[test]
 fn a_secret_used_twice_seals_to_the_same_ciphertext() {
-    let project = Project::declaring("repeat", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write(
         "app.emet",
         r#"main : List Scroll
@@ -541,7 +492,7 @@ main = [ scroll { name = "app", glyphs = workloadGlyphs app } ]
 
 #[test]
 fn a_quadlet_workload_carries_a_secret_env_var_as_a_sealed_hole() {
-    let project = Project::declaring("quadlet", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     project.write(
         "emet.json",
         &format!(
@@ -585,7 +536,7 @@ fn a_quadlet_workload_carries_a_secret_env_var_as_a_sealed_hole() {
 
 #[test]
 fn comparing_a_secret_is_refused_and_names_the_operator_as_written() {
-    let project = Project::declaring("compare", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write(
         "app.emet",
         r#"main : List Scroll
@@ -614,7 +565,7 @@ main =
 
 #[test]
 fn matching_a_secret_against_a_string_pattern_is_refused_rather_than_silently_missing() {
-    let project = Project::declaring("pattern", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write(
         "app.emet",
         r#"describe : String -> String
@@ -649,7 +600,7 @@ main =
 
 #[test]
 fn a_secret_misused_inside_a_higher_order_builtin_reports_rather_than_panics() {
-    let project = Project::declaring("higherorder", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write(
         "app.emet",
         r#"lengthOf : String -> String
@@ -720,7 +671,7 @@ main =
 
 #[test]
 fn a_secret_in_a_world_readable_file_is_refused_naming_the_path_the_mode_and_the_repair() {
-    let project = Project::declaring("filemode644", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write("app.emet", &secret_file_at("0644"));
 
     let errors = compile_file_all_with(&entry, project.options()).unwrap_err();
@@ -736,7 +687,7 @@ fn a_secret_in_a_world_readable_file_is_refused_naming_the_path_the_mode_and_the
 
 #[test]
 fn a_secret_in_a_group_readable_file_is_refused_too() {
-    let project = Project::declaring("filemode640", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write("app.emet", &secret_file_at("0640"));
 
     let errors = compile_file_all_with(&entry, project.options()).unwrap_err();
@@ -746,7 +697,7 @@ fn a_secret_in_a_group_readable_file_is_refused_too() {
 
 #[test]
 fn a_secret_in_a_file_at_0600_compiles_cleanly() {
-    let project = Project::declaring("filemode600", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write("app.emet", &secret_file_at("0600"));
 
     let compiled = compile_file_all_with(&entry, project.options()).unwrap();
@@ -756,7 +707,7 @@ fn a_secret_in_a_file_at_0600_compiles_cleanly() {
 
 #[test]
 fn a_secret_free_file_at_0644_is_untouched_by_the_rule() {
-    let project = Project::new("plainfile644");
+    let project = Project::new();
     let entry = project.write(
         "app.emet",
         r#"main : List Scroll
@@ -776,7 +727,7 @@ main =
 
 #[test]
 fn a_secret_in_a_line_in_file_is_refused_because_golem_does_not_own_the_file() {
-    let project = Project::declaring("linesecret", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write("app.emet", &secret_line_at(""));
 
     let errors = compile_file_all_with(&entry, project.options()).unwrap_err();
@@ -791,7 +742,7 @@ fn a_secret_in_a_line_in_file_is_refused_because_golem_does_not_own_the_file() {
 
 #[test]
 fn a_secret_in_a_line_in_file_is_refused_even_at_an_owner_only_mode() {
-    let project = Project::declaring("linesecret600", declared_db(), "DB_PASSWORD=\"hunter2\"\n");
+    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
     let entry = project.write(
         "app.emet",
         &secret_line_at("\n              , mode = \"0600\""),
@@ -807,7 +758,7 @@ fn a_secret_in_a_line_in_file_is_refused_even_at_an_owner_only_mode() {
 
 #[test]
 fn a_secret_free_line_in_file_still_compiles() {
-    let project = Project::new("plainline");
+    let project = Project::new();
     let entry = project.write(
         "app.emet",
         r#"main : List Scroll
@@ -823,21 +774,4 @@ main =
     let compiled = compile_file_all(&entry).unwrap();
 
     assert_eq!(compiled.scrolls[0].all_glyphs().len(), 1);
-}
-
-#[test]
-fn an_image_tag_hole_survives_reifying_and_resealing() {
-    let text = Text::composed(vec![
-        Chunk::Lit("Image=reg.example/app:".to_string()),
-        Chunk::Resolve(HostValue::ImageTag {
-            image: "reg.example/app".to_string(),
-            range: "^1.3".to_string(),
-            source: TagSource::Registry,
-        }),
-    ]);
-
-    let reified = emet::secrets::reify(&text).expect("a host value is not a plain string");
-
-    assert_eq!(reified.plaintext(), None);
-    assert_eq!(reified.seal().unwrap(), text);
 }

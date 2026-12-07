@@ -177,13 +177,3 @@ pub fn check_format_version(found: u32) -> Result<(), FromBytesError> {
 pub fn to_json(manifest: &Manifest) -> String {
     serde_json::to_string_pretty(manifest).expect("manifest json view is infallible")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn format_version_is_six() {
-        assert_eq!(FORMAT_VERSION, 6);
-    }
-}

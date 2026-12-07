@@ -1,4 +1,7 @@
-use crate::{to_bytes, Contents, Entry, Glyph, Manifest, Perms, Policy, Scroll, Text};
+use crate::{
+    to_bytes, Chunk, Contents, Entry, Glyph, HostValue, Manifest, Perms, Policy, Scroll, TagSource,
+    Text,
+};
 
 pub fn service(unit: &str) -> Glyph {
     Glyph::SystemdService { unit: unit.into() }
@@ -54,6 +57,14 @@ pub fn sealed(plaintext: &str) -> crate::Secret {
         .unwrap()
         .seal(plaintext.as_bytes())
         .unwrap()
+}
+
+pub fn image_tag(image: &str, range: &str) -> Chunk {
+    Chunk::Resolve(HostValue::ImageTag {
+        image: image.into(),
+        range: range.into(),
+        source: TagSource::Registry,
+    })
 }
 
 pub fn leaf(name: &str, glyphs: Vec<Glyph>) -> Scroll {
