@@ -38,6 +38,19 @@ no wire change — `Perms` already carries the slots, so no `format_version` bum
 The decision text below stands exactly as written; this note records what was
 built against it. Tracked in `docs/TODO.md` §B.
 
+Amended 2026-12-07: **the owner/group surface ships for `file` and
+`directory`, not for `symlink`.** `file` and `directory` take optional `owner`
+and `group` fields, and `eval::perms_from_mode` puts them into `Perms`.
+`symlink` takes neither, because `Entry::Symlink` has no `Perms` and a new slot
+would change the wire format. So the §Consequences promise for *all*
+filesystem entries holds for two of the three. A secret file that names a
+group may use mode 0640. golemd also changed in three ways. A rewrite keeps
+the owner and group of the replaced file when the glyph names none. A new
+parent directory takes the owner and group of its nearest existing ancestor.
+An owner or group that is a number and names no account is used as that uid
+or gid. See
+[ADR 0065](0065-users-and-groups-are-declaration-files-that-golem-usersd-applies.md).
+
 ## Context
 
 golemd owns exactly four glyphs (root `CLAUDE.md`): `aptPackage`,

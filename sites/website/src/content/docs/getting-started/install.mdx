@@ -87,6 +87,10 @@ The agent keeps its journal in `--state-dir` (default `/var/lib/golem`,
 file `planroom.db`). See the [CLI reference](/reference/cli/) for every
 flag.
 
+A program that declares users or groups also needs `golem-usersd` on the
+host, under `packaging/golem-usersd.service`. `packaging/golemd.service`
+starts after it. See [Users and groups](/guides/users-and-groups/).
+
 <Aside type="caution" title="The ungated form is for `fake` only">
   A tokenless `golemd` is the local-development posture and nothing else.
   Keep it paired with `--reconciler fake`, which records what it would do

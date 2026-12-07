@@ -21,8 +21,8 @@ filesystem glyph, differing in the entry they place at the path.
 |---|---|---|---|
 | `aptPackage` | `name` | `AptPackage` | `apt:<name>` |
 | `systemdService` | `unit` | `SystemdService` | `systemd:<unit>` |
-| `file` | `path`, `contents`, `mode` | `Filesystem` | `file:<path>` |
-| `directory` | `path`, `mode` | `Filesystem` | `file:<path>` |
+| `file` | `path`, `contents`, `mode`, `owner`?, `group`? | `Filesystem` | `file:<path>` |
+| `directory` | `path`, `mode`, `owner`?, `group`? | `Filesystem` | `file:<path>` |
 | `symlink` | `path`, `target` | `Filesystem` | `file:<path>` |
 | `lineInFile` | `path`, `line` | `LineInFile` | `fileline:<path>:<line>` |
 
@@ -49,9 +49,12 @@ Surface strings are lowered on the way to the manifest. `mode` is parsed as
 octal — with or without a `0o` prefix — into the twelve permission bits, so a
 non-octal mode, or one above `0o7777`, fails at compile time. `contents` and
 `line` become a text value: plain text, or literal chunks around a sealed hole
-(see [Secrets](#secrets)). The wire also carries `owner` and `group` beside the
-mode; no surface constructor sets them, so authored entries leave ownership
-unmanaged.
+(see [Secrets](#secrets)). `owner` and `group` are optional on `file` and
+`directory`. Each names an account, and golemd resolves it on the host when it
+applies the glyph. Without them, golemd keeps the owner and group of an entry
+that already exists. A new file belongs to the user that golemd runs as. A new
+directory, and each parent directory that golemd creates, takes the owner and
+group of its nearest existing ancestor. `symlink` takes neither.
 
 The ten lowercase words `aptPackage`, `systemdService`, `file`, `directory`,
 `symlink`, `lineInFile`, `scroll`, `retry`, `rollback`, and `keep` are reserved

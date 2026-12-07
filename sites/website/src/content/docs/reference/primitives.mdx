@@ -16,8 +16,8 @@ field to a finished value on your own machine: string interpolation and
 `String.join` have already run by the time a glyph is written to the
 manifest, so a host receives the resulting bytes.
 
-Identifier fields — `path`, `name`, `unit`, `mode`, `target` — are plain
-strings. A value-bearing field — a file's `contents`, a `lineInFile`'s `line`
+Identifier fields — `path`, `name`, `unit`, `mode`, `owner`, `group`,
+`target` — are plain strings. A value-bearing field — a file's `contents`, a `lineInFile`'s `line`
 — is a text value holding either plain text or the literal chunks around a
 sealed hole, which is what an interpolated `Secretspec.get` value compiles to;
 `golemd` opens the hole at enact and joins the result. Of the two, `contents`
@@ -151,13 +151,16 @@ it rolls nothing back.
 
 ## `file`
 
-Ensure a file exists with fixed contents and mode.
+Ensure a file exists with fixed contents, mode, and optionally an owner and
+group.
 
 ```emet fragment
 file
   { path = "/etc/app/site.conf"
   , contents = "[server]\nlisten = 8080\n"
-  , mode = "0644"
+  , mode = "0640"
+  , owner = "root"
+  , group = "www-data"
   }
 ```
 
@@ -166,6 +169,8 @@ file
 | `path` | `String` | absolute path on the host |
 | `contents` | `String` | the exact file body |
 | `mode` | `String` | octal mode, e.g. `"0644"` |
+| `owner` | `String`, optional | the user that owns the file |
+| `group` | `String`, optional | the group that owns the file |
 
 Glyph key: `file:<path>`.
 
@@ -174,20 +179,36 @@ Glyph key: `file:<path>`.
 permission bits and the wire carries a `u16`, so a non-octal mode or one
 above `0o7777` is a **compile-time** error, not a reconcile-time failure.
 
-The wire `Perms` also carries `owner` and `group` — names, resolved to
-uid/gid at reconcile time. The surface constructors do not expose them, so
-every authored entry leaves them `None` and ownership unmanaged.
+### `owner` and `group`
+
+`owner` and `group` are account names. `golemd` finds the uid and gid on the
+host when it applies the glyph, and then runs `chown`. A name that no account
+has is a fatal error for the unit. A name that is a number and that no
+account has is used as that uid or gid. To make the account first, declare it
+with the [`Users` library](/guides/users-and-groups/). golemd creates every
+declared user and group before any unit runs.
+
+When you omit `owner` or `group`, golemd does not choose one for you:
+
+- A rewrite of an existing file keeps that file's owner and group.
+- A new file belongs to the user that `golemd` runs as, which is root on a
+  real host.
+- A parent directory that `golemd` creates takes the owner and group of its
+  nearest existing ancestor.
+
+On reverse, `golemd` puts back the prior owner and group with the prior bytes
+and mode.
 
 `file` is the glyph that may carry a secret, and it must own the mode to
-match: `emetc` accepts a sealed value in `contents` at `mode = "0600"` and
-refuses one at any mode granting group or other read. Because the surface
-constructors leave `group` unset, `"0600"` is the mode to write today. See
-[Trust model](/explanation/trust/).
+match. `emetc` accepts a sealed value in `contents` at `mode = "0600"`. It
+also accepts `mode = "0640"` when the file names a `group`, because only that
+group can read it. It refuses a secret at any other mode that gives group or
+other read. See [Trust model](/explanation/trust/).
 
-**Reversibility.** On apply, `golemd` reads the prior contents and mode
-(or notes the file was absent), then writes the desired contents atomically
-(temp file + rename). On reverse it restores the prior bytes and mode, or
-deletes the file if golem created it.
+**Reversibility.** On apply, `golemd` reads the prior contents, mode, owner,
+and group (or notes the file was absent), then writes the desired contents
+atomically (temp file + rename). On reverse it restores the prior bytes, mode,
+owner, and group, or deletes the file if golem created it.
 
 ### `directory` and `symlink` — the same glyph, two more spellings
 
@@ -197,12 +218,16 @@ two build a directory or a symlink at a path:
 ```emet fragment
 directory { path = "/var/lib/registry", mode = "0755" }
 
+directory { path = "/home/inwardtravel", mode = "0750", owner = "inwardtravel", group = "inwardtravel" }
+
 symlink { path = "/etc/nginx/sites-enabled/site.conf", target = "/etc/nginx/sites-available/site.conf" }
 ```
 
 Each arm carries only its own fields — `directory` takes no `contents`,
-`symlink` takes neither `contents` nor `mode` — so a symlink with a mode or a
-directory with contents cannot be written down. All three share the
+`symlink` takes no `contents`, `mode`, `owner`, or `group` — so a symlink with
+a mode or a directory with contents cannot be written down. `directory` takes
+`owner` and `group` with the same rules as `file`. A new directory with no
+`owner` takes the owner and group of its nearest existing ancestor. All three share the
 `file:<path>` key, reconcile through the one filesystem reconciler, and
 reverse the same way (restore the prior entry, or remove what golem created).
 A `Quadlet` [`FromHost`](/reference/workloads/) mount emits a `directory` for
