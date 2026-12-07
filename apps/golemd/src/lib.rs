@@ -21,6 +21,7 @@ pub mod journal;
 pub mod observe;
 pub mod plan_report;
 pub mod planroom;
+mod poll_clock;
 pub mod progress;
 pub mod projection;
 pub mod reconcile;

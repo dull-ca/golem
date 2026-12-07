@@ -145,15 +145,37 @@ pub struct ResolvedScroll {
     pub picks: Vec<Pick>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TagListings {
+    listed: BTreeMap<String, Result<Vec<String>, TagError>>,
+}
+
+impl TagListings {
+    fn of(&mut self, tags: &dyn TagLister, image: &str) -> &Result<Vec<String>, TagError> {
+        self.listed
+            .entry(image.to_string())
+            .or_insert_with(|| tags.list_tags(image))
+    }
+}
+
 pub fn resolve_scroll(
     scroll: &Scroll,
     tags: &dyn TagLister,
     pushed: &dyn PushedVersions,
 ) -> ResolvedScroll {
+    resolve_scroll_reusing(scroll, tags, pushed, &mut TagListings::default())
+}
+
+pub fn resolve_scroll_reusing(
+    scroll: &Scroll,
+    tags: &dyn TagLister,
+    pushed: &dyn PushedVersions,
+    listings: &mut TagListings,
+) -> ResolvedScroll {
     let mut resolver = TagResolver {
         tags,
         pushed,
-        listings: BTreeMap::new(),
+        listings,
     };
     let mut resolved = ResolvedScroll {
         scroll: scroll.clone(),
@@ -256,18 +278,16 @@ fn resolve_glyph(
 struct TagResolver<'a> {
     tags: &'a dyn TagLister,
     pushed: &'a dyn PushedVersions,
-    listings: BTreeMap<String, Result<Vec<String>, TagError>>,
+    listings: &'a mut TagListings,
 }
 
 impl TagResolver<'_> {
     fn tag_for(&mut self, image: &str, range: &str, source: &TagSource) -> Result<String, String> {
         let requirement =
             semver::VersionReq::parse(range).map_err(|error| format!("invalid range: {error}"))?;
-        let tags = self.tags;
         let listed = self
             .listings
-            .entry(image.to_string())
-            .or_insert_with(|| tags.list_tags(image))
+            .of(self.tags, image)
             .as_ref()
             .map_err(TagError::to_string)?;
         pick_tag(source, &requirement, listed, image, self.pushed)

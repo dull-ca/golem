@@ -38,7 +38,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::{EnactConfig, OnExhaustConfig, RetryConfig};
 use crate::file_diff::{self, FileDiffs, OnHost};
-use crate::image_tags::{resolve_scroll, NoPushes, NoRegistry, Pick, TagLister};
+use crate::image_tags::{
+    resolve_scroll, resolve_scroll_reusing, NoPushes, NoRegistry, Pick, TagLister, TagListings,
+};
 use crate::journal::{
     AppliedState, AttemptPhase, GlyphOp, Inverse, Outcome, ReconcileAttempt, Revision, StepFailure,
     StepFailureClass, WalAction, WalStep, WalStepState,
@@ -49,11 +51,13 @@ use crate::plan_report::{
     UnresolvedUnit,
 };
 use crate::planroom::PlanRoom;
+pub use crate::poll_clock::POLL_TICK;
+use crate::poll_clock::{DueUnits, PollClock};
 use crate::progress::{EventKind, EventLevel, ProgressRegistry};
 use crate::reconcile::plan;
 use crate::reconciler::{EnactError, Reconciler};
 use crate::report::{
-    FailClassReport, FailPhase, GlyphAction, GlyphFailure, GlyphLine, GlyphOutcome,
+    FailClassReport, FailPhase, GlyphAction, GlyphFailure, GlyphLine, GlyphOutcome, ImagePick,
     ReconcileReport, UnitOutcome, UnitReport,
 };
 use crate::wal::applied_outcomes;
@@ -176,6 +180,7 @@ pub struct Foreman {
     progress: ProgressRegistry,
     reports: Mutex<std::collections::BTreeMap<u64, ReconcileReport>>,
     tags: Box<dyn TagLister>,
+    poll_clock: Mutex<PollClock>,
 }
 
 #[derive(Debug)]
@@ -193,6 +198,24 @@ pub struct SelectedScroll {
 pub enum PlanScope {
     JournalOnly,
     JournalAndHost,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconcileScope {
+    All,
+    Units {
+        units: Vec<Vec<String>>,
+        listed_by_the_poll: TagListings,
+    },
+}
+
+impl ReconcileScope {
+    fn covers(&self, unit_path: &[String]) -> bool {
+        match self {
+            ReconcileScope::All => true,
+            ReconcileScope::Units { units, .. } => units.iter().any(|unit| unit == unit_path),
+        }
+    }
 }
 
 const UNIT_DIRECTORIES: &[&str] = &["/etc/systemd/system", "/etc/containers/systemd"];
@@ -240,6 +263,7 @@ impl Foreman {
             progress: ProgressRegistry::new(),
             reports: Mutex::new(std::collections::BTreeMap::new()),
             tags: Box::new(NoRegistry::because("no tag lister configured")),
+            poll_clock: Mutex::new(PollClock::default()),
         };
         if let Err(e) = foreman.recover() {
             warn!(?e, "startup recovery failed");
@@ -670,8 +694,30 @@ impl Foreman {
         reconcile_id: u64,
         desired: SelectedScroll,
     ) -> Result<ReconcileReport, ForemanError> {
+        self.run_reconcile_scoped(reconcile_id, desired, ReconcileScope::All)
+    }
+
+    pub(crate) fn run_reconcile_scoped(
+        &self,
+        reconcile_id: u64,
+        desired: SelectedScroll,
+        mut scope: ReconcileScope,
+    ) -> Result<ReconcileReport, ForemanError> {
         let _w = self.write_guard();
-        let resolved = resolve_scroll(&desired.scroll, self.tags.as_ref(), &NoPushes);
+        let resolved = match &mut scope {
+            ReconcileScope::All => resolve_scroll(&desired.scroll, self.tags.as_ref(), &NoPushes),
+            ReconcileScope::Units {
+                units,
+                listed_by_the_poll,
+            } => resolve_scroll_reusing(
+                &scroll_pruned_to_units(&desired.scroll, |path| {
+                    units.iter().any(|unit| unit == path)
+                }),
+                self.tags.as_ref(),
+                &NoPushes,
+                listed_by_the_poll,
+            ),
+        };
         let steps = self
             .planroom
             .wal_steps()
@@ -685,7 +731,12 @@ impl Foreman {
         // all units, bounding the whole reconcile — not each unit (ADR 0029 §3).
         let retry_clock: Mutex<Option<Instant>> = Mutex::new(None);
         let held = &resolved.failures;
-        let units = resolved.scroll.leaf_units();
+        let units: Vec<LeafUnit<'_>> = resolved
+            .scroll
+            .leaf_units()
+            .into_iter()
+            .filter(|unit| scope.covers(&unit.path))
+            .collect();
         let mut unit_reports = Vec::new();
         // NOTE: `next_ord` is an AtomicU64 so each worker reserves its unit's
         // disjoint `step_ord` block from its own thread (ADR 0034 §3);
@@ -814,10 +865,13 @@ impl Foreman {
         }
         unit_reports.extend(results.into_inner().unwrap().into_iter().flatten());
 
-        for group in self
-            .plan_vanished_removes(&prior, &resolved.scroll, &units, held)
-            .map_err(ForemanError::Internal)?
-        {
+        let vanished_removes = match scope {
+            ReconcileScope::All => self
+                .plan_vanished_removes(&prior, &resolved.scroll, &units, held)
+                .map_err(ForemanError::Internal)?,
+            ReconcileScope::Units { .. } => Vec::new(),
+        };
+        for group in vanished_removes {
             let effective = resolve_retry(&self.retry, &group.policy_chain);
             let shared = vec![false; group.ops.len()];
             let result = self
@@ -844,10 +898,28 @@ impl Foreman {
         {
             unit_reports.push(reloads);
         }
+        let kept_cache = match &scope {
+            ReconcileScope::All => None,
+            ReconcileScope::Units { .. } => self
+                .planroom
+                .applied_state()
+                .map_err(ForemanError::Internal)?
+                .map(|cached| SelectedScroll {
+                    content_id: cached.scroll_content_id,
+                    scroll: cached.scroll,
+                }),
+        };
         let revision = self
-            .settle(reconcile_id, &desired)
+            .settle(reconcile_id, kept_cache.as_ref().unwrap_or(&desired))
             .map_err(ForemanError::Internal)?;
-        let report = ReconcileReport::roll_up(revision, unit_reports);
+        let report = ReconcileReport::roll_up(revision, unit_reports).with_picks(
+            resolved
+                .picks
+                .iter()
+                .filter(|pick| scope.covers(&pick.unit_path))
+                .map(image_pick)
+                .collect(),
+        );
         log_settled(&report);
         self.reports
             .lock()
@@ -871,14 +943,24 @@ impl Foreman {
     ///
     /// [`PanicCatching`]: crate::reconciler::PanicCatching
     pub fn run_reconcile_guarded(&self, reconcile_id: u64, desired: SelectedScroll) {
+        if let Some(Err(e)) =
+            self.run_reconcile_contained(reconcile_id, desired, ReconcileScope::All)
+        {
+            error!(reconcile_id, error = %e, "reconcile run failed");
+        }
+    }
+
+    fn run_reconcile_contained(
+        &self,
+        reconcile_id: u64,
+        desired: SelectedScroll,
+        scope: ReconcileScope,
+    ) -> Option<Result<ReconcileReport, ForemanError>> {
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.run_reconcile(reconcile_id, desired)
+            self.run_reconcile_scoped(reconcile_id, desired, scope)
         }));
         match run {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                error!(reconcile_id, error = %e, "reconcile run failed");
-            }
+            Ok(result) => Some(result),
             Err(_) => {
                 error!(reconcile_id, "reconcile run panicked; recovering");
                 self.progress.record(
@@ -891,8 +973,186 @@ impl Foreman {
                 if let Err(e) = self.recover() {
                     error!(reconcile_id, error = %e, "recovery after panic failed");
                 }
+                None
             }
         }
+    }
+
+    pub fn request_units(&self, units: Vec<Vec<String>>) {
+        self.poll_clock().request(units);
+    }
+
+    pub fn poll_tick(&self, clock: &dyn Fn() -> Instant) -> Result<Option<u64>, ForemanError> {
+        let now = clock();
+        let Some(cached) =
+            self.planroom
+                .applied_state()
+                .map_err(|e| ForemanError::WalUnreadable {
+                    detail: e.to_string(),
+                })?
+        else {
+            return Ok(None);
+        };
+        let due = self.poll_clock().take_due(&cached.scroll.leaf_units(), now);
+        if due.is_empty() {
+            return Ok(None);
+        }
+        let planned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.poll_finds_work(&cached.scroll, &due)
+        }))
+        .unwrap_or_else(|_| {
+            Err(ForemanError::Internal(anyhow::anyhow!(
+                "poll plan panicked; no attempt was opened"
+            )))
+        });
+        let (opened, picks, listed_by_the_poll) = match planned {
+            Ok(PollFinding { work: None, .. }) => {
+                self.poll_clock().mark_polled(&due, now);
+                return Ok(None);
+            }
+            Ok(PollFinding {
+                work: Some(picks),
+                listings,
+            }) => (
+                self.open_poll_attempt(cached.scroll_content_id),
+                picks,
+                listings,
+            ),
+            Err(ForemanError::HostBusy(_)) => (Ok(None), Vec::new(), TagListings::default()),
+            Err(e) => (Err(e), Vec::new(), TagListings::default()),
+        };
+        let reconcile_id = match opened {
+            Ok(Some(reconcile_id)) => reconcile_id,
+            Ok(None) => {
+                self.poll_clock().return_unpolled(due);
+                return Ok(None);
+            }
+            Err(e) => {
+                self.poll_clock().return_unpolled(due);
+                return Err(e);
+            }
+        };
+        info!(
+            reconcile_id,
+            units = due.units.len(),
+            "poll reconcile opened"
+        );
+        for pick in &picks {
+            info!(
+                reconcile_id,
+                unit = ?pick.unit_path,
+                image = %pick.image,
+                range = %pick.range,
+                tag = %pick.tag,
+                "poll picked image tag"
+            );
+        }
+        let selected = SelectedScroll {
+            content_id: cached.scroll_content_id,
+            scroll: cached.scroll,
+        };
+        let scope = ReconcileScope::Units {
+            units: due.units.iter().cloned().collect(),
+            listed_by_the_poll,
+        };
+        let settled = self.run_reconcile_contained(reconcile_id, selected, scope);
+        self.poll_clock().mark_polled(&due, clock());
+        match settled {
+            Some(result) => result.map(|_| Some(reconcile_id)),
+            None => Err(ForemanError::Internal(anyhow::anyhow!(
+                "poll reconcile {reconcile_id} panicked and was rolled back"
+            ))),
+        }
+    }
+
+    fn poll_clock(&self) -> std::sync::MutexGuard<'_, PollClock> {
+        self.poll_clock.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn poll_finds_work(
+        &self,
+        cached: &Scroll,
+        due: &DueUnits,
+    ) -> Result<PollFinding, ForemanError> {
+        let before = self.write_activity_snapshot()?;
+        let steps = self
+            .planroom
+            .wal_steps()
+            .map_err(|e| ForemanError::WalUnreadable {
+                detail: e.to_string(),
+            })?;
+        let prior = applied_outcomes(&steps);
+        let due_scroll = scroll_pruned_to_units(cached, |path| due.units.contains(path));
+        let mut listings = TagListings::default();
+        let resolved =
+            resolve_scroll_reusing(&due_scroll, self.tags.as_ref(), &NoPushes, &mut listings);
+        let held = &resolved.failures;
+        let units = resolved.scroll.leaf_units();
+        let placed: Vec<(&Vec<String>, GlyphOp)> = units
+            .iter()
+            .flat_map(|unit| {
+                unit_diff(&prior, unit)
+                    .into_iter()
+                    .map(move |op| (&unit.path, op))
+            })
+            .collect();
+        let ops: Vec<GlyphOp> = placed.iter().map(|(_, op)| op.clone()).collect();
+        let observations = self.observe_against_host(before, || self.reconciler.observe(&ops))?;
+        let has_work = placed.iter().any(|(unit_path, op)| {
+            let action = PlannedOp::of(unit_path, op)
+                .observed_as(observations.get(&op.key()))
+                .started_if_declared_service_is_down(op)
+                .action;
+            if held.contains_key(*unit_path) {
+                action == GlyphAction::Start
+            } else {
+                action != GlyphAction::Noop
+            }
+        });
+        if !has_work {
+            for (unit_path, reason) in held {
+                warn!(unit = ?unit_path, reason = %reason, "poll skipped a held unit; image tag unresolved");
+            }
+            return Ok(PollFinding {
+                work: None,
+                listings,
+            });
+        }
+        Ok(PollFinding {
+            work: Some(resolved.picks),
+            listings,
+        })
+    }
+
+    fn open_poll_attempt(&self, planned_against: ContentId) -> Result<Option<u64>, ForemanError> {
+        let _w = self.write_guard();
+        let latest = self
+            .planroom
+            .latest_attempt()
+            .map_err(|e| ForemanError::WalUnreadable {
+                detail: e.to_string(),
+            })?;
+        if latest.is_some_and(|attempt| !attempt.phase.is_settled()) {
+            return Ok(None);
+        }
+        let cached = self
+            .planroom
+            .applied_state()
+            .map_err(|e| ForemanError::WalUnreadable {
+                detail: e.to_string(),
+            })?;
+        if cached.map(|c| c.scroll_content_id) != Some(planned_against) {
+            return Ok(None);
+        }
+        let attempt = self
+            .planroom
+            .open_attempt(Some(planned_against))
+            .map_err(ForemanError::Internal)?;
+        self.planroom
+            .set_attempt_phase(attempt.reconcile_id, AttemptPhase::Enacting)
+            .map_err(ForemanError::Internal)?;
+        self.progress.open(attempt.reconcile_id);
+        Ok(Some(attempt.reconcile_id))
     }
 
     /// The `Remove` ops for glyphs that belong to no present leaf unit — a unit
@@ -2679,6 +2939,11 @@ impl std::fmt::Display for ForemanError {
 
 impl std::error::Error for ForemanError {}
 
+struct PollFinding {
+    work: Option<Vec<Pick>>,
+    listings: TagListings,
+}
+
 /// The `Remove` ops of one or more vanished units that share a surviving-ancestor
 /// `unit_path`, enacted together as one unit under that ancestor's `policy_chain`
 /// (ADR 0031 §4). The chain borrows from the desired scroll for the duration of
@@ -2764,6 +3029,15 @@ fn unit_diff(prior: &[Outcome], unit: &LeafUnit<'_>) -> Vec<GlyphOp> {
         .into_iter()
         .filter(|o| !matches!(o, GlyphOp::Remove { .. }))
         .collect()
+}
+
+fn image_pick(pick: &Pick) -> ImagePick {
+    ImagePick {
+        unit_path: pick.unit_path.clone(),
+        image: pick.image.clone(),
+        range: pick.range.clone(),
+        tag: pick.tag.clone(),
+    }
 }
 
 fn planned_pick(pick: &Pick) -> PlannedPick {
@@ -3098,6 +3372,41 @@ fn unit_report_from(result: UnitResult) -> UnitReport {
         glyphs: result.glyphs,
         failures,
     }
+}
+
+fn scroll_pruned_to_units(scroll: &Scroll, keeps: impl Fn(&[String]) -> bool) -> Scroll {
+    fn pruned(
+        node: &Scroll,
+        path: &mut Vec<String>,
+        keeps: &dyn Fn(&[String]) -> bool,
+    ) -> Option<Scroll> {
+        path.push(node.name.clone());
+        let contents = match &node.contents {
+            Contents::Glyphs(glyphs) => keeps(path).then(|| Contents::Glyphs(glyphs.clone())),
+            Contents::Groups(children) => {
+                let kept: Vec<Scroll> = children
+                    .iter()
+                    .filter_map(|child| pruned(child, path, keeps))
+                    .collect();
+                (!kept.is_empty()).then_some(Contents::Groups(kept))
+            }
+        };
+        path.pop();
+        contents.map(|contents| Scroll {
+            name: node.name.clone(),
+            policy: node.policy.clone(),
+            notifies: node.notifies.clone(),
+            poll_secs: node.poll_secs,
+            contents,
+        })
+    }
+    pruned(scroll, &mut Vec::new(), &keeps).unwrap_or_else(|| Scroll {
+        name: scroll.name.clone(),
+        policy: scroll.policy.clone(),
+        notifies: scroll.notifies.clone(),
+        poll_secs: scroll.poll_secs,
+        contents: Contents::Groups(Vec::new()),
+    })
 }
 
 // A leaf scroll (ADR 0031 §1) holding no glyphs — the desired state that diffs

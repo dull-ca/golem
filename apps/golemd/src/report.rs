@@ -141,6 +141,16 @@ pub struct ReconcileReport {
     pub revision: Revision,
     pub outcome: TopOutcome,
     pub units: Vec<UnitReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub picks: Vec<ImagePick>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImagePick {
+    pub unit_path: Vec<String>,
+    pub image: String,
+    pub range: String,
+    pub tag: String,
 }
 
 impl ReconcileReport {
@@ -159,7 +169,12 @@ impl ReconcileReport {
             revision,
             outcome,
             units,
+            picks: Vec::new(),
         }
+    }
+
+    pub fn with_picks(self, picks: Vec<ImagePick>) -> ReconcileReport {
+        ReconcileReport { picks, ..self }
     }
 }
 
