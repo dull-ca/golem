@@ -4,10 +4,11 @@
 //! It records what it would do; it never installs, writes, or signs anything.
 
 use scroll_format::{ContentId, Entry, Glyph};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use tracing::info;
 
+use crate::host::CommandSink;
 use crate::journal::{GlyphOp, Outcome};
 use crate::observe::{Observation, Observations, Unknowable};
 use crate::reconciler::{inverse_of, EnactResult, Reconciler};
@@ -19,6 +20,7 @@ use crate::secrets::Keyring;
 #[derive(Default)]
 pub struct FakeReconciler {
     present: Mutex<BTreeMap<String, ContentId>>,
+    stopped: Mutex<BTreeSet<String>>,
     keyring: Keyring,
 }
 
@@ -46,6 +48,10 @@ impl FakeReconciler {
     pub fn preexisting(self, key: &str, cid: ContentId) -> Self {
         self.present.lock().unwrap().insert(key.to_string(), cid);
         self
+    }
+
+    pub fn stop_unit(&self, unit: &str) {
+        self.stopped.lock().unwrap().insert(unit.to_string());
     }
 
     /// The other half of [`Self::preexisting`]: make `key` observe as gone
@@ -155,6 +161,14 @@ impl Reconciler for FakeReconciler {
     fn try_reload_or_restart(&self, unit: &str) -> EnactResult<()> {
         info!(unit = %unit, "reload-or-restart unit");
         Ok(())
+    }
+
+    fn converge_service(&self, unit: &str, _sink: &mut CommandSink<'_>) -> EnactResult<bool> {
+        let started = self.stopped.lock().unwrap().remove(unit);
+        if started {
+            info!(unit = %unit, "converge unit");
+        }
+        Ok(started)
     }
 }
 
@@ -300,5 +314,15 @@ mod tests {
             fake.observe(&ops).get(&glyph.key()),
             Observation::Unknown(Unknowable::Sealed)
         );
+    }
+
+    #[test]
+    fn converge_starts_a_stopped_unit_once() {
+        let fake = FakeReconciler::new();
+        fake.stop_unit("app");
+        let mut sink = |_: crate::progress::EventLevel, _: &str| {};
+
+        assert!(fake.converge_service("app", &mut sink).unwrap());
+        assert!(!fake.converge_service("app", &mut sink).unwrap());
     }
 }
