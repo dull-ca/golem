@@ -1086,6 +1086,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "golem-usersd"
+version = "0.5.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 0.8.23",
+ "usersd-wire",
+ "workspace-hack",
+]
+
+[[package]]
 name = "golemctl"
 version = "0.5.0"
 dependencies = [
