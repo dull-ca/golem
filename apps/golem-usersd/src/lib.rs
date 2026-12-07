@@ -3,9 +3,11 @@ mod declarations;
 mod host_accounts;
 mod ids;
 mod managed;
+pub mod server;
 mod state_file;
 mod sync;
 pub mod testing;
+pub mod watch;
 
 pub use declarations::{read_declarations, read_declarations_owned_by, Declaration};
 pub use host_accounts::{AccountCommand, AccountHost, GroupEntry, PasswdEntry, SystemHost};

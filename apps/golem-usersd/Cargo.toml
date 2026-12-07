@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+clap        = { workspace = true }
+nix         = { workspace = true, features = ["inotify", "poll"] }
 serde       = { workspace = true }
 serde_json  = { workspace = true }
 toml        = { workspace = true }
@@ -13,3 +15,7 @@ workspace-hack = { version = "0.1", path = "../../libs/workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[[bin]]
+name = "golem-usersd"
+path = "src/main.rs"

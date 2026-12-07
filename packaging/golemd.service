@@ -1,8 +1,8 @@
 [Unit]
 Description=Golem bookkeeping agent
 Documentation=https://github.com/dull-ca/golem
-After=network-online.target
-Wants=network-online.target
+After=network-online.target golem-usersd.service
+Wants=network-online.target golem-usersd.service
 
 [Service]
 Type=simple

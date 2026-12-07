@@ -1089,6 +1089,8 @@ dependencies = [
 name = "golem-usersd"
 version = "0.5.0"
 dependencies = [
+ "clap",
+ "nix",
  "serde",
  "serde_json",
  "tempfile",
@@ -3723,6 +3725,7 @@ dependencies = [
  "log",
  "memchr",
  "mio",
+ "nix",
  "num-traits",
  "object",
  "once_cell",
