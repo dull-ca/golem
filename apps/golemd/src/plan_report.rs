@@ -166,6 +166,15 @@ impl PlannedOp {
         }
     }
 
+    pub fn started_if_declared_service_is_down(mut self, op: &GlyphOp) -> Self {
+        let is_down = matches!(self.observed, Some(Observed::Divergent | Observed::Absent));
+        let is_declared_service = matches!(op.glyph(), Glyph::SystemdService { .. });
+        if self.action == GlyphAction::Noop && is_declared_service && is_down {
+            self.action = GlyphAction::Start;
+        }
+        self
+    }
+
     pub fn observed_as(mut self, observation: Observation) -> Self {
         self.unobservable = match observation {
             Observation::Unknown(reason) => Some(match reason {

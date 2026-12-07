@@ -129,6 +129,10 @@ impl Reconciler for FakeReconciler {
                             None => Observation::Absent,
                             Some(_) => Observation::Realized,
                         },
+                        GlyphOp::Noop {
+                            glyph: Glyph::SystemdService { unit },
+                            ..
+                        } if self.stopped.lock().unwrap().contains(unit) => Observation::Divergent,
                         GlyphOp::Install { cid, .. } | GlyphOp::Noop { cid, .. } => {
                             match present.get(&key) {
                                 None => Observation::Absent,
