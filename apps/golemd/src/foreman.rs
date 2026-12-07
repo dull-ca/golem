@@ -409,13 +409,19 @@ impl Foreman {
         let prior = applied_outcomes(&steps);
         let units = desired.scroll.leaf_units();
         let mut placed: Vec<(Vec<String>, GlyphOp)> = Vec::new();
+        let mut restarts_after: Vec<(usize, PlannedOp)> = Vec::new();
         for unit in &units {
-            for op in plan(&prior, &leaf_as_scroll(unit))
+            let ops: Vec<GlyphOp> = plan(&prior, &leaf_as_scroll(unit))
                 .into_iter()
                 .filter(|o| !matches!(o, GlyphOp::Remove { .. }))
-            {
-                placed.push((unit.path.clone(), op));
+                .collect();
+            for restart in declared_restarts(&ops) {
+                restarts_after.push((
+                    placed.len() + restart.runs_after(),
+                    PlannedOp::restart_of(&unit.path, &restart.unit),
+                ));
             }
+            placed.extend(ops.into_iter().map(|op| (unit.path.clone(), op)));
         }
         for group in self
             .plan_vanished_removes(&prior, &desired.scroll, &units)
@@ -438,12 +444,19 @@ impl Foreman {
         };
         let planned: Vec<PlannedOp> = placed
             .iter()
-            .map(|(unit_path, op)| {
+            .enumerate()
+            .flat_map(|(index, (unit_path, op))| {
                 let planned_op = PlannedOp::of(unit_path, op);
-                match &observations {
+                let planned_op = match &observations {
                     Some(observations) => planned_op.observed_as(observations.get(&op.key())),
                     None => planned_op,
-                }
+                };
+                std::iter::once(planned_op).chain(
+                    restarts_after
+                        .iter()
+                        .filter(move |(after, _)| *after == index)
+                        .map(|(_, restart)| restart.clone()),
+                )
             })
             .collect();
         let reality = observations.as_ref().map(|_| Reality::over(&planned));
@@ -929,26 +942,45 @@ impl Foreman {
         // interleave their reservations (ADR 0034 §3). The WAL grouping predicates
         // (`has_terminal`/`next_reversible`/`reversed_after`, `wal::cancelled_dones`)
         // key on `(step_ord, action)` and depend on it.
-        let base_ord = next_ord.fetch_add(ops.len() as u64, Ordering::SeqCst);
-        let mut classes: Vec<StepClass> = Vec::with_capacity(ops.len());
-        for (offset, op) in ops.iter().enumerate() {
-            let class = self.enact_or_credit(
-                reconcile_id,
-                base_ord + offset as u64,
-                op,
-                shared[offset],
-                succeeded,
-                batch_installed,
-                prior,
-                unit_path,
-                1,
-            )?;
-            classes.push(class);
+        let mut restarts = declared_restarts(ops);
+        let restart_count = restarts.len();
+        let base_ord = next_ord.fetch_add((ops.len() + 2 * restart_count) as u64, Ordering::SeqCst);
+        let restart_ord = |k: usize| base_ord + (ops.len() + k) as u64;
+        let restored_ord = |k: usize| base_ord + (ops.len() + restart_count + k) as u64;
+        let schedule = unit_schedule(ops.len(), &restarts);
+        let mut classes: Vec<StepClass> = vec![StepClass::Ok; ops.len()];
+        for step in &schedule {
+            match *step {
+                UnitStep::Glyph(offset) => {
+                    classes[offset] = self.enact_or_credit(
+                        reconcile_id,
+                        base_ord + offset as u64,
+                        &ops[offset],
+                        shared[offset],
+                        succeeded,
+                        batch_installed,
+                        prior,
+                        unit_path,
+                        1,
+                    )?;
+                }
+                UnitStep::Restart(k) => {
+                    restarts[k].class = self.enact_declared_restart(
+                        reconcile_id,
+                        restart_ord(k),
+                        &restarts[k].unit,
+                        &classes[restarts[k].service_offset],
+                        unit_path,
+                        1,
+                    )?;
+                }
+            }
         }
         let mut round = 1u32;
         loop {
             let remaining = remaining_ops(ops, &classes);
-            if remaining.is_empty() {
+            let remaining_restarts = remaining_restarts(&restarts, &remaining);
+            if remaining.is_empty() && remaining_restarts.is_empty() {
                 break;
             }
             if round + 1 > retry.max_attempts {
@@ -971,25 +1003,47 @@ impl Foreman {
                 self.progress
                     .set_retry(reconcile_id, &ops[*offset as usize].key(), delay);
             }
+            for k in &remaining_restarts {
+                self.progress
+                    .set_retry(reconcile_id, &restart_key(&restarts[*k].unit), delay);
+            }
             std::thread::sleep(delay);
             round += 1;
-            for offset in remaining {
-                let op = &ops[offset as usize];
-                self.progress.clear_retry(reconcile_id, &op.key());
-                classes[offset as usize] = self.enact_or_credit(
-                    reconcile_id,
-                    base_ord + offset,
-                    op,
-                    shared[offset as usize],
-                    succeeded,
-                    batch_installed,
-                    prior,
-                    unit_path,
-                    round,
-                )?;
+            for step in &schedule {
+                match *step {
+                    UnitStep::Glyph(offset) if remaining.contains(&(offset as u64)) => {
+                        let op = &ops[offset];
+                        self.progress.clear_retry(reconcile_id, &op.key());
+                        classes[offset] = self.enact_or_credit(
+                            reconcile_id,
+                            base_ord + offset as u64,
+                            op,
+                            shared[offset],
+                            succeeded,
+                            batch_installed,
+                            prior,
+                            unit_path,
+                            round,
+                        )?;
+                    }
+                    UnitStep::Restart(k) if remaining_restarts.contains(&k) => {
+                        self.progress
+                            .clear_retry(reconcile_id, &restart_key(&restarts[k].unit));
+                        restarts[k].class = self.enact_declared_restart(
+                            reconcile_id,
+                            restart_ord(k),
+                            &restarts[k].unit,
+                            &classes[restarts[k].service_offset],
+                            unit_path,
+                            round,
+                        )?;
+                    }
+                    _ => {}
+                }
             }
         }
         let mut failures = unit_failures(ops, &classes, unit_path, round);
+        failures.extend(restart_failures(&restarts, unit_path, round));
         for f in &mut failures {
             error!(
                 glyph_key = %f.glyph_key,
@@ -1000,13 +1054,40 @@ impl Foreman {
             );
             if let Some(op) = ops.iter().find(|o| o.key() == f.glyph_key) {
                 f.details = self.reconciler.diagnose(op.glyph());
+            } else if let Some(restart) = restarts
+                .iter()
+                .find(|r| restart_key(&r.unit) == f.glyph_key)
+            {
+                f.details = self.reconciler.diagnose(&Glyph::SystemdService {
+                    unit: restart.unit.clone(),
+                });
             }
         }
         let has_failures = !failures.is_empty();
         let rolled_back = has_failures && retry.on_exhaust == OnExhaustConfig::Rollback;
+        let mut restored = Vec::new();
         if rolled_back {
             self.rollback_unit(reconcile_id, unit_path)?;
+            let steps: Vec<WalStep> = self
+                .planroom
+                .wal_steps_for(reconcile_id)?
+                .into_iter()
+                .filter(|s| s.unit_path == unit_path)
+                .collect();
+            restored = self.restart_onto_restored_config(reconcile_id, &steps, |_, unit| {
+                restored_ord(
+                    restarts
+                        .iter()
+                        .position(|restart| restart.unit == unit)
+                        .expect("a unit restored after rollback is one this leaf restarted"),
+                )
+            })?;
         }
+        failures.extend(
+            restored
+                .iter()
+                .filter_map(|restart| restart.failure_in(unit_path)),
+        );
         let outcome = if !has_failures {
             UnitOutcome::Settled
         } else if rolled_back {
@@ -1014,7 +1095,18 @@ impl Foreman {
         } else {
             UnitOutcome::Partial
         };
-        let glyphs = glyph_lines(ops, &classes, rolled_back, round);
+        let mut op_lines = glyph_lines(ops, &classes, rolled_back, round).into_iter();
+        let glyphs = schedule
+            .iter()
+            .filter_map(|step| match *step {
+                UnitStep::Glyph(_) => op_lines.next(),
+                UnitStep::Restart(k) => restarts[k]
+                    .class
+                    .as_ref()
+                    .map(|class| restart_line(&restarts[k].unit, class, round)),
+            })
+            .chain(restored.iter().map(RestoredRestart::line))
+            .collect();
         Ok(UnitResult {
             unit_path: unit_path.to_vec(),
             glyphs,
@@ -1027,6 +1119,133 @@ impl Foreman {
                 .collect(),
             outcome,
         })
+    }
+
+    fn enact_declared_restart(
+        &self,
+        reconcile_id: u64,
+        ord: u64,
+        unit: &str,
+        service: &StepClass,
+        unit_path: &[String],
+        round: u32,
+    ) -> Result<Option<StepClass>> {
+        if matches!(service, StepClass::Failed(..)) {
+            return Ok(None);
+        }
+        let steps = self.planroom.wal_steps_for(reconcile_id)?;
+        let cancelled = crate::wal::cancelled_dones(&steps);
+        let config_changed = steps.iter().any(|step| {
+            step.unit_path == unit_path
+                && step.action == WalAction::Apply
+                && step.state == WalStepState::Done
+                && step.changed == Some(true)
+                && !cancelled.contains(&step.seq)
+                && configured_unit(&step.op).as_deref() == Some(unit)
+        });
+        if !config_changed {
+            return Ok(None);
+        }
+        let key = restart_key(unit);
+        info!(unit = %unit, "restart onto changed config");
+        self.progress.record(
+            reconcile_id,
+            EventLevel::Info,
+            unit_path,
+            &key,
+            &format!("restart {unit}"),
+        );
+        let class = match self.journaled_restart(reconcile_id, ord, &key, unit, unit_path)? {
+            Ok(()) => StepClass::Ok,
+            Err(e) => {
+                let class = classify(e);
+                log_step_failure(&key, round, &class);
+                self.record_failure(reconcile_id, unit_path, &key, &class);
+                class
+            }
+        };
+        Ok(Some(class))
+    }
+
+    fn journaled_restart(
+        &self,
+        reconcile_id: u64,
+        ord: u64,
+        key: &str,
+        unit: &str,
+        unit_path: &[String],
+    ) -> Result<crate::reconciler::EnactResult<()>> {
+        let op = restart_op(unit);
+        self.planroom.append_wal_step(
+            reconcile_id,
+            ord,
+            key,
+            WalAction::Restart,
+            WalStepState::Intended,
+            &op,
+            Some(&Inverse::Nothing),
+            None,
+            unit_path,
+        )?;
+        let restarted = self.reconciler.restart_unit(unit);
+        let state = match restarted {
+            Ok(()) => WalStepState::Done,
+            Err(_) => WalStepState::Failed,
+        };
+        self.planroom.append_wal_step(
+            reconcile_id,
+            ord,
+            key,
+            WalAction::Restart,
+            state,
+            &op,
+            Some(&Inverse::Nothing),
+            Some(false),
+            unit_path,
+        )?;
+        Ok(restarted)
+    }
+
+    fn restart_onto_restored_config(
+        &self,
+        reconcile_id: u64,
+        steps: &[WalStep],
+        ord_of: impl Fn(usize, &str) -> u64,
+    ) -> Result<Vec<RestoredRestart>> {
+        let mut restored = Vec::new();
+        for (n, (unit_path, unit)) in restarts_onto_restored_config(steps).into_iter().enumerate() {
+            let key = restored_restart_key(&unit);
+            let restarted =
+                self.journaled_restart(reconcile_id, ord_of(n, &unit), &key, &unit, &unit_path)?;
+            let failure = match restarted {
+                Ok(()) => {
+                    info!(unit = %unit, "restart onto restored config");
+                    self.progress.record(
+                        reconcile_id,
+                        EventLevel::Info,
+                        &unit_path,
+                        &key,
+                        &format!("restart {unit} onto restored config"),
+                    );
+                    None
+                }
+                Err(EnactError::Fatal(reason)) | Err(EnactError::Retryable(reason)) => {
+                    let message =
+                        format!("could not restart {unit} onto the restored config: {reason}");
+                    error!(unit = %unit, reason = %reason, "restart onto restored config failed");
+                    self.progress.record(
+                        reconcile_id,
+                        EventLevel::Error,
+                        &unit_path,
+                        &key,
+                        &message,
+                    );
+                    Some(message)
+                }
+            };
+            restored.push(RestoredRestart { unit, failure });
+        }
+        Ok(restored)
     }
 
     /// Route one op down exactly one of four branches, tried in this order — the
@@ -1523,6 +1742,7 @@ impl Foreman {
         let steps = self.planroom.wal_steps_for(reconcile_id)?;
         let cancelled = crate::wal::cancelled_dones(&steps);
         let notifies_by_path = desired.notifies_by_path();
+        let handled_in_unit = declared_services_by_leaf(desired);
         let mut structural: Vec<(String, String)> = Vec::new();
         let mut notified: Vec<(String, String)> = Vec::new();
         for step in &steps {
@@ -1530,8 +1750,11 @@ impl Foreman {
                 continue;
             }
             if !cancelled.contains(&step.seq) {
-                if let Some(unit) =
-                    changed_file_path(&step.op).and_then(|path| unit_for_config_file(&path))
+                if let Some(unit) = changed_file_path(&step.op)
+                    .and_then(|path| unit_for_config_file(&path))
+                    .filter(|unit| {
+                        !handled_in_unit.contains(&(step.unit_path.clone(), unit.clone()))
+                    })
                 {
                     structural.push((unit, step.glyph_key.clone()));
                 }
@@ -1572,7 +1795,7 @@ impl Foreman {
         let mut failures: Vec<GlyphFailure> = Vec::new();
         for (n, reload) in reloads.into_iter().enumerate() {
             let (action, key) = match reload.kind {
-                ReloadKind::Restart => (WalAction::Restart, format!("restart:{}", reload.unit)),
+                ReloadKind::Restart => (WalAction::Restart, restart_key(&reload.unit)),
                 ReloadKind::ReloadOrRestart => {
                     (WalAction::Reload, format!("reload:{}", reload.unit))
                 }
@@ -1813,6 +2036,11 @@ impl Foreman {
         }
         self.redrive_intended(&attempt)?;
         self.rollback_attempt(attempt.reconcile_id)?;
+        let steps = self.planroom.wal_steps_for(attempt.reconcile_id)?;
+        let next_ord = steps.iter().map(|s| s.step_ord + 1).max().unwrap_or(0);
+        self.restart_onto_restored_config(attempt.reconcile_id, &steps, |n, _| {
+            next_ord + n as u64
+        })?;
         self.planroom
             .set_attempt_phase(attempt.reconcile_id, AttemptPhase::RolledBack)?;
         self.cache_applied_state()
@@ -1846,6 +2074,9 @@ impl Foreman {
                     };
                     self.reconciler.reverse(&outcome).map(|_| None)
                 }
+                WalAction::Restart if is_in_unit_restart(step) => Err(EnactError::Fatal(
+                    "interrupted; recovery rolls the unit back instead".to_string(),
+                )),
                 WalAction::Restart => match step.op.glyph() {
                     Glyph::SystemdService { unit } => {
                         self.reconciler.restart_unit(unit).map(|_| None)
@@ -2629,6 +2860,255 @@ pub(crate) fn resolve_retry(
     cfg
 }
 
+struct DeclaredRestart {
+    unit: String,
+    service_offset: usize,
+    configured_by: Vec<usize>,
+    class: Option<StepClass>,
+}
+
+impl DeclaredRestart {
+    fn runs_after(&self) -> usize {
+        self.configured_by
+            .iter()
+            .copied()
+            .fold(self.service_offset, usize::max)
+    }
+
+    fn depends_on(&self) -> impl Iterator<Item = usize> + '_ {
+        std::iter::once(self.service_offset).chain(self.configured_by.iter().copied())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum UnitStep {
+    Glyph(usize),
+    Restart(usize),
+}
+
+fn declared_restarts(ops: &[GlyphOp]) -> Vec<DeclaredRestart> {
+    let mut restarts: Vec<DeclaredRestart> = Vec::new();
+    for (service_offset, op) in ops.iter().enumerate() {
+        let Glyph::SystemdService { unit } = op.glyph() else {
+            continue;
+        };
+        if matches!(op, GlyphOp::Remove { .. }) || restarts.iter().any(|r| &r.unit == unit) {
+            continue;
+        }
+        let configured_by: Vec<usize> = ops
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| configured_unit(candidate).as_deref() == Some(unit.as_str()))
+            .map(|(offset, _)| offset)
+            .collect();
+        if configured_by.is_empty() {
+            continue;
+        }
+        restarts.push(DeclaredRestart {
+            unit: unit.clone(),
+            service_offset,
+            configured_by,
+            class: None,
+        });
+    }
+    restarts
+}
+
+fn configured_unit(op: &GlyphOp) -> Option<String> {
+    match op {
+        GlyphOp::Install { .. } | GlyphOp::Replace { .. } => {
+            changed_file_path(op).and_then(|path| unit_for_config_file(&path))
+        }
+        GlyphOp::Remove { .. } | GlyphOp::Noop { .. } => None,
+    }
+}
+
+fn unit_schedule(op_count: usize, restarts: &[DeclaredRestart]) -> Vec<UnitStep> {
+    let mut schedule = Vec::with_capacity(op_count + restarts.len());
+    for offset in 0..op_count {
+        schedule.push(UnitStep::Glyph(offset));
+        schedule.extend(
+            restarts
+                .iter()
+                .enumerate()
+                .filter(|(_, restart)| restart.runs_after() == offset)
+                .map(|(k, _)| UnitStep::Restart(k)),
+        );
+    }
+    schedule
+}
+
+fn remaining_restarts(restarts: &[DeclaredRestart], remaining_ops: &[u64]) -> Vec<usize> {
+    restarts
+        .iter()
+        .enumerate()
+        .filter(|(_, restart)| {
+            matches!(
+                restart.class,
+                Some(StepClass::Failed(RetryClass::Retryable, _))
+            ) || restart
+                .depends_on()
+                .any(|offset| remaining_ops.contains(&(offset as u64)))
+        })
+        .map(|(k, _)| k)
+        .collect()
+}
+
+fn restart_failures(
+    restarts: &[DeclaredRestart],
+    unit_path: &[String],
+    rounds: u32,
+) -> Vec<UnitFailure> {
+    restarts
+        .iter()
+        .filter_map(|restart| {
+            let Some(StepClass::Failed(retry_class, message)) = &restart.class else {
+                return None;
+            };
+            let (class, attempts) = match retry_class {
+                RetryClass::Fatal => (FailClass::Fatal, 1),
+                RetryClass::Retryable => (FailClass::RetriesExhausted, rounds),
+            };
+            Some(UnitFailure {
+                glyph_key: restart_key(&restart.unit),
+                unit_path: unit_path.to_vec(),
+                phase: Phase::Enact,
+                class,
+                attempts,
+                message: message.clone(),
+                rolled_back: false,
+                details: None,
+            })
+        })
+        .collect()
+}
+
+fn restart_line(unit: &str, class: &StepClass, rounds: u32) -> GlyphLine {
+    let (outcome, attempts, message) = match class {
+        StepClass::Failed(RetryClass::Fatal, message) => {
+            (GlyphOutcome::Failed, 1, Some(message.clone()))
+        }
+        StepClass::Failed(RetryClass::Retryable, message) => {
+            (GlyphOutcome::Failed, rounds, Some(message.clone()))
+        }
+        StepClass::Ok | StepClass::Credited => (GlyphOutcome::Applied, 1, None),
+    };
+    GlyphLine {
+        glyph_key: restart_key(unit),
+        action: GlyphAction::Restart,
+        outcome,
+        attempts,
+        message,
+    }
+}
+
+struct RestoredRestart {
+    unit: String,
+    failure: Option<String>,
+}
+
+impl RestoredRestart {
+    fn line(&self) -> GlyphLine {
+        GlyphLine {
+            glyph_key: restored_restart_key(&self.unit),
+            action: GlyphAction::Restart,
+            outcome: match self.failure {
+                None => GlyphOutcome::Applied,
+                Some(_) => GlyphOutcome::Failed,
+            },
+            attempts: 1,
+            message: self.failure.clone(),
+        }
+    }
+
+    fn failure_in(&self, unit_path: &[String]) -> Option<UnitFailure> {
+        self.failure.as_ref().map(|message| UnitFailure {
+            glyph_key: restored_restart_key(&self.unit),
+            unit_path: unit_path.to_vec(),
+            phase: Phase::Reverse,
+            class: FailClass::Fatal,
+            attempts: 1,
+            message: message.clone(),
+            rolled_back: true,
+            details: None,
+        })
+    }
+}
+
+fn restored_restart_key(unit: &str) -> String {
+    format!("restart-restored:{unit}")
+}
+
+pub(crate) fn restart_key(unit: &str) -> String {
+    format!("restart:{unit}")
+}
+
+fn restart_op(unit: &str) -> GlyphOp {
+    let glyph = Glyph::SystemdService {
+        unit: unit.to_string(),
+    };
+    GlyphOp::Noop {
+        cid: scroll_format::content_id_of_glyph(&glyph),
+        glyph,
+    }
+}
+
+fn declared_services_by_leaf(
+    desired: &Scroll,
+) -> std::collections::BTreeSet<(Vec<String>, String)> {
+    desired
+        .leaf_units()
+        .into_iter()
+        .flat_map(|leaf| {
+            leaf.glyphs
+                .iter()
+                .filter_map(|glyph| match glyph {
+                    Glyph::SystemdService { unit } => Some((leaf.path.clone(), unit.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn is_in_unit_restart(step: &WalStep) -> bool {
+    step.action == WalAction::Restart
+        && step.unit_path.last().map(String::as_str) != Some(RELOADS_SEGMENT)
+}
+
+fn restarted_in_unit(steps: &[WalStep]) -> std::collections::BTreeSet<(Vec<String>, String)> {
+    steps
+        .iter()
+        .filter(|step| is_in_unit_restart(step))
+        .filter_map(|step| match step.op.glyph() {
+            Glyph::SystemdService { unit } => Some((step.unit_path.clone(), unit.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn restarts_onto_restored_config(
+    steps: &[WalStep],
+) -> std::collections::BTreeSet<(Vec<String>, String)> {
+    restarted_in_unit(steps)
+        .into_iter()
+        .filter(|(unit_path, unit)| {
+            steps.iter().any(|step| {
+                &step.unit_path == unit_path
+                    && step.action == WalAction::Apply
+                    && step.state == WalStepState::Reversed
+                    && configured_unit(&step.op).as_deref() == Some(unit.as_str())
+            }) && !steps.iter().any(|step| {
+                &step.unit_path == unit_path
+                    && step.action == WalAction::Apply
+                    && step.state == WalStepState::Reversed
+                    && matches!(step.op, GlyphOp::Install { .. })
+                    && unit_defined_by(step.op.glyph()).as_deref() == Some(unit.as_str())
+            })
+        })
+        .collect()
+}
+
 fn changed_file_path(op: &GlyphOp) -> Option<String> {
     match op.glyph() {
         Glyph::Filesystem {
@@ -2778,6 +3258,7 @@ fn merge_reloads(
 /// them, so a teardown plan never predicts a restart of the unit it is deleting.
 fn predicted_reloads(desired: &Scroll, placed: &[(Vec<String>, GlyphOp)]) -> Vec<PredictedReload> {
     let notifies_by_path = desired.notifies_by_path();
+    let handled_in_unit = declared_services_by_leaf(desired);
     let mut structural: Vec<(String, String)> = Vec::new();
     let mut notified: Vec<(String, String)> = Vec::new();
     let mut gone: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -2788,7 +3269,10 @@ fn predicted_reloads(desired: &Scroll, placed: &[(Vec<String>, GlyphOp)]) -> Vec
         if matches!(op, GlyphOp::Remove { .. }) {
             gone.extend(unit_defined_by(op.glyph()));
         }
-        if let Some(unit) = changed_file_path(op).and_then(|path| unit_for_config_file(&path)) {
+        if let Some(unit) = changed_file_path(op)
+            .and_then(|path| unit_for_config_file(&path))
+            .filter(|unit| !handled_in_unit.contains(&(unit_path.clone(), unit.clone())))
+        {
             structural.push((unit, op.key()));
         }
         for unit in notified_units(&notifies_by_path, unit_path) {

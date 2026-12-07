@@ -30,7 +30,9 @@ golemctl plan web.emet http://127.0.0.1:7474
 It answers with one collapsed line per action and a change count, diffed
 against golem's own journal — golem's record of what it has already applied.
 `--detail` expands every group to one glyph per line with content ids. A plan
-is safe to run while an apply is in flight.
+is safe to run while an apply is in flight. When a leaf changes the file of a
+unit that it also declares, the plan shows a `↻ restart` line for that unit
+under that leaf.
 
 ## Plan against the host, not just the journal
 

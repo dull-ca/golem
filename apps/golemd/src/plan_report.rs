@@ -11,7 +11,7 @@
 //! the host was not asked, so a journal-only response stays byte-identical to
 //! what it was before this layer existed.
 
-use scroll_format::ContentId;
+use scroll_format::{ContentId, Glyph};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -145,6 +145,22 @@ impl PlannedOp {
             old_cid,
             new_cid,
             describe: op.glyph().describe(),
+            observed: None,
+            unobservable: None,
+        }
+    }
+
+    pub fn restart_of(unit_path: &[String], unit: &str) -> Self {
+        let glyph = Glyph::SystemdService {
+            unit: unit.to_string(),
+        };
+        PlannedOp {
+            unit_path: unit_path.to_vec(),
+            glyph_key: crate::foreman::restart_key(unit),
+            action: GlyphAction::Restart,
+            old_cid: None,
+            new_cid: None,
+            describe: glyph.describe(),
             observed: None,
             unobservable: None,
         }
