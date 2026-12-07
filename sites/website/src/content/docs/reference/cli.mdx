@@ -95,7 +95,8 @@ If `<source>` ends in `.emet`, `golemctl` shells out to `emetc build
 The POST returns immediately with `202 { reconcile_id }`; the reconcile runs
 detached on the agent. `golemctl` then polls `GET /reconciles/:id?after=…`
 until the attempt reaches a terminal phase, rendering a live unit tree on a
-TTY and plain per-event lines otherwise.
+TTY and plain per-event lines otherwise. The report lists each image tag it
+resolved (`image reg/app ^1.3 → v1.4.3`).
 
 ```bash
 golemctl apply examples/lichess/fleet.emet http://127.0.0.1:7474

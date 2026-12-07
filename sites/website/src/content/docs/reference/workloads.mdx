@@ -52,7 +52,8 @@ Internally, `imageLine` renders an `Image` back to its `Image=` line —
 
 ### `imageIn` — a semver range
 
-golemd picks the tag on the host, at each apply and plan. It lists the
+golemd picks the tag on the host, at each apply, plan, and
+[poll](/reference/primitives/#the-poll-interval). It lists the
 registry tags with `skopeo`, through podman's registry configuration, and uses
 the highest semver tag in the range. A `v` prefix is accepted. Tags that are
 not semver are ignored. A prerelease matches only if the range names one. A new
@@ -64,7 +65,9 @@ it as failed. The host must have `skopeo` installed before the apply.
 
 An apply lists the tags while it holds the host's write lock. golemd lists one
 image at a time, with a 30 s timeout per image. During that time, a second
-apply waits and a `plan --against-host` gets a `409`.
+apply waits and a `plan --against-host` gets a `409`. A poll lists the tags
+before it takes the lock, once per image for each tick. Its reconcile uses
+those listings again.
 
 ### `imageRef` — parsing a reference string
 

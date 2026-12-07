@@ -140,7 +140,7 @@ Then, detached:
 
 Because the diff is content-addressed, re-applying an unchanged fleet is all
 no-ops. One exception: each apply probes every declared `systemdService`
-unit and starts one that is down. The report shows a `start` line for it. See [Reversible reconcile](/explanation/reversible-reconcile/) for the
+unit and starts one that is down. The report shows a `start` line for it. A scroll with [`poll`](/reference/primitives/#the-poll-interval) also reconciles on a schedule, with no apply. See [Reversible reconcile](/explanation/reversible-reconcile/) for the
 mechanism.
 
 <Aside type="tip" title="A dropped connection is not a lost apply">

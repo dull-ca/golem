@@ -263,6 +263,40 @@ around it, so it can promise nothing about who may read the result, and
   golem does not own.
 </Aside>
 
+## The `poll` interval
+
+A scroll may set `poll` to a number of seconds. The minimum is 60. A leaf unit
+uses the nearest `poll` on its path, as it does for `policy`. A unit with no
+`poll` is not polled.
+
+```emet
+main : List Scroll
+main =
+  [ scroll
+      { name = "web"
+      , poll = 3600
+      , glyphs = [ systemdService { unit = "nginx.service" } ]
+      }
+  ]
+```
+
+Every 30 seconds, `golemd` plans the units whose interval has passed. The
+interval runs from when a poll attempt settles, so at least `poll` seconds of
+idle time pass between attempts. It
+resolves their image ranges and probes their declared services. When a tag is
+new, a glyph changed, or a declared service is down, it reconciles only those
+units; otherwise it writes nothing. A poll never removes a glyph, and it waits
+for the next tick while an apply runs. When an image range does not resolve,
+the poll logs a warning and tries again at the next interval, but it still
+starts a declared service that is down. A tick lists the tags of each image
+once. Poll times are kept in memory. A unit
+that `golemd` has not polled since it started polls on the next tick. So after
+a restart, every unit with a `poll` polls within about 30 seconds. A unit that
+an apply adds also polls on the next tick.
+A `poll` set on a branch cannot be turned off below it, because the nearest
+`poll` wins. An apply sent while a poll runs gets `409`, because a host runs one
+apply at a time; retry after the poll settles.
+
 ## Conflict rules within a leaf
 
 The conflict scope is the **leaf unit**, not the whole scroll. Two glyphs
