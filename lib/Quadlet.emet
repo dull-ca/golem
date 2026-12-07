@@ -24,6 +24,7 @@ module Quadlet exposing
   , image
   , imageAt
   , imageIn
+  , imagePushed
   , imageRef
   , Proto(..)
   , Port(..)
@@ -67,6 +68,7 @@ type Ref
   = Tag String
   | Digest String
   | Range String
+  | Pushed { hook : String, token : String, range : String }
 
 -- A fully-qualified image: the registry to pull from, the repository name, and
 -- the `Ref` that pins it. Built by `image`, `imageAt`, or `imageRef`; it reaches
@@ -101,10 +103,15 @@ imageLine img =
         Tag t -> "${spec.registry}/${spec.name}:${t}"
         Digest d -> "${spec.registry}/${spec.name}@${d}"
         Range r -> "${spec.registry}/${spec.name}:" ++ Registry.latestTag "${spec.registry}/${spec.name}" r
+        Pushed p -> "${spec.registry}/${spec.name}:" ++ Registry.pushedTag p.hook p.token "${spec.registry}/${spec.name}" p.range
 
 imageIn : String -> String -> String -> Image
 imageIn registry name range =
   Image { registry = registry, name = name, ref = Range range }
+
+imagePushed : String -> String -> String -> String -> String -> Image
+imagePushed registry name hook token range =
+  Image { registry = registry, name = name, ref = Pushed { hook = hook, token = token, range = range } }
 
 defaultRegistry : String
 defaultRegistry = "docker.io"

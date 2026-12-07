@@ -303,7 +303,7 @@ fn pick_tag(
     _pushed: &dyn PushedVersions,
 ) -> Option<String> {
     match source {
-        TagSource::Registry => highest_in_range(requirement, listed),
+        TagSource::Registry | TagSource::Pushed { .. } => highest_in_range(requirement, listed),
     }
 }
 
@@ -385,6 +385,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_pushed_source_picks_the_highest_tag_in_range() {
+        let pushed = TagSource::Pushed {
+            hook: "app-release".to_string(),
+            token: scroll_format::Secret::Sealed {
+                key_id: "fleet-2026".to_string(),
+                ciphertext: vec![1, 2, 3],
+            },
+        };
+        let listed = tags(&["1.3.9", "v1.4.2", "2.0.0"]);
+        let req = semver::VersionReq::parse("^1.3").unwrap();
+        assert_eq!(
+            pick_tag(&pushed, &req, &listed, "reg/app", &NoPushes),
+            Some("v1.4.2".to_string())
+        );
     }
 
     type Answer = Box<dyn Fn() -> EnactResult<CommandOutput> + Send + Sync>;

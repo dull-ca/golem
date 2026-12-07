@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use crate::ast::{Constraint, Row, Scheme, Type};
 use crate::eval::{apply_top, BuiltinFn, Env, EvalError, Value};
 use crate::infer::TyEnv;
-use crate::ir::{HostValue, TagSource};
+use crate::ir::{HostValue, Secret, TagSource};
 use crate::secrets::{self, SecretText, TextPiece};
 
 // Sentinel type-variable ids for the polymorphic schemes below. Chosen at the
@@ -675,6 +675,10 @@ fn registry_latest_tag(_: Vec<Value>) -> Value {
     unreachable!("Registry.latestTag is resolved by run_builtin, never by its table entry")
 }
 
+fn registry_pushed_tag(_: Vec<Value>) -> Value {
+    unreachable!("Registry.pushedTag is resolved by run_builtin, never by its table entry")
+}
+
 const COMPOSES_SECRETS: [&str; 4] = ["append", "String.append", "String.concat", "String.join"];
 
 pub fn run_builtin(name: &str, args: Vec<Value>, run: BuiltinFn) -> Result<Value, EvalError> {
@@ -683,6 +687,9 @@ pub fn run_builtin(name: &str, args: Vec<Value>, run: BuiltinFn) -> Result<Value
     }
     if name == secrets::LATEST_TAG {
         return latest_tag(args);
+    }
+    if name == secrets::PUSHED_TAG {
+        return pushed_tag(args);
     }
     if !args.iter().any(|a| matches!(a, Value::SecretStr(_)))
         || name == secrets::IS_SECRET
@@ -719,6 +726,38 @@ fn latest_tag(args: Vec<Value>) -> Result<Value, EvalError> {
         range,
         TagSource::Registry,
     ))
+}
+
+fn pushed_tag(args: Vec<Value>) -> Result<Value, EvalError> {
+    let builtin = secrets::PUSHED_TAG;
+    let hook = plain_argument(builtin, "hook", &args[0])?;
+    secrets::hook_segment(builtin, hook).map_err(secret_error)?;
+    let token = secret_argument(builtin, "token", &args[1])?;
+    let image = plain_argument(builtin, "image", &args[2])?;
+    let range = plain_argument(builtin, "range", &args[3])?;
+    host_value_text(secrets::image_tag(
+        builtin,
+        image,
+        range,
+        TagSource::Pushed {
+            hook: hook.to_string(),
+            token,
+        },
+    ))
+}
+
+fn secret_argument(builtin: &str, role: &str, arg: &Value) -> Result<Secret, EvalError> {
+    match arg {
+        Value::SecretStr(text) if text.host_values().next().is_none() => {
+            text.seal_whole().map_err(secret_error)
+        }
+        Value::Str(_) | Value::SecretStr(_) => Err(secret_error(format!(
+            "`{builtin}` needs a sealed secret as its {role} — pass `{} \"KEY\"`, not a plain \
+             string or a host value",
+            secrets::GET
+        ))),
+        _ => unreachable!("expected String"),
+    }
 }
 
 fn plain_argument<'a>(builtin: &str, role: &str, arg: &'a Value) -> Result<&'a str, EvalError> {
@@ -1605,6 +1644,18 @@ fn builtins() -> Vec<Builtin> {
             arity: 2,
             scheme: scheme(&[], fun(string(), fun(string(), string()))),
             run: registry_latest_tag,
+        },
+        Builtin {
+            name: secrets::PUSHED_TAG,
+            arity: 4,
+            scheme: scheme(
+                &[],
+                fun(
+                    string(),
+                    fun(string(), fun(string(), fun(string(), string()))),
+                ),
+            ),
+            run: registry_pushed_tag,
         },
         Builtin {
             name: "String.length",

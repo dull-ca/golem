@@ -1,5 +1,5 @@
 use emet::compile_file;
-use emet::ir::{Chunk, Entry, Glyph, HostValue, TagSource, Text};
+use emet::ir::{Chunk, Entry, Glyph, HostValue, Secret, TagSource, Text};
 
 fn fixtures_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/quadlet")
@@ -460,4 +460,120 @@ fn quadlet_image_in_emits_a_resolve_chunk_in_the_container_file() {
         before.ends_with("Image=ghcr.io/dull/golem:"),
         "got {before:?}"
     );
+}
+
+const FLEET_KEY: &str = "00112233445566778899aabbccddeeff\
+                         00112233445566778899aabbccddeeff\
+                         ffeeddccbbaa99887766554433221100\
+                         ffeeddccbbaa99887766554433221100";
+
+const IMAGE_PUSHED_ENTRY: &str = r#"module Main exposing (..)
+
+import Quadlet exposing
+  ( imagePushed
+  , Restart(..)
+  , Expose(..)
+  , Workload(..)
+  , workloadGlyphs
+  )
+
+main : List Scroll
+main =
+  [ scroll
+      { name = "pushed"
+      , glyphs =
+          workloadGlyphs
+            (Workload
+              { name = "pushed"
+              , image = imagePushed "ghcr.io" "dull/golem" "golem-release" (Secretspec.get "HOOK_TOKEN") "^1.2"
+              , env = []
+              , envFiles = []
+              , labels = []
+              , ports = []
+              , networks = []
+              , volumes = []
+              , restart = Always
+              , expose = Unexposed
+              })
+      }
+  ]
+"#;
+
+fn compile_image_pushed_project() -> emet::Compiled {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lib");
+    let write = |rel: &str, contents: &str| std::fs::write(root.join(rel), contents).unwrap();
+    write(
+        "emet.json",
+        &format!(
+            r#"{{ "source-directories": [{:?}] }}"#,
+            library.to_str().unwrap()
+        ),
+    );
+    write(
+        "secretspec.toml",
+        "[project]\nname = \"emet-test\"\nrevision = \"1.0\"\nrequire_reason = false\n\n\
+         [profiles.default]\nHOOK_TOKEN = { description = \"the push hook token\" }\n",
+    );
+    write(".env", "HOOK_TOKEN=\"push-s3cret\"\n");
+    write("fleet.key", FLEET_KEY);
+    write("Main.emet", IMAGE_PUSHED_ENTRY);
+    let compiled = emet::compile_file_with(
+        &root.join("Main.emet"),
+        emet::secrets::SecretOptions {
+            key_file: Some(root.join("fleet.key")),
+            provider: Some("dotenv".to_string()),
+            profile: Some("default".to_string()),
+        },
+    );
+    compiled.unwrap_or_else(|e| panic!("the imagePushed entry compiles: {}", e.msg))
+}
+
+#[test]
+fn image_pushed_emits_a_pushed_resolve_chunk() {
+    let c = compile_image_pushed_project();
+    let path = "/etc/containers/systemd/pushed.container";
+    let contents = scroll(&c, "pushed")
+        .glyphs()
+        .iter()
+        .find_map(|g| match g {
+            Glyph::Filesystem {
+                path: p,
+                entry: Entry::File { contents, .. },
+            } if p == path => Some(contents),
+            _ => None,
+        })
+        .expect("container file glyph");
+    let Text::Composed(chunks) = contents else {
+        panic!("expected composed contents, got {contents:?}");
+    };
+    let resolve = chunks
+        .iter()
+        .position(|chunk| matches!(chunk, Chunk::Resolve(_)))
+        .expect("a Resolve chunk");
+    let Chunk::Resolve(HostValue::ImageTag {
+        image,
+        range,
+        source: TagSource::Pushed { hook, token },
+    }) = &chunks[resolve]
+    else {
+        panic!("expected a pushed resolve chunk, got {:?}", chunks[resolve]);
+    };
+    assert_eq!(image, "ghcr.io/dull/golem");
+    assert_eq!(range, "^1.2");
+    assert_eq!(hook, "golem-release");
+    let Secret::Sealed { key_id, ciphertext } = token else {
+        panic!("expected a sealed token, got {token:?}");
+    };
+    let fleet_key = scroll_format::FleetKey::from_hex(FLEET_KEY).unwrap();
+    assert_eq!(fleet_key.unseal(key_id, ciphertext).unwrap(), "push-s3cret");
+    let Chunk::Lit(before) = &chunks[resolve - 1] else {
+        panic!("expected a literal before the Resolve chunk");
+    };
+    assert!(
+        before.ends_with("Image=ghcr.io/dull/golem:"),
+        "got {before:?}"
+    );
+    assert!(contents.holes().next().is_none(), "{contents:?}");
 }

@@ -1,6 +1,8 @@
 use emet::compile;
 use emet::compile_file_all_with;
-use emet::ir::{Chunk, Contents, Entry, Glyph, HostValue, Scroll, TagSource, Text};
+use emet::ir::{Chunk, Contents, Entry, Glyph, HostValue, Scroll, Secret, TagSource, Text};
+use scroll_format::testing::FLEET_KEY;
+use scroll_format::FleetKey;
 
 mod common;
 use common::err;
@@ -66,6 +68,21 @@ fn only_line(scrolls: &[Scroll]) -> &Text {
         },
         other => panic!("expected one leaf scroll, got {other:?}"),
     }
+}
+
+fn compile_in(project: &Project, src: &str) -> Vec<Scroll> {
+    let entry = project.write("app.emet", src);
+    match compile_file_all_with(&entry, project.options()) {
+        Ok(compiled) => compiled.scrolls,
+        Err(errors) => panic!("expected a compile, got {}", errors[0].msg),
+    }
+}
+
+fn token_project() -> Project {
+    Project::declaring(
+        "TOKEN = { description = \"a registry token\" }\n",
+        "TOKEN=\"s3cret\"\n",
+    )
 }
 
 fn compile_error_in(project: &Project, src: &str) -> String {
@@ -196,4 +213,112 @@ fn a_host_value_as_the_range_is_refused_naming_the_argument() {
         msg.contains("`Registry.latestTag` needs a plain range"),
         "{msg}"
     );
+}
+
+const PUSHED_TEXT: &str = r#""Image=reg.example/app:" ++ Registry.pushedTag "app-release" (Secretspec.get "TOKEN") "reg.example/app" "^1.3""#;
+
+#[test]
+fn pushed_tag_carries_a_sealed_token() {
+    let project = token_project();
+
+    let scrolls = compile_in(&project, &file_program(PUSHED_TEXT, "0644"));
+
+    let Text::Composed(chunks) = only_file_contents(&scrolls) else {
+        panic!("expected composed contents");
+    };
+    let [Chunk::Lit(before), Chunk::Resolve(HostValue::ImageTag {
+        image,
+        range,
+        source: TagSource::Pushed { hook, token },
+    })] = &chunks[..]
+    else {
+        panic!("expected a literal and a pushed resolve chunk, got {chunks:?}");
+    };
+    assert_eq!(before, "Image=reg.example/app:");
+    assert_eq!(image, "reg.example/app");
+    assert_eq!(range, "^1.3");
+    assert_eq!(hook, "app-release");
+    let Secret::Sealed { key_id, ciphertext } = token else {
+        panic!("expected a sealed token, got {token:?}");
+    };
+    assert!(!ciphertext.windows(6).any(|w| w == b"s3cret"));
+    let fleet_key = FleetKey::from_hex(FLEET_KEY).unwrap();
+    assert_eq!(fleet_key.unseal(key_id, ciphertext).unwrap(), "s3cret");
+}
+
+#[test]
+fn a_pushed_tag_in_a_world_readable_file_compiles() {
+    let project = token_project();
+
+    let scrolls = compile_in(&project, &file_program(PUSHED_TEXT, "0644"));
+
+    assert!(only_file_contents(&scrolls).holes().next().is_none());
+}
+
+#[test]
+fn a_pushed_tag_in_a_line_in_file_compiles() {
+    let project = token_project();
+
+    let scrolls = compile_in(&project, &line_program(PUSHED_TEXT));
+
+    assert_eq!(only_line(&scrolls).host_values().count(), 1);
+}
+
+#[test]
+fn a_plain_token_is_a_compile_error() {
+    let msg = err(&line_program(
+        r#"Registry.pushedTag "app-release" "s3cret" "reg.example/app" "^1""#,
+    ))
+    .msg;
+
+    assert!(
+        msg.contains("`Registry.pushedTag` needs a sealed secret as its token"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn a_host_value_token_is_refused() {
+    let msg = err(&line_program(
+        r#"Registry.pushedTag "app-release" (Registry.latestTag "reg.example/base" "^1") "reg.example/app" "^1""#,
+    ))
+    .msg;
+
+    assert!(
+        msg.contains("`Registry.pushedTag` needs a sealed secret as its token"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn hook_name_must_be_a_path_segment() {
+    let project = token_project();
+
+    for hook in ["a/b", "", "a b", ".."] {
+        let msg = compile_error_in(
+            &project,
+            &line_program(&format!(
+                r#"Registry.pushedTag "{hook}" (Secretspec.get "TOKEN") "reg.example/app" "^1""#
+            )),
+        );
+
+        assert!(
+            msg.contains("`Registry.pushedTag` needs a hook that is one URL path segment"),
+            "{hook}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn a_pushed_tag_validates_its_image_and_range() {
+    let project = token_project();
+
+    let msg = compile_error_in(
+        &project,
+        &line_program(
+            r#"Registry.pushedTag "app-release" (Secretspec.get "TOKEN") "reg.example/app" "^1.x.y""#,
+        ),
+    );
+
+    assert!(msg.contains("needs a semver range"), "{msg}");
 }

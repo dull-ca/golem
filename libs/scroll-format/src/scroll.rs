@@ -111,6 +111,7 @@ pub enum HostValue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TagSource {
     Registry,
+    Pushed { hook: String, token: Secret },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,9 +220,10 @@ impl Chunk {
 }
 
 impl TagSource {
-    fn key_fragment(&self) -> &'static str {
+    fn key_fragment(&self) -> String {
         match self {
-            TagSource::Registry => "registry",
+            TagSource::Registry => "registry".to_string(),
+            TagSource::Pushed { hook, .. } => format!("pushed:{hook}"),
         }
     }
 }
