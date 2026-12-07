@@ -10,6 +10,7 @@
 //! revision journal is not stored but projected from the settled WAL at read time
 //! (`wal::projected_revisions`, ADR 0020 §6).
 
+pub mod account_ids;
 pub mod config;
 mod constant_time;
 pub mod fake_reconciler;

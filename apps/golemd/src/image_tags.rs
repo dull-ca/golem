@@ -4,6 +4,9 @@ use std::fmt;
 use scroll_format::{Contents, Entry, Glyph, HostValue, Scroll, TagSource};
 use serde::{Deserialize, Serialize};
 
+use usersd_wire::AccountKind;
+
+use crate::account_ids::{id_word, AccountIds, IdAssignment};
 use crate::host::CommandRunner;
 use crate::planroom::{PlanRoom, RecordedPush};
 use crate::reconciler::EnactError;
@@ -180,6 +183,7 @@ pub struct ResolvedScroll {
     pub scroll: Scroll,
     pub failures: BTreeMap<Vec<String>, String>,
     pub awaiting_a_new_push: BTreeSet<Vec<String>>,
+    pub awaiting_an_id: BTreeSet<Vec<String>>,
     pub picks: Vec<Pick>,
 }
 
@@ -200,25 +204,39 @@ pub fn resolve_scroll(
     scroll: &Scroll,
     tags: &dyn TagLister,
     pushed: &dyn PushedVersions,
+    ids: &dyn AccountIds,
+    assignment: IdAssignment,
 ) -> ResolvedScroll {
-    resolve_scroll_reusing(scroll, tags, pushed, &mut TagListings::default())
+    resolve_scroll_reusing(
+        scroll,
+        tags,
+        pushed,
+        ids,
+        assignment,
+        &mut TagListings::default(),
+    )
 }
 
 pub fn resolve_scroll_reusing(
     scroll: &Scroll,
     tags: &dyn TagLister,
     pushed: &dyn PushedVersions,
+    ids: &dyn AccountIds,
+    assignment: IdAssignment,
     listings: &mut TagListings,
 ) -> ResolvedScroll {
     let mut resolver = TagResolver {
         tags,
         pushed,
+        ids,
+        assignment,
         listings,
     };
     let mut resolved = ResolvedScroll {
         scroll: scroll.clone(),
         failures: BTreeMap::new(),
         awaiting_a_new_push: BTreeSet::new(),
+        awaiting_an_id: BTreeSet::new(),
         picks: Vec::new(),
     };
     resolve_level(
@@ -227,6 +245,7 @@ pub fn resolve_scroll_reusing(
         &mut resolver,
         &mut resolved.failures,
         &mut resolved.awaiting_a_new_push,
+        &mut resolved.awaiting_an_id,
         &mut resolved.picks,
     );
     resolved
@@ -238,6 +257,7 @@ fn resolve_level(
     resolver: &mut TagResolver<'_>,
     failures: &mut BTreeMap<Vec<String>, String>,
     awaiting_a_new_push: &mut BTreeSet<Vec<String>>,
+    awaiting_an_id: &mut BTreeSet<Vec<String>>,
     picks: &mut Vec<Pick>,
 ) {
     path.push(scroll.name.clone());
@@ -248,15 +268,29 @@ fn resolve_level(
                 picks.extend(unit_picks);
             }
             Err(unresolved) => {
-                if matches!(unresolved.cause, Unresolvable::PushedTagUnlisted { .. }) {
-                    awaiting_a_new_push.insert(path.clone());
+                match unresolved.awaits {
+                    Some(Awaited::NewPush) => {
+                        awaiting_a_new_push.insert(path.clone());
+                    }
+                    Some(Awaited::AnId) => {
+                        awaiting_an_id.insert(path.clone());
+                    }
+                    None => {}
                 }
                 failures.insert(path.clone(), unresolved.reason);
             }
         },
         Contents::Groups(children) => {
             for child in children {
-                resolve_level(child, path, resolver, failures, awaiting_a_new_push, picks);
+                resolve_level(
+                    child,
+                    path,
+                    resolver,
+                    failures,
+                    awaiting_a_new_push,
+                    awaiting_an_id,
+                    picks,
+                );
             }
         }
     }
@@ -265,7 +299,12 @@ fn resolve_level(
 
 struct UnresolvedUnit {
     reason: String,
-    cause: Unresolvable,
+    awaits: Option<Awaited>,
+}
+
+enum Awaited {
+    NewPush,
+    AnId,
 }
 
 #[derive(Debug, PartialEq)]
@@ -297,16 +336,14 @@ fn resolve_unit(
 ) -> Result<ResolvedUnit, UnresolvedUnit> {
     let mut unit_picks: Vec<Pick> = Vec::new();
     let mut resolve_value = |value: &HostValue| {
-        let HostValue::ImageTag {
-            image,
-            range,
-            source,
-        } = value
-        else {
-            return Err(UnresolvedUnit {
-                reason: "user and group ids are not supported yet".to_string(),
-                cause: Unresolvable::Held("user and group ids are not supported yet".to_string()),
-            });
+        let (image, range, source) = match value {
+            HostValue::ImageTag {
+                image,
+                range,
+                source,
+            } => (image, range, source),
+            HostValue::UserId { name } => return resolver.id_of(AccountKind::User, name),
+            HostValue::GroupId { name } => return resolver.id_of(AccountKind::Group, name),
         };
         let TagChoice { tag, pushed } =
             resolver
@@ -316,7 +353,8 @@ fn resolve_unit(
                         "cannot resolve {image} {range}: {}",
                         cause.reason_for(source)
                     ),
-                    cause,
+                    awaits: matches!(cause, Unresolvable::PushedTagUnlisted { .. })
+                        .then_some(Awaited::NewPush),
                 })?;
         let pick = Pick {
             unit_path: unit_path.to_vec(),
@@ -363,10 +401,29 @@ fn resolve_glyph<E>(
 struct TagResolver<'a> {
     tags: &'a dyn TagLister,
     pushed: &'a dyn PushedVersions,
+    ids: &'a dyn AccountIds,
+    assignment: IdAssignment,
     listings: &'a mut TagListings,
 }
 
 impl TagResolver<'_> {
+    fn id_of(&self, kind: AccountKind, name: &str) -> Result<String, UnresolvedUnit> {
+        match self
+            .ids
+            .id(kind, name, self.assignment == IdAssignment::AssignNew)
+        {
+            Ok(Some(id)) => Ok(id.to_string()),
+            Ok(None) => Err(UnresolvedUnit {
+                reason: format!("{} of {name} not assigned yet", id_word(kind)),
+                awaits: Some(Awaited::AnId),
+            }),
+            Err(reason) => Err(UnresolvedUnit {
+                reason,
+                awaits: None,
+            }),
+        }
+    }
+
     fn tag_for(
         &mut self,
         range: &str,
@@ -451,8 +508,22 @@ mod tests {
     use crate::testing::{unit_path, FakeRegistry};
     use proptest::prelude::*;
     use scroll_format::testing::{branch, image_line, leaf, pushed_image_tag, quadlet};
-    use scroll_format::Text;
+    use scroll_format::{Chunk, Text};
     use std::sync::Mutex;
+
+    fn resolve_tags(
+        scroll: &Scroll,
+        tags: &dyn TagLister,
+        pushed: &dyn PushedVersions,
+    ) -> ResolvedScroll {
+        resolve_scroll(
+            scroll,
+            tags,
+            pushed,
+            &crate::account_ids::NoUsersd::because("no golem-usersd in these tests"),
+            IdAssignment::LookUpOnly,
+        )
+    }
 
     fn tags(list: &[&str]) -> Vec<String> {
         list.iter().map(|t| t.to_string()).collect()
@@ -630,7 +701,7 @@ mod tests {
         );
         let registry = FakeRegistry::new();
         registry.publish("reg/app", &["1.3.0", "v1.4.2", "2.0.0"]);
-        let resolved = resolve_scroll(&scroll, &registry, &NoPushes);
+        let resolved = resolve_tags(&scroll, &registry, &NoPushes);
         assert_eq!(registry.listed(), tags(&["reg/app"]));
         assert!(resolved.failures.is_empty(), "{:?}", resolved.failures);
         assert_eq!(resolved.picks.len(), 3);
@@ -647,7 +718,7 @@ mod tests {
         let scroll = branch("h1", vec![unmatched.clone(), unparseable.clone(), healthy]);
         let registry = FakeRegistry::new();
         registry.publish("reg/app", &["1.3.0"]);
-        let resolved = resolve_scroll(&scroll, &registry, &NoPushes);
+        let resolved = resolve_tags(&scroll, &registry, &NoPushes);
 
         assert_eq!(
             resolved.failures.keys().cloned().collect::<Vec<_>>(),
@@ -691,7 +762,7 @@ mod tests {
     fn pushed_pick(pushed: &dyn PushedVersions, range: &str, listed: &[&str]) -> String {
         let registry = FakeRegistry::new();
         registry.publish("reg/app", listed);
-        let resolved = resolve_scroll(&pushed_unit(range, "app-release"), &registry, pushed);
+        let resolved = resolve_tags(&pushed_unit(range, "app-release"), &registry, pushed);
         assert!(resolved.failures.is_empty(), "{:?}", resolved.failures);
         resolved.picks[0].tag.clone()
     }
@@ -719,7 +790,7 @@ mod tests {
         let registry = FakeRegistry::new();
         registry.publish("reg/app", &["1.3.0", "v1.4.2"]);
 
-        let resolved = resolve_scroll(
+        let resolved = resolve_tags(
             &pushed_unit("^1.3", "app-release"),
             &registry,
             &PlanroomPushes::over(&room),
@@ -753,7 +824,7 @@ mod tests {
     fn pushed_provenance(pushed: &dyn PushedVersions, range: &str) -> Option<PushedPick> {
         let registry = FakeRegistry::new();
         registry.publish("reg/app", &["1.3.0", "v1.4.2"]);
-        let resolved = resolve_scroll(&pushed_unit(range, "app-release"), &registry, pushed);
+        let resolved = resolve_tags(&pushed_unit(range, "app-release"), &registry, pushed);
         assert!(resolved.failures.is_empty(), "{:?}", resolved.failures);
         resolved.picks[0].pushed.clone()
     }
@@ -809,7 +880,7 @@ mod tests {
         let registry = FakeRegistry::new();
         registry.publish("reg/app", &["1.3.0", "v1.4.2"]);
 
-        let resolved = resolve_scroll(&scroll, &registry, &UnreadablePushes);
+        let resolved = resolve_tags(&scroll, &registry, &UnreadablePushes);
 
         assert_eq!(
             resolved.failures.keys().cloned().collect::<Vec<_>>(),
@@ -822,5 +893,49 @@ mod tests {
         );
         assert!(!message.contains("fleet-2026"), "{message}");
         assert_eq!(resolved.picks.len(), 1);
+    }
+
+    struct NothingAssigned;
+
+    impl AccountIds for NothingAssigned {
+        fn id(
+            &self,
+            _kind: AccountKind,
+            _name: &str,
+            _assign: bool,
+        ) -> Result<Option<u32>, String> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn an_unassigned_gid_awaits_an_id_and_names_the_group() {
+        let scroll = branch(
+            "h1",
+            vec![leaf(
+                "web",
+                vec![Glyph::LineInFile {
+                    path: "/etc/owners".to_string(),
+                    line: Text::composed(vec![Chunk::Resolve(HostValue::GroupId {
+                        name: "ops".to_string(),
+                    })]),
+                }],
+            )],
+        );
+
+        let resolved = resolve_scroll(
+            &scroll,
+            &FakeRegistry::new(),
+            &NoPushes,
+            &NothingAssigned,
+            IdAssignment::LookUpOnly,
+        );
+
+        assert_eq!(
+            resolved.failures[&unit_path("web")],
+            "gid of ops not assigned yet"
+        );
+        assert!(resolved.awaiting_an_id.contains(&unit_path("web")));
+        assert!(resolved.awaiting_a_new_push.is_empty());
     }
 }

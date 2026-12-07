@@ -36,6 +36,7 @@ use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
+use crate::account_ids::{AccountIds, IdAssignment, NoUsersd};
 use crate::config::{EnactConfig, OnExhaustConfig, RetryConfig};
 use crate::file_diff::{self, FileDiffs, OnHost};
 use crate::image_tags::{
@@ -185,6 +186,7 @@ pub struct Foreman {
     progress: ProgressRegistry,
     reports: Mutex<std::collections::BTreeMap<u64, ReconcileReport>>,
     tags: Box<dyn TagLister>,
+    ids: Box<dyn AccountIds>,
     poll_clock: Mutex<PollClock>,
     keyring: Keyring,
     unusable_hook_warnings: UnusableHookWarnings,
@@ -270,6 +272,7 @@ impl Foreman {
             progress: ProgressRegistry::new(),
             reports: Mutex::new(std::collections::BTreeMap::new()),
             tags: Box::new(NoRegistry::because("no tag lister configured")),
+            ids: Box::new(NoUsersd::because("no golem-usersd configured")),
             poll_clock: Mutex::new(PollClock::default()),
             keyring: Keyring::without_key(),
             unusable_hook_warnings: UnusableHookWarnings::default(),
@@ -306,6 +309,11 @@ impl Foreman {
 
     pub fn with_tag_lister(mut self, tags: Box<dyn TagLister>) -> Self {
         self.tags = tags;
+        self
+    }
+
+    pub fn with_account_ids(mut self, ids: Box<dyn AccountIds>) -> Self {
+        self.ids = ids;
         self
     }
 
@@ -500,6 +508,8 @@ impl Foreman {
             &desired.scroll,
             self.tags.as_ref(),
             &PlanroomPushes::over(self.planroom.as_ref()),
+            self.ids.as_ref(),
+            IdAssignment::LookUpOnly,
         );
         let held = &resolved.failures;
         let units = resolved.scroll.leaf_units();
@@ -750,6 +760,8 @@ impl Foreman {
                     &desired.scroll,
                     self.tags.as_ref(),
                     &PlanroomPushes::over(self.planroom.as_ref()),
+                    self.ids.as_ref(),
+                    IdAssignment::AssignNew,
                 )
             }
             ReconcileScope::Units {
@@ -761,6 +773,8 @@ impl Foreman {
                 }),
                 self.tags.as_ref(),
                 &PlanroomPushes::over(self.planroom.as_ref()),
+                self.ids.as_ref(),
+                IdAssignment::AssignNew,
                 listed_by_the_poll,
             ),
         };
@@ -1199,6 +1213,8 @@ impl Foreman {
             &due_scroll,
             self.tags.as_ref(),
             &PlanroomPushes::over(self.planroom.as_ref()),
+            self.ids.as_ref(),
+            IdAssignment::LookUpOnly,
             &mut listings,
         );
         let held = &resolved.failures;
@@ -1213,25 +1229,29 @@ impl Foreman {
             .collect();
         let ops: Vec<GlyphOp> = placed.iter().map(|(_, op)| op.clone()).collect();
         let observations = self.observe_against_host(before, || self.reconciler.observe(&ops))?;
-        let has_work = placed.iter().any(|(unit_path, op)| {
-            let action = PlannedOp::of(unit_path, op)
-                .observed_as(observations.get(&op.key()))
-                .started_if_declared_service_is_down(op)
-                .action;
-            if held.contains_key(*unit_path) {
-                action == GlyphAction::Start
-            } else {
-                action != GlyphAction::Noop
-            }
-        });
+        let has_work = !resolved.awaiting_an_id.is_empty()
+            || placed.iter().any(|(unit_path, op)| {
+                let action = PlannedOp::of(unit_path, op)
+                    .observed_as(observations.get(&op.key()))
+                    .started_if_declared_service_is_down(op)
+                    .action;
+                if held.contains_key(*unit_path) {
+                    action == GlyphAction::Start
+                } else {
+                    action != GlyphAction::Noop
+                }
+            });
         let held_units = held
             .keys()
-            .filter(|unit_path| !resolved.awaiting_a_new_push.contains(*unit_path))
+            .filter(|unit_path| {
+                !resolved.awaiting_a_new_push.contains(*unit_path)
+                    && !resolved.awaiting_an_id.contains(*unit_path)
+            })
             .cloned()
             .collect();
         if !has_work {
             for (unit_path, reason) in held {
-                warn!(unit = ?unit_path, reason = %reason, "poll skipped a held unit; image tag unresolved");
+                warn!(unit = ?unit_path, reason = %reason, "poll skipped a held unit; host value unresolved");
             }
             return Ok(PollFinding {
                 work: None,
@@ -2280,7 +2300,7 @@ impl Foreman {
                     failure,
                 )?;
             }
-            warn!(glyph_key = %key, reason = %reason, "unit held; image tag unresolved");
+            warn!(glyph_key = %key, reason = %reason, "unit held; host value unresolved");
             self.progress
                 .record(reconcile_id, EventLevel::Warn, &unit.path, &key, reason);
             if let GlyphOp::Noop {
