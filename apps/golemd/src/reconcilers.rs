@@ -1019,8 +1019,7 @@ fn apply_symlink(path: &str, target: &str, cid: ContentId, glyph: &Glyph) -> Ena
         ))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let parent = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
-            fs::create_dir_all(parent)
-                .map_err(|e| EnactError::Retryable(format!("mkdir {}: {e}", parent.display())))?;
+            create_missing_components(&parent.to_string_lossy())?;
             std::os::unix::fs::symlink(target, path)
                 .map_err(|e| EnactError::Retryable(format!("symlink {path} -> {target}: {e}")))?;
             Ok(outcome(
@@ -1061,14 +1060,8 @@ fn observe_perms(path: &str) -> EnactResult<Perms> {
         fs::metadata(path).map_err(|e| EnactError::Retryable(format!("stat {path}: {e}")))?;
     Ok(Perms {
         mode: (meta.permissions().mode() & 0o7777) as u16,
-        owner: User::from_uid(Uid::from_raw(meta.uid()))
-            .ok()
-            .flatten()
-            .map(|u| u.name),
-        group: Group::from_gid(Gid::from_raw(meta.gid()))
-            .ok()
-            .flatten()
-            .map(|g| g.name),
+        owner: Some(owner_label(meta.uid())),
+        group: Some(group_label(meta.gid())),
     })
 }
 
@@ -1246,16 +1239,65 @@ fn apply_perms(path: &str, perms: &Perms) -> EnactResult<()> {
         .map_err(|e| EnactError::Retryable(format!("chmod {path}: {e}")))
 }
 
+fn ownership_of(path: &Path) -> EnactResult<(Uid, Gid)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path)
+        .map_err(|e| EnactError::Retryable(format!("stat {}: {e}", path.display())))?;
+    Ok((Uid::from_raw(meta.uid()), Gid::from_raw(meta.gid())))
+}
+
+fn existing_ownership(path: &Path) -> EnactResult<Option<(Uid, Gid)>> {
+    match fs::metadata(path) {
+        Ok(_) => ownership_of(path).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(EnactError::Retryable(format!(
+            "stat {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+fn chown_when_different(path: &Path, uid: Uid, gid: Gid) -> EnactResult<()> {
+    if ownership_of(path)? == (uid, gid) {
+        return Ok(());
+    }
+    chown(path, Some(uid), Some(gid))
+        .map_err(|e| EnactError::Retryable(format!("chown {}: {e}", path.display())))
+}
+
+fn unset_ownership_axes_from(existing: (Uid, Gid), perms: &Perms) -> (Option<Uid>, Option<Gid>) {
+    (
+        perms.owner.is_none().then_some(existing.0),
+        perms.group.is_none().then_some(existing.1),
+    )
+}
+
+fn owner_label(raw: u32) -> String {
+    User::from_uid(Uid::from_raw(raw))
+        .ok()
+        .flatten()
+        .map_or_else(|| raw.to_string(), |u| u.name)
+}
+
+fn group_label(raw: u32) -> String {
+    Group::from_gid(Gid::from_raw(raw))
+        .ok()
+        .flatten()
+        .map_or_else(|| raw.to_string(), |g| g.name)
+}
+
 fn resolve_uid(name: &str) -> EnactResult<Option<u32>> {
-    Ok(User::from_name(name)
+    let named = User::from_name(name)
         .map_err(|e| EnactError::Retryable(format!("resolve owner `{name}`: {e}")))?
-        .map(|u| u.uid.as_raw()))
+        .map(|u| u.uid.as_raw());
+    Ok(named.or_else(|| name.parse().ok()))
 }
 
 fn resolve_gid(name: &str) -> EnactResult<Option<u32>> {
-    Ok(Group::from_name(name)
+    let named = Group::from_name(name)
         .map_err(|e| EnactError::Retryable(format!("resolve group `{name}`: {e}")))?
-        .map(|g| g.gid.as_raw()))
+        .map(|g| g.gid.as_raw());
+    Ok(named.or_else(|| name.parse().ok()))
 }
 
 /// The path's missing ancestor components, created deepest-first: walk up to the
@@ -1274,9 +1316,16 @@ fn create_missing_components(path: &str) -> EnactResult<Vec<String>> {
         cursor = component.parent();
     }
     let mut created = Vec::with_capacity(missing.len());
+    let inherited = match missing.last().and_then(|outermost| outermost.parent()) {
+        Some(ancestor) if !ancestor.as_os_str().is_empty() => Some(ownership_of(ancestor)?),
+        _ => None,
+    };
     for component in missing.iter().rev() {
         fs::create_dir(component)
             .map_err(|e| EnactError::Retryable(format!("mkdir {}: {e}", component.display())))?;
+        if let Some((uid, gid)) = inherited {
+            chown_when_different(component, uid, gid)?;
+        }
     }
     for component in missing {
         created.push(component.to_string_lossy().into_owned());
@@ -1290,8 +1339,7 @@ fn create_missing_components(path: &str) -> EnactResult<Vec<String>> {
 fn write_file_atomic(path: &str, contents: &str, perms: &Perms) -> EnactResult<()> {
     let target = Path::new(path);
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(dir)
-        .map_err(|e| EnactError::Retryable(format!("mkdir {}: {e}", dir.display())))?;
+    create_missing_components(&dir.to_string_lossy())?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)
         .map_err(|e| EnactError::Retryable(format!("temp in {}: {e}", dir.display())))?;
     temp.write_all(contents.as_bytes())
@@ -1303,6 +1351,13 @@ fn write_file_atomic(path: &str, contents: &str, perms: &Perms) -> EnactResult<(
         .to_str()
         .ok_or_else(|| EnactError::Fatal(format!("non-utf8 temp path for {path}")))?
         .to_string();
+    if let Some(existing) = existing_ownership(target)? {
+        let (uid, gid) = unset_ownership_axes_from(existing, perms);
+        if uid.is_some() || gid.is_some() {
+            chown(Path::new(&temp_path), uid, gid)
+                .map_err(|e| EnactError::Retryable(format!("chown {temp_path}: {e}")))?;
+        }
+    }
     apply_perms(&temp_path, perms)?;
     temp.persist(target)
         .map_err(|e| EnactError::Retryable(format!("persist {path}: {e}")))?;
@@ -1389,8 +1444,7 @@ fn contains_line(contents: &str, line: &str) -> bool {
 fn append_line(path: &str, line: &str) -> EnactResult<()> {
     let target = Path::new(path);
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(dir)
-        .map_err(|e| EnactError::Retryable(format!("mkdir {}: {e}", dir.display())))?;
+    create_missing_components(&dir.to_string_lossy())?;
     let mut existing = fs::read_to_string(path).unwrap_or_default();
     if !existing.is_empty() && !existing.ends_with('\n') {
         existing.push('\n');
@@ -2345,6 +2399,187 @@ mod tests {
 
     fn mode_of(path: &str) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn gid_of(path: &str) -> u32 {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).unwrap().gid()
+    }
+
+    fn supplementary_gid_other_than_primary() -> Option<Gid> {
+        let primary = nix::unistd::getegid();
+        nix::unistd::getgroups()
+            .ok()?
+            .into_iter()
+            .find(|gid| *gid != primary)
+    }
+
+    #[test]
+    fn unset_owner_and_group_take_the_existing_ids() {
+        let existing = (Uid::from_raw(7), Gid::from_raw(9));
+        let (uid, gid) = unset_ownership_axes_from(existing, &perms(0o644));
+        assert_eq!((uid, gid), (Some(Uid::from_raw(7)), Some(Gid::from_raw(9))));
+    }
+
+    #[test]
+    fn a_declared_owner_or_group_is_left_to_apply_perms() {
+        let existing = (Uid::from_raw(7), Gid::from_raw(9));
+        let owned = Perms {
+            mode: 0o644,
+            owner: Some("root".into()),
+            group: None,
+        };
+        let grouped = Perms {
+            mode: 0o644,
+            owner: None,
+            group: Some("root".into()),
+        };
+        assert_eq!(
+            unset_ownership_axes_from(existing, &owned),
+            (None, Some(Gid::from_raw(9)))
+        );
+        assert_eq!(
+            unset_ownership_axes_from(existing, &grouped),
+            (Some(Uid::from_raw(7)), None)
+        );
+    }
+
+    #[test]
+    fn an_id_with_no_name_resolves_by_its_number() {
+        assert_eq!(resolve_uid("4000000001").unwrap(), Some(4_000_000_001));
+        assert_eq!(resolve_gid("4000000002").unwrap(), Some(4_000_000_002));
+        assert_eq!(resolve_gid("no-such-group-here").unwrap(), None);
+    }
+
+    #[test]
+    fn an_id_with_no_name_is_labelled_by_its_number() {
+        assert_eq!(owner_label(4_000_000_001), "4000000001");
+        assert_eq!(group_label(4_000_000_002), "4000000002");
+    }
+
+    #[test]
+    fn a_restore_by_numeric_group_puts_the_exact_group_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("numeric.conf");
+        fs::write(&target, "applied").unwrap();
+        let path = target.to_str().unwrap();
+        let own_gid = nix::unistd::getegid().as_raw();
+        let prior = Perms {
+            mode: 0o640,
+            owner: None,
+            group: Some(own_gid.to_string()),
+        };
+
+        restore_file(path, "old", &prior).unwrap();
+
+        assert_eq!(fs::read_to_string(path).unwrap(), "old");
+        assert_eq!(gid_of(path), own_gid);
+    }
+
+    fn environment_allows_mode(mode: u16) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join("probe");
+        fs::write(&probe, "").unwrap();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(mode as u32)).is_ok()
+            && mode_of(probe.to_str().unwrap()) == mode as u32
+    }
+
+    #[test]
+    fn a_rewrite_keeps_setuid_and_setgid_bits() {
+        for mode in [0o4755u16, 0o2755] {
+            if !environment_allows_mode(mode) {
+                continue;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("special");
+            fs::write(&target, "old").unwrap();
+            let path = target.to_str().unwrap();
+            let rec = HostReconciler::with_runner(FakeCommandRunner::new());
+            let glyph = file_glyph(path, "new", mode);
+            let cid = glyph_content_id(&glyph);
+
+            rec.apply(&glyph, cid).unwrap();
+
+            assert_eq!(fs::read_to_string(path).unwrap(), "new");
+            assert_eq!(mode_of(path), mode as u32);
+        }
+    }
+
+    #[test]
+    fn a_rewrite_with_no_owner_keeps_the_existing_owner_and_group() {
+        let Some(other) = supplementary_gid_other_than_primary() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("kept.conf");
+        fs::write(&target, "old").unwrap();
+        chown(&target, None, Some(other)).unwrap();
+        let path = target.to_str().unwrap();
+        let rec = HostReconciler::with_runner(FakeCommandRunner::new());
+        let glyph = file_glyph(path, "new", 0o644);
+        let cid = glyph_content_id(&glyph);
+
+        rec.apply(&glyph, cid).unwrap();
+
+        assert_eq!(fs::read_to_string(path).unwrap(), "new");
+        assert_eq!(gid_of(path), other.as_raw());
+    }
+
+    #[test]
+    fn a_rewrite_inverse_restores_the_prior_owner() {
+        let Some(other) = supplementary_gid_other_than_primary() else {
+            return;
+        };
+        let primary = nix::unistd::getegid();
+        let Some(primary_name) = Group::from_gid(primary).ok().flatten().map(|g| g.name) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("restored.conf");
+        fs::write(&target, "old").unwrap();
+        chown(&target, None, Some(other)).unwrap();
+        let path = target.to_str().unwrap();
+        let rec = HostReconciler::with_runner(FakeCommandRunner::new());
+        let glyph = Glyph::Filesystem {
+            path: path.into(),
+            entry: Entry::File {
+                contents: "new".into(),
+                perms: Perms {
+                    mode: 0o644,
+                    owner: None,
+                    group: Some(primary_name),
+                },
+            },
+        };
+        let cid = glyph_content_id(&glyph);
+
+        let outcome = rec.apply(&glyph, cid).unwrap();
+        assert_eq!(gid_of(path), primary.as_raw());
+        rec.reverse(&outcome).unwrap();
+
+        assert_eq!(fs::read_to_string(path).unwrap(), "old");
+        assert_eq!(gid_of(path), other.as_raw());
+    }
+
+    #[test]
+    fn a_missing_parent_takes_the_owner_of_its_nearest_existing_ancestor() {
+        let Some(other) = supplementary_gid_other_than_primary() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        chown(dir.path(), None, Some(other)).unwrap();
+        let target = dir.path().join("a/b");
+        let path = target.to_str().unwrap();
+
+        let created = create_missing_components(path).unwrap();
+
+        assert_eq!(created.len(), 2);
+        assert_eq!(gid_of(path), other.as_raw());
+        assert_eq!(
+            gid_of(dir.path().join("a").to_str().unwrap()),
+            other.as_raw()
+        );
     }
 
     #[test]
