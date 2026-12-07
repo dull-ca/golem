@@ -141,6 +141,13 @@ a secret sealed to a key this host lacks — reports `unknown`, and `unknown`
 never counts as a match. See [Applying changes](/getting-started/applying/)
 for the enrollment case this exists for.
 
+A declared `systemdService` unit whose glyph did not change, but which the
+host reports as not enabled, not active, or not loaded, shows as
+`▶ start`: the next
+apply starts it. The journal-only plan cannot see the host, so it shows
+`noop` for the same unit. The footer counts each start as a change, for
+example `1 change · 1 start`.
+
 A `--against-host` plan started while golemd is writing to that host — an
 apply mid-reconcile — is refused with a `409` conflict rather than answered:
 golemd checks its own write activity before and after reading the host, and

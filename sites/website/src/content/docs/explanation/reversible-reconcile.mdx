@@ -44,7 +44,7 @@ id** — "which version of it":
 
 | Situation | Op | Action |
 | --- | --- | --- |
-| key in both, **same cid** | `Noop` | nothing |
+| key in both, **same cid** | `Noop` | nothing; a `systemdService` unit that is down is started |
 | key in both, **different cid** | `Replace` | reverse the old outcome, then apply the new glyph |
 | key only in desired | `Install` | apply |
 | key only in last-applied | `Remove` | reverse the old outcome, apply nothing |
@@ -62,7 +62,10 @@ Each captures just enough prior state to reverse itself:
   record `InstalledByUs`; if present, no-op and record `WasPresent`.
   Reverse removes only if `InstalledByUs`.
 - **`systemdService`** — apply records the prior enabled/active state, then
-  `enable --now`. Reverse restores that prior state.
+  `enable --now`. Reverse restores that prior state. On a `Noop`, apply
+  starts the unit if it is down. golem journals this start as its own
+  `converge:<unit>` step and never reverses it, so the install's record
+  stays the one that reverse uses.
 - **`file`** — apply reads the prior `(contents, mode)` or notes `Absent`,
   then writes the desired contents atomically. Reverse restores the prior
   bytes+mode, or deletes the file if it was `Absent`.
