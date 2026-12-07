@@ -33,6 +33,14 @@ in `reconciler.rs`, the per-kind probes in `reconcilers.rs`, the wire fields in
 probe's serialization against a live apply in `foreman.rs`
 (`write_activity_snapshot`, `try_write_guard`, `ForemanError::HostBusy`).
 
+Extended by
+[ADR 0059](0059-apply-converges-a-declared-service-that-is-down.md)
+(2026-12-06). The apply now acts on what this plan reports for a `Noop`
+`systemdService` glyph: a unit that is not enabled and active is started. The
+plan with `--against-host` shows that step as a `start` line. The reality diff
+itself stays read-only. No `Observation` reaches `run_reconcile`; the apply
+runs its own probes.
+
 ## Context
 
 `golemctl plan` answers "what will this apply do?" out of the journal alone —
