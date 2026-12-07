@@ -39,7 +39,8 @@ use tracing::{debug, error, info, warn};
 use crate::config::{EnactConfig, OnExhaustConfig, RetryConfig};
 use crate::file_diff::{self, FileDiffs, OnHost};
 use crate::image_tags::{
-    resolve_scroll, resolve_scroll_reusing, NoPushes, NoRegistry, Pick, TagLister, TagListings,
+    resolve_scroll, resolve_scroll_reusing, NoRegistry, Pick, PlanroomPushes, TagLister,
+    TagListings,
 };
 use crate::journal::{
     AppliedState, AttemptPhase, GlyphOp, Inverse, Outcome, ReconcileAttempt, Revision, StepFailure,
@@ -468,7 +469,11 @@ impl Foreman {
                 detail: e.to_string(),
             })?;
         let prior = applied_outcomes(&steps);
-        let resolved = resolve_scroll(&desired.scroll, self.tags.as_ref(), &NoPushes);
+        let resolved = resolve_scroll(
+            &desired.scroll,
+            self.tags.as_ref(),
+            &PlanroomPushes::over(self.planroom.as_ref()),
+        );
         let held = &resolved.failures;
         let units = resolved.scroll.leaf_units();
         let mut placed: Vec<(Vec<String>, GlyphOp)> = Vec::new();
@@ -705,7 +710,14 @@ impl Foreman {
     ) -> Result<ReconcileReport, ForemanError> {
         let _w = self.write_guard();
         let resolved = match &mut scope {
-            ReconcileScope::All => resolve_scroll(&desired.scroll, self.tags.as_ref(), &NoPushes),
+            ReconcileScope::All => {
+                self.poll_clock().forget_held_retries();
+                resolve_scroll(
+                    &desired.scroll,
+                    self.tags.as_ref(),
+                    &PlanroomPushes::over(self.planroom.as_ref()),
+                )
+            }
             ReconcileScope::Units {
                 units,
                 listed_by_the_poll,
@@ -714,7 +726,7 @@ impl Foreman {
                     units.iter().any(|unit| unit == path)
                 }),
                 self.tags.as_ref(),
-                &NoPushes,
+                &PlanroomPushes::over(self.planroom.as_ref()),
                 listed_by_the_poll,
             ),
         };
@@ -1005,21 +1017,31 @@ impl Foreman {
                 "poll plan panicked; no attempt was opened"
             )))
         });
-        let (opened, picks, listed_by_the_poll) = match planned {
-            Ok(PollFinding { work: None, .. }) => {
-                self.poll_clock().mark_polled(&due, now);
+        let (opened, picks, held_units, listed_by_the_poll) = match planned {
+            Ok(PollFinding {
+                work: None,
+                held_units,
+                ..
+            }) => {
+                let mut poll_clock = self.poll_clock();
+                poll_clock.mark_polled(&due, now);
+                poll_clock.return_held_requests(&due, &held_units);
                 return Ok(None);
             }
             Ok(PollFinding {
                 work: Some(picks),
+                held_units,
                 listings,
             }) => (
                 self.open_poll_attempt(cached.scroll_content_id),
                 picks,
+                held_units,
                 listings,
             ),
-            Err(ForemanError::HostBusy(_)) => (Ok(None), Vec::new(), TagListings::default()),
-            Err(e) => (Err(e), Vec::new(), TagListings::default()),
+            Err(ForemanError::HostBusy(_)) => {
+                (Ok(None), Vec::new(), Vec::new(), TagListings::default())
+            }
+            Err(e) => (Err(e), Vec::new(), Vec::new(), TagListings::default()),
         };
         let reconcile_id = match opened {
             Ok(Some(reconcile_id)) => reconcile_id,
@@ -1044,6 +1066,9 @@ impl Foreman {
                 image = %pick.image,
                 range = %pick.range,
                 tag = %pick.tag,
+                hook = pick.pushed.as_ref().map(|pushed| pushed.hook.as_str()),
+                recorded_push = pick.pushed.as_ref().and_then(|pushed| pushed.recorded.as_deref()),
+                used_recorded_push = pick.pushed.as_ref().map(|pushed| pushed.used_recorded),
                 "poll picked image tag"
             );
         }
@@ -1056,7 +1081,10 @@ impl Foreman {
             listed_by_the_poll,
         };
         let settled = self.run_reconcile_contained(reconcile_id, selected, scope);
-        self.poll_clock().mark_polled(&due, clock());
+        let mut poll_clock = self.poll_clock();
+        poll_clock.mark_polled(&due, clock());
+        poll_clock.return_held_requests(&due, &held_units);
+        drop(poll_clock);
         match settled {
             Some(result) => result.map(|_| Some(reconcile_id)),
             None => Err(ForemanError::Internal(anyhow::anyhow!(
@@ -1084,8 +1112,12 @@ impl Foreman {
         let prior = applied_outcomes(&steps);
         let due_scroll = scroll_pruned_to_units(cached, |path| due.units.contains(path));
         let mut listings = TagListings::default();
-        let resolved =
-            resolve_scroll_reusing(&due_scroll, self.tags.as_ref(), &NoPushes, &mut listings);
+        let resolved = resolve_scroll_reusing(
+            &due_scroll,
+            self.tags.as_ref(),
+            &PlanroomPushes::over(self.planroom.as_ref()),
+            &mut listings,
+        );
         let held = &resolved.failures;
         let units = resolved.scroll.leaf_units();
         let placed: Vec<(&Vec<String>, GlyphOp)> = units
@@ -1109,17 +1141,20 @@ impl Foreman {
                 action != GlyphAction::Noop
             }
         });
+        let held_units = held.keys().cloned().collect();
         if !has_work {
             for (unit_path, reason) in held {
                 warn!(unit = ?unit_path, reason = %reason, "poll skipped a held unit; image tag unresolved");
             }
             return Ok(PollFinding {
                 work: None,
+                held_units,
                 listings,
             });
         }
         Ok(PollFinding {
             work: Some(resolved.picks),
+            held_units,
             listings,
         })
     }
@@ -2941,6 +2976,7 @@ impl std::error::Error for ForemanError {}
 
 struct PollFinding {
     work: Option<Vec<Pick>>,
+    held_units: Vec<Vec<String>>,
     listings: TagListings,
 }
 
@@ -3037,6 +3073,7 @@ fn image_pick(pick: &Pick) -> ImagePick {
         image: pick.image.clone(),
         range: pick.range.clone(),
         tag: pick.tag.clone(),
+        pushed: pick.pushed.clone(),
     }
 }
 

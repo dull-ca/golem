@@ -30,9 +30,10 @@
 //! choice (ADR 0014 §4).
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use scroll_format::ContentId;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -104,6 +105,9 @@ pub trait PlanRoom: Send + Sync {
     ) -> Result<WalStep>;
     fn wal_steps(&self) -> Result<Vec<WalStep>>;
     fn wal_steps_for(&self, reconcile_id: u64) -> Result<Vec<WalStep>>;
+
+    fn record_push(&self, hook: &str, version: &str, at: DateTime<Utc>) -> Result<()>;
+    fn pushed_version(&self, hook: &str) -> Result<Option<String>>;
 }
 
 impl<P: PlanRoom + ?Sized> PlanRoom for std::sync::Arc<P> {
@@ -166,6 +170,12 @@ impl<P: PlanRoom + ?Sized> PlanRoom for std::sync::Arc<P> {
     fn wal_steps_for(&self, reconcile_id: u64) -> Result<Vec<WalStep>> {
         (**self).wal_steps_for(reconcile_id)
     }
+    fn record_push(&self, hook: &str, version: &str, at: DateTime<Utc>) -> Result<()> {
+        (**self).record_push(hook, version, at)
+    }
+    fn pushed_version(&self, hook: &str) -> Result<Option<String>> {
+        (**self).pushed_version(hook)
+    }
 }
 
 /// The on-disk store: a WAL-mode sqlite file. `synchronous = FULL` fsyncs each
@@ -223,6 +233,11 @@ impl SqlitePlanRoom {
             );
             CREATE INDEX IF NOT EXISTS wal_step_by_attempt
                 ON wal_step(reconcile_id, step_ord, seq);
+            CREATE TABLE IF NOT EXISTS pushed_versions (
+                hook      TEXT PRIMARY KEY,
+                version   TEXT NOT NULL,
+                pushed_at TEXT NOT NULL
+            );
             "#,
         )?;
         add_wal_step_failure_column(&mut conn)?;
@@ -414,6 +429,27 @@ impl PlanRoom for SqlitePlanRoom {
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
+
+    fn record_push(&self, hook: &str, version: &str, at: DateTime<Utc>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO pushed_versions(hook, version, pushed_at) VALUES(?1, ?2, ?3)
+             ON CONFLICT(hook) DO UPDATE SET version = excluded.version, pushed_at = excluded.pushed_at",
+            params![hook, version, at.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    fn pushed_version(&self, hook: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT version FROM pushed_versions WHERE hook = ?1",
+            params![hook],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
 }
 
 fn ensure_failure_matches_state(state: WalStepState, failure: Option<&StepFailure>) -> Result<()> {
@@ -543,6 +579,7 @@ struct Inner {
     applied: Option<AppliedState>,
     attempts: Vec<ReconcileAttempt>,
     wal: Vec<WalStep>,
+    pushes: BTreeMap<String, String>,
 }
 
 /// The in-memory plan room used by tests: the same behaviour as
@@ -677,6 +714,19 @@ impl PlanRoom for MemoryPlanRoom {
             .filter(|s| s.reconcile_id == reconcile_id)
             .cloned()
             .collect())
+    }
+
+    fn record_push(&self, hook: &str, version: &str, _at: DateTime<Utc>) -> Result<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .pushes
+            .insert(hook.to_string(), version.to_string());
+        Ok(())
+    }
+
+    fn pushed_version(&self, hook: &str) -> Result<Option<String>> {
+        Ok(self.inner.lock().unwrap().pushes.get(hook).cloned())
     }
 }
 
@@ -919,6 +969,26 @@ mod tests {
         );
     }
 
+    fn pushes_roundtrip(room: &dyn PlanRoom) {
+        assert_eq!(room.pushed_version("app-release").unwrap(), None);
+
+        room.record_push("app-release", "1.4.3", Utc::now())
+            .unwrap();
+        room.record_push("web-release", "3.1.0", Utc::now())
+            .unwrap();
+        room.record_push("app-release", "1.4.1", Utc::now())
+            .unwrap();
+
+        assert_eq!(
+            room.pushed_version("app-release").unwrap().as_deref(),
+            Some("1.4.1")
+        );
+        assert_eq!(
+            room.pushed_version("web-release").unwrap().as_deref(),
+            Some("3.1.0")
+        );
+    }
+
     #[test]
     fn an_older_database_gains_the_failure_column_and_its_rows_read_without_a_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -1061,6 +1131,29 @@ mod tests {
                 migration.join().unwrap().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn sqlite_and_memory_pushes_behave_the_same() {
+        pushes_roundtrip(&MemoryPlanRoom::new());
+        pushes_roundtrip(&SqlitePlanRoom::open(Path::new(":memory:")).unwrap());
+    }
+
+    #[test]
+    fn a_recorded_push_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("planroom.db");
+        SqlitePlanRoom::open(&path)
+            .unwrap()
+            .record_push("app-release", "1.4.3", Utc::now())
+            .unwrap();
+
+        let reopened = SqlitePlanRoom::open(&path).unwrap();
+
+        assert_eq!(
+            reopened.pushed_version("app-release").unwrap().as_deref(),
+            Some("1.4.3")
+        );
     }
 
     #[test]

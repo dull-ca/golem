@@ -798,4 +798,15 @@ impl PlanRoom for HookedPlanRoom {
     fn wal_steps_for(&self, reconcile_id: u64) -> anyhow::Result<Vec<WalStep>> {
         self.inner.wal_steps_for(reconcile_id)
     }
+    fn record_push(
+        &self,
+        hook: &str,
+        version: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()> {
+        self.inner.record_push(hook, version, at)
+    }
+    fn pushed_version(&self, hook: &str) -> anyhow::Result<Option<String>> {
+        self.inner.pushed_version(hook)
+    }
 }

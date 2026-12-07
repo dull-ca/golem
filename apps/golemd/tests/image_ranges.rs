@@ -1,10 +1,12 @@
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use golemd::config::{OnExhaustConfig, RetryConfig};
 use golemd::foreman::{Foreman, ForemanError, HostBusyReason, PlanScope};
 use golemd::image_tags::{TagError, TagLister};
-use golemd::journal::{WalAction, WalStepState};
+use golemd::journal::{Outcome, WalAction, WalStepState};
 use golemd::plan_report::{Observed, Unobservable};
-use golemd::planroom::{MemoryPlanRoom, PlanRoom};
+use golemd::planroom::{MemoryPlanRoom, PlanRoom, SqlitePlanRoom};
+use golemd::reconciler::{EnactError, EnactResult, Reconciler};
 use golemd::report::{
     FailClassReport, GlyphAction, GlyphOutcome, ReconcileReport, TopOutcome, UnitOutcome,
 };
@@ -13,10 +15,10 @@ use golemd::testing::{
     rebuilt_latest_report, unit_path, unit_report, FakeRegistry, MemoryHost,
 };
 use scroll_format::testing::{
-    apt, branch, container_unit, image_tag, leaf, manifest_bytes, pin_line, quadlet, quadlet_path,
-    service,
+    apt, branch, container_unit, file, image_tag, leaf, manifest_bytes, pin_line, quadlet,
+    quadlet_path, service,
 };
-use scroll_format::{Glyph, Scroll};
+use scroll_format::{Chunk, ContentId, Glyph, HostValue, Scroll, Secret, TagSource, Text};
 
 fn app_unit() -> Scroll {
     container_unit("app", "reg/app", "^1.3")
@@ -423,4 +425,118 @@ fn resolution_runs_under_the_write_lock() {
     f.apply_manifest(&bytes).unwrap();
 
     assert_eq!(*probe.saw.lock().unwrap(), ["lock held"]);
+}
+
+fn pushed_quadlet(path: &str, image: &str, range: &str, hook: &str) -> Glyph {
+    file(
+        path,
+        Text::composed(vec![
+            Chunk::Lit(format!("Image={image}:")),
+            Chunk::Resolve(HostValue::ImageTag {
+                image: image.to_string(),
+                range: range.to_string(),
+                source: TagSource::Pushed {
+                    hook: hook.to_string(),
+                    token: Secret::Sealed {
+                        key_id: "fleet-2026".to_string(),
+                        ciphertext: vec![1, 2, 3],
+                    },
+                },
+            }),
+        ]),
+    )
+}
+
+fn pushed_app_unit() -> Scroll {
+    leaf(
+        "app",
+        vec![pushed_quadlet(
+            &quadlet_path("app"),
+            "reg/app",
+            "^1.3",
+            "app-release",
+        )],
+    )
+}
+
+#[test]
+fn apply_and_plan_resolve_a_recorded_push() {
+    let rec = MemoryHost::new();
+    let registry = FakeRegistry::new();
+    registry.publish("reg/app", &["v1.3.0", "v1.4.2"]);
+    let room = Arc::new(MemoryPlanRoom::new());
+    room.record_push("app-release", "1.3.0", chrono::Utc::now())
+        .unwrap();
+    let f = foreman_with_registry_over(room, rec.clone(), registry);
+    let bytes = h1_manifest(vec![pushed_app_unit()]);
+
+    let plan = f.plan_manifest(&bytes).unwrap();
+    f.apply_manifest(&bytes).unwrap();
+
+    assert_eq!(
+        plan.picks
+            .iter()
+            .map(|p| p.tag.as_str())
+            .collect::<Vec<_>>(),
+        ["v1.3.0"]
+    );
+    assert_eq!(
+        rec.file(&quadlet_path("app")).as_deref(),
+        Some("Image=reg/app:v1.3.0")
+    );
+}
+
+struct PushingHost {
+    host: Arc<MemoryHost>,
+    room: Arc<SqlitePlanRoom>,
+}
+
+impl Reconciler for PushingHost {
+    fn apply(&self, glyph: &Glyph, cid: ContentId) -> EnactResult<Outcome> {
+        self.room
+            .record_push("app-release", "1.3.0", chrono::Utc::now())
+            .map_err(|error| EnactError::Fatal(error.to_string()))?;
+        self.host.apply(glyph, cid)
+    }
+
+    fn reverse(&self, outcome: &Outcome) -> EnactResult<()> {
+        self.host.reverse(outcome)
+    }
+}
+
+#[test]
+fn a_push_recorded_during_an_apply_is_kept_and_deployed_by_the_next() {
+    let rec = MemoryHost::new();
+    let registry = FakeRegistry::new();
+    registry.publish("reg/app", &["v1.3.0", "v1.4.2"]);
+    let room = Arc::new(SqlitePlanRoom::open(std::path::Path::new(":memory:")).unwrap());
+    let f = Foreman::new(
+        "h1".into(),
+        Box::new(room.clone()),
+        Box::new(PushingHost {
+            host: rec.clone(),
+            room,
+        }),
+    )
+    .with_retry_config(RetryConfig {
+        max_attempts: 1,
+        base_delay_ms: 0,
+        on_exhaust: OnExhaustConfig::Rollback,
+        ..Default::default()
+    })
+    .with_tag_lister(Box::new(registry));
+    let bytes = h1_manifest(vec![pushed_app_unit()]);
+
+    let first = f.apply_manifest(&bytes).unwrap();
+    assert_eq!(first.units[0].outcome, UnitOutcome::Settled);
+    assert_eq!(
+        rec.file(&quadlet_path("app")).as_deref(),
+        Some("Image=reg/app:v1.4.2")
+    );
+
+    f.apply_manifest(&bytes).unwrap();
+    assert_eq!(
+        rec.file(&quadlet_path("app")).as_deref(),
+        Some("Image=reg/app:v1.3.0")
+    );
 }
