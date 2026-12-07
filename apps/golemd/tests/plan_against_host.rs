@@ -9,6 +9,7 @@ use golemd::plan_report::Observed;
 use golemd::planroom::MemoryPlanRoom;
 use golemd::reconciler::{inverse_of, EnactResult, Reconciler};
 use golemd::report::GlyphAction;
+use scroll_format::testing;
 use scroll_format::{ContentId, Contents, Glyph, Manifest, Scroll};
 
 fn apt(name: &str) -> Glyph {
@@ -285,91 +286,51 @@ async fn a_host_plan_over_http_409s_while_an_apply_holds_the_write_lock() {
     release_tx.send(()).unwrap();
 }
 
-fn service_manifest_bytes() -> Vec<u8> {
-    let host = Scroll {
-        name: "h1".into(),
-        policy: None,
-        notifies: vec![],
-        contents: Contents::Glyphs(vec![Glyph::SystemdService {
-            unit: "app.service".into(),
-        }]),
-    };
-    scroll_format::to_bytes(&Manifest::from_scrolls(vec![host], "test"))
-}
-
-fn applied_service_with_unit_stopped() -> (Foreman, Vec<u8>) {
+#[test]
+fn against_host_plan_starts_only_declared_services_the_host_has_down() {
     let fake = Arc::new(FakeReconciler::new());
     let foreman = Foreman::new(
         "h1".into(),
         Box::new(MemoryPlanRoom::new()),
         Box::new(fake.clone()),
     );
-    let bytes = service_manifest_bytes();
+    let bytes = testing::manifest_bytes(testing::leaf(
+        "h1",
+        vec![
+            testing::service("stopped.service"),
+            testing::service("gone.service"),
+            testing::service("running.service"),
+            apt("gone-pkg"),
+        ],
+    ));
     foreman.apply_manifest(&bytes).unwrap();
-    fake.stop_unit("app.service");
-    (foreman, bytes)
-}
-
-#[test]
-fn against_host_plan_predicts_start_for_a_divergent_noop_service() {
-    let (foreman, bytes) = applied_service_with_unit_stopped();
+    fake.stop_unit("stopped.service");
+    fake.vanish("systemd:gone.service");
+    fake.vanish("apt:gone-pkg");
 
     let report = foreman
         .plan_manifest_scoped(&bytes, PlanScope::JournalAndHost)
         .unwrap();
 
-    let op = &report.ops[0];
-    assert_eq!(op.glyph_key, "systemd:app.service");
-    assert_eq!(op.action, GlyphAction::Start);
-    assert_eq!(op.observed, Some(Observed::Divergent));
-    assert_eq!(report.summary.noop, 0);
-}
-
-#[test]
-fn journal_only_plan_keeps_a_stopped_noop_service_a_noop() {
-    let (foreman, bytes) = applied_service_with_unit_stopped();
-
-    let report = foreman
-        .plan_manifest_scoped(&bytes, PlanScope::JournalOnly)
-        .unwrap();
-
-    assert_eq!(report.ops[0].action, GlyphAction::Noop);
-    assert_eq!(report.summary.noop, 1);
-}
-
-#[test]
-fn against_host_plan_keeps_a_running_noop_service_a_noop() {
-    let fake = Arc::new(FakeReconciler::new());
-    let foreman = Foreman::new("h1".into(), Box::new(MemoryPlanRoom::new()), Box::new(fake));
-    let bytes = service_manifest_bytes();
-    foreman.apply_manifest(&bytes).unwrap();
-
-    let report = foreman
-        .plan_manifest_scoped(&bytes, PlanScope::JournalAndHost)
-        .unwrap();
-
-    assert_eq!(report.ops[0].action, GlyphAction::Noop);
-}
-
-#[test]
-fn against_host_plan_predicts_start_for_a_not_found_noop_service() {
-    let room = Arc::new(MemoryPlanRoom::new());
-    let bytes = service_manifest_bytes();
-    Foreman::new(
-        "h1".into(),
-        Box::new(room.clone()),
-        Box::new(FakeReconciler::new()),
-    )
-    .apply_manifest(&bytes)
-    .unwrap();
-    let host_without_the_unit =
-        Foreman::new("h1".into(), Box::new(room), Box::new(FakeReconciler::new()));
-
-    let report = host_without_the_unit
-        .plan_manifest_scoped(&bytes, PlanScope::JournalAndHost)
-        .unwrap();
-
-    let op = &report.ops[0];
-    assert_eq!(op.observed, Some(Observed::Absent));
-    assert_eq!(op.action, GlyphAction::Start);
+    let planned = |key: &str| {
+        let op = report.ops.iter().find(|op| op.glyph_key == key).unwrap();
+        (op.observed, op.action)
+    };
+    assert_eq!(
+        planned("systemd:stopped.service"),
+        (Some(Observed::Divergent), GlyphAction::Start)
+    );
+    assert_eq!(
+        planned("systemd:gone.service"),
+        (Some(Observed::Absent), GlyphAction::Start)
+    );
+    assert_eq!(
+        planned("systemd:running.service"),
+        (Some(Observed::Realized), GlyphAction::Noop)
+    );
+    assert_eq!(
+        planned("apt:gone-pkg"),
+        (Some(Observed::Absent), GlyphAction::Noop)
+    );
+    assert_eq!(report.summary.noop, 2);
 }

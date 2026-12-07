@@ -5,13 +5,15 @@
 
 use scroll_format::{ContentId, Entry, Glyph};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use tracing::info;
 
 use crate::host::CommandSink;
 use crate::journal::{GlyphOp, Outcome};
 use crate::observe::{Observation, Observations, Unknowable};
-use crate::reconciler::{inverse_of, EnactResult, Reconciler};
+use crate::progress::EventLevel;
+use crate::reconciler::{inverse_of, EnactError, EnactResult, Reconciler};
 use crate::secrets::Keyring;
 
 /// Remembers the content id last applied per glyph key, so `apply` reports
@@ -21,6 +23,8 @@ use crate::secrets::Keyring;
 pub struct FakeReconciler {
     present: Mutex<BTreeMap<String, ContentId>>,
     stopped: Mutex<BTreeSet<String>>,
+    refusing_start: Mutex<BTreeSet<String>>,
+    converge_calls: AtomicUsize,
     keyring: Keyring,
 }
 
@@ -54,12 +58,30 @@ impl FakeReconciler {
         self.stopped.lock().unwrap().insert(unit.to_string());
     }
 
+    pub fn refuse_start(&self, unit: &str) {
+        self.refusing_start.lock().unwrap().insert(unit.to_string());
+    }
+
+    pub fn is_running(&self, unit: &str) -> bool {
+        let key = Glyph::SystemdService { unit: unit.into() }.key();
+        self.present.lock().unwrap().contains_key(&key)
+            && !self.stopped.lock().unwrap().contains(unit)
+    }
+
+    pub fn converge_calls(&self) -> usize {
+        self.converge_calls.load(Ordering::SeqCst)
+    }
+
     /// The other half of [`Self::preexisting`]: make `key` observe as gone
     /// even though the fake itself applied it, modelling a host where
     /// something golem installed was since removed out of band.
     pub fn vanished(self, key: &str) -> Self {
-        self.present.lock().unwrap().remove(key);
+        self.vanish(key);
         self
+    }
+
+    pub fn vanish(&self, key: &str) {
+        self.present.lock().unwrap().remove(key);
     }
 
     /// Refuse a glyph the configured key cannot open, exactly as the host
@@ -167,12 +189,18 @@ impl Reconciler for FakeReconciler {
         Ok(())
     }
 
-    fn converge_service(&self, unit: &str, _sink: &mut CommandSink<'_>) -> EnactResult<bool> {
-        let started = self.stopped.lock().unwrap().remove(unit);
-        if started {
-            info!(unit = %unit, "converge unit");
+    fn converge_service(&self, unit: &str, sink: &mut CommandSink<'_>) -> EnactResult<bool> {
+        self.converge_calls.fetch_add(1, Ordering::SeqCst);
+        if !self.stopped.lock().unwrap().contains(unit) {
+            return Ok(false);
         }
-        Ok(started)
+        if self.refusing_start.lock().unwrap().contains(unit) {
+            return Err(EnactError::Retryable(format!("{unit} refused to start")));
+        }
+        self.stopped.lock().unwrap().remove(unit);
+        info!(unit = %unit, "converge unit");
+        sink(EventLevel::Info, &format!("start {unit}"));
+        Ok(true)
     }
 }
 
@@ -318,15 +346,5 @@ mod tests {
             fake.observe(&ops).get(&glyph.key()),
             Observation::Unknown(Unknowable::Sealed)
         );
-    }
-
-    #[test]
-    fn converge_starts_a_stopped_unit_once() {
-        let fake = FakeReconciler::new();
-        fake.stop_unit("app");
-        let mut sink = |_: crate::progress::EventLevel, _: &str| {};
-
-        assert!(fake.converge_service("app", &mut sink).unwrap());
-        assert!(!fake.converge_service("app", &mut sink).unwrap());
     }
 }

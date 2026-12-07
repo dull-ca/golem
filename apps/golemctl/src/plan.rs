@@ -1339,32 +1339,6 @@ mod tests {
     }
 
     #[test]
-    fn a_start_action_parses_and_renders_as_its_own_step() {
-        let action: Action = serde_json::from_str("\"start\"").unwrap();
-        let plan = PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
-            against_revision: None,
-            ops: vec![op(&["web"], "systemd:app.service", action)],
-            reloads: vec![],
-            summary: PlanSummary {
-                install: 0,
-                replace: 0,
-                remove: 0,
-                noop: 0,
-            },
-            reality: None,
-        };
-
-        let rendered = render(&plan, &RenderOptions::default());
-
-        assert!(
-            rendered.contains("▶ start   1 systemd unit  app.service (web)"),
-            "rendered was {rendered}"
-        );
-    }
-
-    #[test]
     fn a_restart_action_parses_and_renders_under_its_unit() {
         let action: Action = serde_json::from_str("\"restart\"").unwrap();
         let plan = PlanResponse {
@@ -1398,12 +1372,15 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_with_only_a_start_does_not_say_no_changes() {
+    fn a_service_started_for_two_units_renders_a_start_step_and_counts_one_start() {
         let plan = PlanResponse {
             host: "web-01".into(),
             scroll_content_id: "3f9c1adeadbeef".into(),
             against_revision: None,
-            ops: vec![op(&["web"], "systemd:app.service", Action::Start)],
+            ops: vec![
+                op(&["web"], "systemd:app.service", Action::Start),
+                op(&["worker"], "systemd:app.service", Action::Start),
+            ],
             reloads: vec![],
             summary: PlanSummary {
                 install: 0,
@@ -1416,7 +1393,10 @@ mod tests {
 
         let rendered = render(&plan, &RenderOptions::default());
 
-        assert!(!rendered.contains("no changes"), "rendered was {rendered}");
+        assert!(
+            rendered.contains("▶ start   1 systemd unit  app.service ×2 (web, worker)"),
+            "rendered was {rendered}"
+        );
         assert!(
             rendered.contains("1 change · 1 start"),
             "rendered was {rendered}"

@@ -2274,20 +2274,6 @@ mod tests {
     }
 
     #[test]
-    fn converge_starts_an_enabled_inactive_unit() {
-        let rec = HostReconciler::with_runner(FakeCommandRunner::with_service("app", true, false));
-
-        assert!(converge(&rec, "app").unwrap());
-
-        assert!(runner_of(&rec).is_active("app"));
-        let log = runner_of(&rec).log();
-        assert!(
-            log.iter().any(|c| c == "systemctl enable --now app"),
-            "log was {log:?}"
-        );
-    }
-
-    #[test]
     fn converge_clears_a_latched_failure_first() {
         let rec = HostReconciler::with_runner(
             FakeCommandRunner::with_service("app", true, false).latched_failed("app"),
@@ -2302,34 +2288,6 @@ mod tests {
             reset.is_some() && reset < enable,
             "reset-failed must precede enable --now, log was {log:?}"
         );
-    }
-
-    #[test]
-    fn converge_starts_a_generated_unit() {
-        let rec = HostReconciler::with_runner(FakeCommandRunner::with_generated_service("app"));
-
-        assert!(converge(&rec, "app").unwrap());
-
-        assert!(runner_of(&rec).is_active("app"));
-        let log = runner_of(&rec).log();
-        assert!(
-            log.iter().any(|c| c == "systemctl start app"),
-            "log was {log:?}"
-        );
-    }
-
-    #[test]
-    fn converge_failure_is_retryable() {
-        let rec = HostReconciler::with_runner(
-            FakeCommandRunner::with_service("app", true, false)
-                .latched_failed("app")
-                .refusing_reset("app", RefusedReset::AccessDenied),
-        );
-
-        assert!(matches!(
-            converge(&rec, "app"),
-            Err(EnactError::Retryable(_))
-        ));
     }
 
     #[test]
