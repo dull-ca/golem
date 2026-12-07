@@ -115,6 +115,17 @@ reaches any latched unit it names — including one no `systemdService`
 glyph declares, such as a scroll that writes only a drop-in, or a
 `notifies` naming a host-managed unit.
 
+**When the restart runs.** A changed file restarts its unit at one of two
+times. When the same leaf declares the unit with `systemdService`, the restart
+is a step of that leaf. It runs after the service step and the files that configure the unit. A failed restart fails
+the leaf, so retry and `onExhaust` apply to it. Under the default `rollback`,
+golem restores the file and restarts the unit on the restored contents. A
+Quadlet file with a mistyped image tag is the usual case: the new image does
+not start, so golem puts back the old `Image=` line and the old image runs
+again. When no glyph in the leaf declares the unit, the restart runs once at
+the end of the apply, after all leaves settle. A failure there is reported, but
+it rolls nothing back.
+
 ## `file`
 
 Ensure a file exists with fixed contents and mode.
