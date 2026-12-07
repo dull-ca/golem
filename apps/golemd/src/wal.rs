@@ -219,7 +219,9 @@ fn applied_cid(step: &WalStep) -> ContentId {
             new_cid, old_cid, ..
         } => match step.action {
             WalAction::Reverse => *old_cid,
-            WalAction::Apply | WalAction::Restart | WalAction::Reload => *new_cid,
+            WalAction::Apply | WalAction::Restart | WalAction::Reload | WalAction::Converge => {
+                *new_cid
+            }
         },
     }
 }

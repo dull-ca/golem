@@ -87,6 +87,7 @@ pub enum GlyphAction {
     Noop,
     Restart,
     Reload,
+    Start,
 }
 
 /// How a line's op ended: `Applied` ran and stayed; `Unchanged` is a `Noop` the

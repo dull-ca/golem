@@ -77,6 +77,7 @@ pub(crate) enum StepClass {
     /// distinct terminal class so the report and projection can render it as
     /// satisfied-by-sharing (`≡`) rather than real work (`✓`) (ADR 0034 §1).
     Credited,
+    Started,
     Failed(RetryClass, String),
 }
 
@@ -679,6 +680,8 @@ impl Foreman {
         let batch_installed: Mutex<std::collections::HashSet<String>> = Mutex::new(batch_installed);
         let succeeded: Mutex<std::collections::HashSet<(String, ContentId)>> =
             Mutex::new(std::collections::HashSet::new());
+        let converge_claimed: Mutex<std::collections::HashSet<String>> =
+            Mutex::new(std::collections::HashSet::new());
         let results: Mutex<Vec<Option<UnitReport>>> =
             Mutex::new((0..units.len()).map(|_| None).collect());
         let queue = AtomicU64::new(0);
@@ -700,6 +703,7 @@ impl Foreman {
                         &shared[idx],
                         &succeeded,
                         &batch_installed,
+                        &converge_claimed,
                         &prior,
                         &unit.path,
                         &effective,
@@ -734,6 +738,7 @@ impl Foreman {
                     &shared,
                     &succeeded,
                     &batch_installed,
+                    &converge_claimed,
                     &prior,
                     &group.unit_path,
                     &effective,
@@ -931,6 +936,7 @@ impl Foreman {
         shared: &[bool],
         succeeded: &Mutex<std::collections::HashSet<(String, ContentId)>>,
         batch_installed: &Mutex<std::collections::HashSet<String>>,
+        converge_claimed: &Mutex<std::collections::HashSet<String>>,
         prior: &[Outcome],
         unit_path: &[String],
         retry: &RetryConfig,
@@ -959,6 +965,7 @@ impl Foreman {
                         shared[offset],
                         succeeded,
                         batch_installed,
+                        converge_claimed,
                         prior,
                         unit_path,
                         1,
@@ -1021,6 +1028,7 @@ impl Foreman {
                             shared[offset],
                             succeeded,
                             batch_installed,
+                            converge_claimed,
                             prior,
                             unit_path,
                             round,
@@ -1298,10 +1306,23 @@ impl Foreman {
         shared: bool,
         succeeded: &Mutex<std::collections::HashSet<(String, ContentId)>>,
         batch_installed: &Mutex<std::collections::HashSet<String>>,
+        converge_claimed: &Mutex<std::collections::HashSet<String>>,
         prior: &[Outcome],
         unit_path: &[String],
         round: u32,
     ) -> Result<StepClass> {
+        if let GlyphOp::Noop {
+            glyph: Glyph::SystemdService { unit },
+            ..
+        } = op
+        {
+            let is_first_declarer =
+                round > 1 || converge_claimed.lock().unwrap().insert(unit.clone());
+            if !is_first_declarer {
+                debug!(key = %op.key(), "noop; another unit converges this service");
+                return Ok(StepClass::Ok);
+            }
+        }
         if matches!(op, GlyphOp::Noop { .. }) {
             return self.enact_one(reconcile_id, ord, op, prior, unit_path, round);
         }
@@ -1446,6 +1467,10 @@ impl Foreman {
         round: u32,
     ) -> Result<StepClass> {
         match op {
+            GlyphOp::Noop {
+                glyph: Glyph::SystemdService { unit },
+                ..
+            } => self.enact_converge(reconcile_id, ord, op, unit, unit_path, round),
             GlyphOp::Noop { .. } => {
                 debug!(key = %op.key(), "noop");
                 Ok(StepClass::Ok)
@@ -1586,6 +1611,76 @@ impl Foreman {
         }
     }
 
+    fn enact_converge(
+        &self,
+        reconcile_id: u64,
+        ord: u64,
+        op: &GlyphOp,
+        unit: &str,
+        unit_path: &[String],
+        round: u32,
+    ) -> Result<StepClass> {
+        let key = format!("converge:{unit}");
+        let service_key = op.key();
+        let mut sink = |level: EventLevel, line: &str| {
+            self.progress.record_kind(
+                reconcile_id,
+                level,
+                EventKind::Cmd,
+                unit_path,
+                &service_key,
+                line,
+            );
+        };
+        let converged = self.reconciler.converge_service(unit, &mut sink);
+        if let Ok(false) = converged {
+            debug!(key = %op.key(), "noop");
+            return Ok(StepClass::Ok);
+        }
+        self.planroom.append_wal_step(
+            reconcile_id,
+            ord,
+            &key,
+            WalAction::Converge,
+            WalStepState::Intended,
+            op,
+            Some(&Inverse::Nothing),
+            None,
+            unit_path,
+        )?;
+        let (state, class) = match converged {
+            Ok(_) => {
+                info!(key = %op.key(), "start");
+                self.progress.record(
+                    reconcile_id,
+                    EventLevel::Info,
+                    unit_path,
+                    &service_key,
+                    &format!("start {service_key}"),
+                );
+                (WalStepState::Done, StepClass::Started)
+            }
+            Err(e) => {
+                let class = classify(e);
+                log_step_failure(&service_key, round, &class);
+                self.record_failure(reconcile_id, unit_path, &service_key, &class);
+                (WalStepState::Failed, class)
+            }
+        };
+        self.planroom.append_wal_step(
+            reconcile_id,
+            ord,
+            &key,
+            WalAction::Converge,
+            state,
+            op,
+            Some(&Inverse::Nothing),
+            Some(false),
+            unit_path,
+        )?;
+        Ok(class)
+    }
+
     /// One bracketed `reverse`: append `Intended` carrying the prior outcome's
     /// inverse (the state to restore), reverse **once**, then append
     /// `Done`/`Failed`. Same intent-before ordering, single call, and immediate
@@ -1661,7 +1756,9 @@ impl Foreman {
         let (level, reason) = match class {
             StepClass::Failed(RetryClass::Retryable, m) => (EventLevel::Warn, m.clone()),
             StepClass::Failed(RetryClass::Fatal, m) => (EventLevel::Error, m.clone()),
-            StepClass::Ok | StepClass::Credited => (EventLevel::Info, String::new()),
+            StepClass::Ok | StepClass::Credited | StepClass::Started => {
+                (EventLevel::Info, String::new())
+            }
         };
         self.progress
             .record(reconcile_id, level, unit_path, glyph_key, &reason);
@@ -1963,8 +2060,8 @@ impl Foreman {
         let undone = match target.action {
             WalAction::Apply => self.reconciler.reverse(&outcome),
             WalAction::Reverse => self.reconciler.apply(target.op.glyph(), cid).map(|_| ()),
-            WalAction::Restart | WalAction::Reload => {
-                unreachable!("a Restart or Reload step is never reversible")
+            WalAction::Restart | WalAction::Reload | WalAction::Converge => {
+                unreachable!("a Restart, Reload, or Converge step is never reversible")
             }
         };
         if let Err(e) = undone {
@@ -2089,6 +2186,15 @@ impl Foreman {
                     }
                     _ => Ok(None),
                 },
+                WalAction::Converge => match step.op.glyph() {
+                    Glyph::SystemdService { unit } => {
+                        let mut discard = |_: EventLevel, _: &str| {};
+                        self.reconciler
+                            .converge_service(unit, &mut discard)
+                            .map(|_| None)
+                    }
+                    _ => Ok(None),
+                },
             };
             match redriven {
                 Ok(outcome) => {
@@ -2100,7 +2206,9 @@ impl Foreman {
                         WalAction::Reverse => {
                             (step.inverse.clone().unwrap_or(Inverse::Nothing), true)
                         }
-                        WalAction::Restart | WalAction::Reload => (Inverse::Nothing, false),
+                        WalAction::Restart | WalAction::Reload | WalAction::Converge => {
+                            (Inverse::Nothing, false)
+                        }
                     };
                     self.planroom.append_wal_step(
                         attempt.reconcile_id,
@@ -2600,7 +2708,12 @@ fn glyph_lines(
     ops.iter()
         .zip(classes.iter())
         .map(|(op, class)| {
-            let action = glyph_action_of(op);
+            let action = match (op, class) {
+                (_, StepClass::Started) | (GlyphOp::Noop { .. }, StepClass::Failed(..)) => {
+                    GlyphAction::Start
+                }
+                _ => glyph_action_of(op),
+            };
             let (outcome, attempts, message) = match (class, action) {
                 (StepClass::Failed(retry_class, msg), _) => {
                     let attempts = match retry_class {
@@ -2614,6 +2727,7 @@ fn glyph_lines(
                 (StepClass::Ok, _) => (GlyphOutcome::Applied, 1, None),
                 (StepClass::Credited, _) if rolled_back => (GlyphOutcome::RolledBack, 1, None),
                 (StepClass::Credited, _) => (GlyphOutcome::Credited, 1, None),
+                (StepClass::Started, _) => (GlyphOutcome::Applied, 1, None),
             };
             GlyphLine {
                 glyph_key: op.key(),
@@ -2669,7 +2783,7 @@ fn log_step_failure(glyph_key: &str, round: u32, class: &StepClass) {
         StepClass::Failed(RetryClass::Fatal, msg) => {
             error!(glyph_key, round, class = "fatal", reason = %msg, "enact failed; not retryable");
         }
-        StepClass::Ok | StepClass::Credited => {}
+        StepClass::Ok | StepClass::Credited | StepClass::Started => {}
     }
 }
 
@@ -2773,7 +2887,9 @@ fn applied_cid_of(op: &GlyphOp, action: WalAction) -> ContentId {
             new_cid, old_cid, ..
         } => match action {
             WalAction::Reverse => *old_cid,
-            WalAction::Apply | WalAction::Restart | WalAction::Reload => *new_cid,
+            WalAction::Apply | WalAction::Restart | WalAction::Reload | WalAction::Converge => {
+                *new_cid
+            }
         },
     }
 }
@@ -2991,7 +3107,9 @@ fn restart_line(unit: &str, class: &StepClass, rounds: u32) -> GlyphLine {
         StepClass::Failed(RetryClass::Retryable, message) => {
             (GlyphOutcome::Failed, rounds, Some(message.clone()))
         }
-        StepClass::Ok | StepClass::Credited => (GlyphOutcome::Applied, 1, None),
+        StepClass::Ok | StepClass::Credited | StepClass::Started => {
+            (GlyphOutcome::Applied, 1, None)
+        }
     };
     GlyphLine {
         glyph_key: restart_key(unit),
