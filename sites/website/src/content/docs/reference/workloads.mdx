@@ -27,13 +27,14 @@ The full examples below build on this import:
 
 ## `Image` — a typed image reference
 
-An image is a registry, a name, and one reference: a tag or a digest. `image`
-and `imageAt` take the three parts explicitly; `imageRef` parses one Docker
-reference string:
+An image is a registry, a name, and one reference: a tag, a digest, or a semver
+range. `image`, `imageAt`, and `imageIn` take the three parts explicitly;
+`imageRef` parses one Docker reference string:
 
 ```emet fragment
 image "docker.io/library" "registry" "2"      -- registry/library, :2 tag
 imageAt "docker.io" "app" "sha256:abc…"        -- digest-pinned
+imageIn "ghcr.io" "dull/app" "^1.4"            -- newest tag in ^1.4
 imageRef "ghcr.io/dull/golem:v1"               -- parsed from one string
 ```
 
@@ -41,12 +42,29 @@ imageRef "ghcr.io/dull/golem:v1"               -- parsed from one string
 | --- | --- | --- |
 | `image` | `String -> String -> String -> Image` | a tagged image (`registry name tag`) |
 | `imageAt` | `String -> String -> String -> Image` | a digest-pinned image (`registry name digest`) |
+| `imageIn` | `String -> String -> String -> Image` | an image pinned to the newest tag in a semver range (`registry name range`) |
 | `imageRef` | `String -> Image` | an `Image` parsed from a Docker reference string |
 
-`Ref` is the tag-or-digest sum (`Tag String` / `Digest String`). Because the tag
-and digest are different constructors, `registry:2@sha256:…` is unwritable.
+`Ref` is the sum `Tag String` / `Digest String` / `Range String`. Because each
+is a different constructor, `registry:2@sha256:…` is unwritable.
 Internally, `imageLine` renders an `Image` back to its `Image=` line —
 `registry/name:tag` or `registry/name@digest`.
+
+### `imageIn` — a semver range
+
+golemd picks the tag on the host, at each apply and plan. It lists the
+registry tags with `skopeo`, through podman's registry configuration, and uses
+the highest semver tag in the range. A `v` prefix is accepted. Tags that are
+not semver are ignored. A prerelease matches only if the range names one. A new
+tag replaces the `.container` file and restarts the unit. If that restart fails
+and the unit rolls back, golem restores the old tag and restarts the unit on it.
+A range that does not parse, or a name that already has a tag or digest, is a
+compile error. If no tag resolves, golemd does not touch that unit and reports
+it as failed. The host must have `skopeo` installed before the apply.
+
+An apply lists the tags while it holds the host's write lock. golemd lists one
+image at a time, with a 30 s timeout per image. During that time, a second
+apply waits and a `plan --against-host` gets a `409`.
 
 ### `imageRef` — parsing a reference string
 

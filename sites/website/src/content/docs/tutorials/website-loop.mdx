@@ -144,7 +144,8 @@ markup.
 - **Re-deploy a docs change.** Edit a page, rebuild, push a new `:latest`, and
   re-apply the web scroll — the `.container` glyph's content id is unchanged (the
   tag is the same), so pin a new tag or a digest with `imageAt` to make the diff
-  replace it.
+  replace it. With `imageIn` and a range, the next apply deploys the newest
+  matching tag.
 - **Reverse the web box.** Apply a `remora` scroll with an empty `glyphs` list and
   watch golem stop the container, remove the quadlet, and close `:80` by
   deleting its one drop-in file — leaving every other opening's file untouched.

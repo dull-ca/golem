@@ -149,8 +149,13 @@ apply starts it. The journal-only plan cannot see the host, so it shows
 `noop` for the same unit. The footer counts each start as a change, for
 example `1 change · 1 start`.
 
+Both plans resolve each `imageIn` range against the registry and show the pick,
+for example `image reg/app ^1.3 → v1.4.2 (web/app)`. A unit whose range does not
+resolve shows in red as held, with the reason.
+
 A `--against-host` plan started while golemd is writing to that host — an
-apply mid-reconcile — is refused with a `409` conflict rather than answered:
+apply mid-reconcile, including while it lists image tags — is refused with a
+`409` conflict rather than answered:
 golemd checks its own write activity before and after reading the host, and
 a busy or moved read is reported rather than trusted. An ordinary `golemctl
 plan`, without the flag, is unaffected and still works during an apply. This

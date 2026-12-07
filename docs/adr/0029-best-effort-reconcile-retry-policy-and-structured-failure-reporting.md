@@ -302,7 +302,7 @@ GlyphFailure {
     glyph_key: String,               // Glyph::key() — the resource identity
     unit_path: Vec<String>,          // the leaf unit this glyph belonged to
     phase:     "enact" | "reverse" | "recovery",
-    class:     "fatal" | "retries-exhausted",
+    class:     "fatal" | "retries-exhausted" | "retryable", // "retryable": held unit, ADR 0060
     attempts:  u32,                  // rounds this op ran before giving up
     message:   String,               // the reconciler's reason (no secrets)
     rolled_back: bool,               // true if this unit's on_exhaust=rollback undid it
