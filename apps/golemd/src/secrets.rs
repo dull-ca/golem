@@ -136,8 +136,7 @@ fn unresolved(value: &HostValue, glyph_key: &str) -> EnactError {
     match value {
         HostValue::ImageTag { image, range, .. } => EnactError::Fatal(format!(
             "{glyph_key}: the image tag of `{image}` in range `{range}` reached enact \
-             unresolved, and host-side tag resolution is not implemented in this golemd — \
-             recompile the manifest with a fixed tag"
+             unresolved; it should have been resolved before enact"
         )),
     }
 }
@@ -350,5 +349,7 @@ mod tests {
         assert!(msg.contains("file:/etc/x"));
         assert!(msg.contains("reg.example/app"));
         assert!(msg.contains("^1.3"));
+        assert!(msg.contains("should have been resolved before enact"));
+        assert!(!msg.contains("not implemented"));
     }
 }

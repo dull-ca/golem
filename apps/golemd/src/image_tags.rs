@@ -11,6 +11,7 @@ use crate::reconciler::EnactError;
 pub enum TagError {
     SkopeoFailed { image: String, detail: String },
     MalformedListing { image: String, detail: String },
+    NoRegistry { image: String, reason: String },
 }
 
 impl fmt::Display for TagError {
@@ -23,6 +24,9 @@ impl fmt::Display for TagError {
                 f,
                 "skopeo list-tags docker://{image} printed an unreadable listing: {detail}"
             ),
+            TagError::NoRegistry { image, reason } => {
+                write!(f, "cannot list tags of {image}: {reason}")
+            }
         }
     }
 }
@@ -42,6 +46,27 @@ pub struct NoPushes;
 impl PushedVersions for NoPushes {
     fn pushed_tag(&self, _image: &str) -> Option<String> {
         None
+    }
+}
+
+pub struct NoRegistry {
+    reason: String,
+}
+
+impl NoRegistry {
+    pub fn because(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+impl TagLister for NoRegistry {
+    fn list_tags(&self, image: &str) -> Result<Vec<String>, TagError> {
+        Err(TagError::NoRegistry {
+            image: image.to_string(),
+            reason: self.reason.clone(),
+        })
     }
 }
 
@@ -70,7 +95,10 @@ impl<R: CommandRunner> TagLister for SkopeoTags<R> {
         let reference = format!("docker://{image}");
         let output = self
             .runner
-            .run("skopeo", &["list-tags", &reference])
+            .run(
+                "skopeo",
+                &["--command-timeout", "30s", "list-tags", &reference],
+            )
             .map_err(|error| match error {
                 EnactError::Retryable(detail) | EnactError::Fatal(detail) => skopeo_failed(detail),
             })?;
@@ -371,7 +399,7 @@ mod tests {
             *skopeo.runner.calls.lock().unwrap(),
             vec![(
                 "skopeo".to_string(),
-                tags(&["list-tags", "docker://reg/app"])
+                tags(&["--command-timeout", "30s", "list-tags", "docker://reg/app"])
             )]
         );
     }

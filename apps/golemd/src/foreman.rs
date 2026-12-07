@@ -38,13 +38,15 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::{EnactConfig, OnExhaustConfig, RetryConfig};
 use crate::file_diff::{self, FileDiffs, OnHost};
+use crate::image_tags::{resolve_scroll, NoPushes, NoRegistry, Pick, TagLister};
 use crate::journal::{
     AppliedState, AttemptPhase, GlyphOp, Inverse, Outcome, ReconcileAttempt, Revision, WalAction,
     WalStep, WalStepState,
 };
 use crate::observe::Observations;
 use crate::plan_report::{
-    PlanReport, PlanSummary, PlannedOp, PredictedReload, Reality, ReloadKind,
+    PlanReport, PlanSummary, PlannedOp, PlannedPick, PredictedReload, Reality, ReloadKind,
+    UnresolvedUnit,
 };
 use crate::planroom::PlanRoom;
 use crate::progress::{EventKind, EventLevel, ProgressRegistry};
@@ -158,6 +160,7 @@ pub struct Foreman {
     write: RwLock<()>,
     progress: ProgressRegistry,
     reports: Mutex<std::collections::BTreeMap<u64, ReconcileReport>>,
+    tags: Box<dyn TagLister>,
 }
 
 #[derive(Debug)]
@@ -221,6 +224,7 @@ impl Foreman {
             write: RwLock::new(()),
             progress: ProgressRegistry::new(),
             reports: Mutex::new(std::collections::BTreeMap::new()),
+            tags: Box::new(NoRegistry::because("no tag lister configured")),
         };
         if let Err(e) = foreman.recover() {
             warn!(?e, "startup recovery failed");
@@ -235,6 +239,11 @@ impl Foreman {
 
     pub fn with_enact_config(mut self, cfg: EnactConfig) -> Self {
         self.enact = cfg;
+        self
+    }
+
+    pub fn with_tag_lister(mut self, tags: Box<dyn TagLister>) -> Self {
+        self.tags = tags;
         self
     }
 
@@ -420,14 +429,13 @@ impl Foreman {
                 detail: e.to_string(),
             })?;
         let prior = applied_outcomes(&steps);
-        let units = desired.scroll.leaf_units();
+        let resolved = resolve_scroll(&desired.scroll, self.tags.as_ref(), &NoPushes);
+        let held = &resolved.failures;
+        let units = resolved.scroll.leaf_units();
         let mut placed: Vec<(Vec<String>, GlyphOp)> = Vec::new();
         let mut restarts_after: Vec<(usize, PlannedOp)> = Vec::new();
-        for unit in &units {
-            let ops: Vec<GlyphOp> = plan(&prior, &leaf_as_scroll(unit))
-                .into_iter()
-                .filter(|o| !matches!(o, GlyphOp::Remove { .. }))
-                .collect();
+        for unit in units.iter().filter(|unit| !held.contains_key(&unit.path)) {
+            let ops = unit_diff(&prior, unit);
             for restart in declared_restarts(&ops) {
                 restarts_after.push((
                     placed.len() + restart.runs_after(),
@@ -437,7 +445,7 @@ impl Foreman {
             placed.extend(ops.into_iter().map(|op| (unit.path.clone(), op)));
         }
         for group in self
-            .plan_vanished_removes(&prior, &desired.scroll, &units)
+            .plan_vanished_removes(&prior, &resolved.scroll, &units, held)
             .map_err(ForemanError::Internal)?
         {
             for op in group.ops {
@@ -500,15 +508,25 @@ impl Foreman {
                 )
             })
             .collect();
-        let reality = observations.as_ref().map(|_| Reality::over(&planned));
+        let reality = observations
+            .as_ref()
+            .map(|_| Reality::over(&planned).unless_any_unit_is_unresolved(held));
         Ok(PlanReport {
             host: self.host.clone(),
             scroll_content_id: desired.content_id.to_string(),
             against_revision,
             summary: PlanSummary::over(&planned),
             ops: planned,
-            reloads: predicted_reloads(&desired.scroll, &placed),
+            reloads: predicted_reloads(&resolved.scroll, &placed),
             reality,
+            picks: resolved.picks.iter().map(planned_pick).collect(),
+            unresolved: held
+                .iter()
+                .map(|(unit_path, reason)| UnresolvedUnit {
+                    unit_path: unit_path.clone(),
+                    reason: reason.clone(),
+                })
+                .collect(),
         })
     }
 
@@ -638,6 +656,7 @@ impl Foreman {
         desired: SelectedScroll,
     ) -> Result<ReconcileReport, ForemanError> {
         let _w = self.write_guard();
+        let resolved = resolve_scroll(&desired.scroll, self.tags.as_ref(), &NoPushes);
         let steps = self
             .planroom
             .wal_steps()
@@ -650,7 +669,8 @@ impl Foreman {
         // started lazily on the first unit that actually retries and shared across
         // all units, bounding the whole reconcile — not each unit (ADR 0029 §3).
         let retry_clock: Mutex<Option<Instant>> = Mutex::new(None);
-        let units = desired.scroll.leaf_units();
+        let held = &resolved.failures;
+        let units = resolved.scroll.leaf_units();
         let mut unit_reports = Vec::new();
         // NOTE: `next_ord` is an AtomicU64 so each worker reserves its unit's
         // disjoint `step_ord` block from its own thread (ADR 0034 §3);
@@ -660,10 +680,11 @@ impl Foreman {
         let unit_ops: Vec<Vec<GlyphOp>> = units
             .iter()
             .map(|unit| {
-                plan(&prior, &leaf_as_scroll(unit))
-                    .into_iter()
-                    .filter(|o| !matches!(o, GlyphOp::Remove { .. }))
-                    .collect()
+                if held.contains_key(&unit.path) {
+                    Vec::new()
+                } else {
+                    unit_diff(&prior, unit)
+                }
             })
             .collect();
         // NOTE: `enact_or_credit` reads three attempt-scoped sets, each covering a
@@ -735,6 +756,20 @@ impl Foreman {
                         break;
                     }
                     let unit = &units[idx];
+                    if let Some(reason) = held.get(&unit.path) {
+                        match self.hold_unit(
+                            reconcile_id,
+                            &next_ord,
+                            &prior,
+                            unit,
+                            reason,
+                            &converge_claimed,
+                        ) {
+                            Ok(report) => results.lock().unwrap()[idx] = Some(report),
+                            Err(e) => *enact_err.lock().unwrap() = Some(e),
+                        }
+                        continue;
+                    }
                     let effective = resolve_retry(&self.retry, &unit.policy_chain);
                     match self.enact_unit(
                         reconcile_id,
@@ -765,7 +800,7 @@ impl Foreman {
         unit_reports.extend(results.into_inner().unwrap().into_iter().flatten());
 
         for group in self
-            .plan_vanished_removes(&prior, &desired.scroll, &units)
+            .plan_vanished_removes(&prior, &resolved.scroll, &units, held)
             .map_err(ForemanError::Internal)?
         {
             let effective = resolve_retry(&self.retry, &group.policy_chain);
@@ -789,7 +824,7 @@ impl Foreman {
         }
 
         if let Some(reloads) = self
-            .propagate_config(reconcile_id, &desired.scroll)
+            .propagate_config(reconcile_id, &resolved.scroll)
             .map_err(ForemanError::Internal)?
         {
             unit_reports.push(reloads);
@@ -883,6 +918,7 @@ impl Foreman {
         prior: &[Outcome],
         desired: &'a Scroll,
         units: &[LeafUnit<'_>],
+        held: &std::collections::BTreeMap<Vec<String>, String>,
     ) -> Result<Vec<RemoveGroup<'a>>> {
         let removes: Vec<GlyphOp> = plan(prior, desired)
             .into_iter()
@@ -898,6 +934,9 @@ impl Foreman {
         let mut directories_resolved: Option<Vec<String>> = None;
         for op in removes {
             let recorded_path = recorded.get(&op.key()).cloned().unwrap_or_default();
+            if held.contains_key(&recorded_path) {
+                continue;
+            }
             let resolved =
                 surviving_prefix(&recorded_path, &nodes).unwrap_or_else(|| vec![self.host.clone()]);
             if removed_directory_path(&op).is_some() {
@@ -1792,6 +1831,81 @@ impl Foreman {
     // poll's event ring, mapping the retry class to a level a client renders: a
     // retryable failure is a `warn` (another round follows), a fatal one an
     // `error` (ADR 0033 §2).
+    fn hold_unit(
+        &self,
+        reconcile_id: u64,
+        next_ord: &AtomicU64,
+        prior: &[Outcome],
+        unit: &LeafUnit<'_>,
+        reason: &str,
+        converge_claimed: &Mutex<std::collections::HashSet<String>>,
+    ) -> Result<UnitReport> {
+        let ops = unit_diff(prior, unit);
+        let base_ord = next_ord.fetch_add(ops.len() as u64, Ordering::SeqCst);
+        for (offset, op) in ops.iter().enumerate() {
+            let key = op.key();
+            for state in [WalStepState::Intended, WalStepState::Failed] {
+                self.planroom.append_wal_step(
+                    reconcile_id,
+                    base_ord + offset as u64,
+                    &key,
+                    WalAction::Apply,
+                    state,
+                    op,
+                    None,
+                    None,
+                    &unit.path,
+                )?;
+            }
+            warn!(glyph_key = %key, reason = %reason, "unit held; image tag unresolved");
+            self.progress
+                .record(reconcile_id, EventLevel::Warn, &unit.path, &key, reason);
+            if let GlyphOp::Noop {
+                glyph: Glyph::SystemdService { unit: service },
+                ..
+            } = op
+            {
+                if converge_claimed.lock().unwrap().insert(service.clone()) {
+                    self.enact_converge(
+                        reconcile_id,
+                        base_ord + offset as u64,
+                        op,
+                        service,
+                        &unit.path,
+                        1,
+                    )?;
+                }
+            }
+        }
+        Ok(UnitReport {
+            unit_path: unit.path.clone(),
+            outcome: UnitOutcome::Partial,
+            glyphs: ops
+                .iter()
+                .map(|op| GlyphLine {
+                    glyph_key: op.key(),
+                    action: glyph_action_of(op),
+                    outcome: GlyphOutcome::Failed,
+                    attempts: 1,
+                    message: Some(reason.to_string()),
+                })
+                .collect(),
+            failures: ops
+                .iter()
+                .map(|op| GlyphFailure {
+                    glyph_key: op.key(),
+                    unit_path: unit.path.clone(),
+                    phase: FailPhase::Enact,
+                    class: FailClassReport::Retryable,
+                    attempts: 1,
+                    message: reason.to_string(),
+                    rolled_back: false,
+                    details: None,
+                })
+                .collect(),
+        })
+    }
+
     fn record_failure(
         &self,
         reconcile_id: u64,
@@ -2593,6 +2707,22 @@ fn shared_owners(
                 .collect()
         })
         .collect()
+}
+
+fn unit_diff(prior: &[Outcome], unit: &LeafUnit<'_>) -> Vec<GlyphOp> {
+    plan(prior, &leaf_as_scroll(unit))
+        .into_iter()
+        .filter(|o| !matches!(o, GlyphOp::Remove { .. }))
+        .collect()
+}
+
+fn planned_pick(pick: &Pick) -> PlannedPick {
+    PlannedPick {
+        unit_path: pick.unit_path.clone(),
+        image: pick.image.clone(),
+        range: pick.range.clone(),
+        tag: pick.tag.clone(),
+    }
 }
 
 fn enacted_cid_of(op: &GlyphOp) -> ContentId {

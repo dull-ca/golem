@@ -30,6 +30,24 @@ pub struct PlanResponse {
     pub summary: PlanSummary,
     #[serde(default)]
     pub reality: Option<Reality>,
+    #[serde(default)]
+    pub picks: Vec<PlannedPick>,
+    #[serde(default)]
+    pub unresolved: Vec<UnresolvedUnit>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlannedPick {
+    pub unit_path: Vec<String>,
+    pub image: String,
+    pub range: String,
+    pub tag: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UnresolvedUnit {
+    pub unit_path: Vec<String>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -596,6 +614,16 @@ fn footer_block(plan: &PlanResponse, options: &RenderOptions) -> Vec<String> {
         &changes_text(&distinct_summary(&plan.ops), distinct_starts(&plan.ops)),
         options,
     )];
+    lines.extend(
+        plan.picks
+            .iter()
+            .map(|pick| footer_line(&pick_text(pick), options)),
+    );
+    lines.extend(
+        plan.unresolved
+            .iter()
+            .map(|unit| unresolved_line(unit, options)),
+    );
     if options.against_host {
         if let Some(reality) = &plan.reality {
             if reality.host_already_matches {
@@ -625,6 +653,29 @@ fn footer_block(plan: &PlanResponse, options: &RenderOptions) -> Vec<String> {
         ));
     }
     lines
+}
+
+fn pick_text(pick: &PlannedPick) -> String {
+    format!(
+        "image {} {} → {} ({})",
+        pick.image,
+        pick.range,
+        pick.tag,
+        pick.unit_path.join("/")
+    )
+}
+
+fn unresolved_line(unit: &UnresolvedUnit, options: &RenderOptions) -> String {
+    paint(
+        &format!(
+            "{}✗ {} held · {}",
+            " ".repeat(MARGIN),
+            unit.unit_path.join("/"),
+            unit.reason
+        ),
+        RED,
+        options.color,
+    )
 }
 
 /// `Some(1)` matters as much as `None` here: `wal::latest_revision_id` returns
@@ -1324,6 +1375,8 @@ mod tests {
                 noop: 42,
             },
             reality: None,
+            picks: vec![],
+            unresolved: vec![],
         }
     }
 
@@ -1450,6 +1503,8 @@ mod tests {
                 noop: 0,
             },
             reality: None,
+            picks: vec![],
+            unresolved: vec![],
         };
 
         let rendered = render(&plan, &RenderOptions::default());
@@ -1479,6 +1534,8 @@ mod tests {
                 noop: 1,
             },
             reality: None,
+            picks: vec![],
+            unresolved: vec![],
         };
         let rendered = render(
             &plan,
@@ -1538,6 +1595,8 @@ mod tests {
                 noop: 0,
             },
             reality: None,
+            picks: vec![],
+            unresolved: vec![],
         };
         let rendered = render(
             &plan,
@@ -1585,6 +1644,36 @@ mod tests {
     }
 
     #[test]
+    fn each_image_pick_and_each_unresolved_unit_renders_under_the_footer() {
+        let mut plan = install_only(vec![op(
+            &["web", "app"],
+            "file:/etc/containers/systemd/app.container",
+            Action::Install,
+        )]);
+        plan.against_revision = Some(4);
+        plan.picks = vec![PlannedPick {
+            unit_path: vec!["web".into(), "app".into()],
+            image: "reg/app".into(),
+            range: "^1.3".into(),
+            tag: "v1.4.2".into(),
+        }];
+        plan.unresolved = vec![UnresolvedUnit {
+            unit_path: vec!["web".into(), "api".into()],
+            reason: "cannot resolve reg/api ^2: registry unreachable".into(),
+        }];
+        let rendered = render(&plan, &RenderOptions::default());
+        let footer: Vec<&str> = rendered.lines().rev().take(3).collect();
+        assert_eq!(
+            footer,
+            [
+                "  ✗ web/api held · cannot resolve reg/api ^2: registry unreachable",
+                "  image reg/app ^1.3 → v1.4.2 (web/app)",
+                "  1 change · 1 install",
+            ]
+        );
+    }
+
+    #[test]
     fn a_plan_with_no_changes_still_reports_its_unchanged_count() {
         let plan = PlanResponse {
             host: "web-01".into(),
@@ -1599,6 +1688,8 @@ mod tests {
                 noop: 1,
             },
             reality: None,
+            picks: vec![],
+            unresolved: vec![],
         };
         let rendered = render(&plan, &RenderOptions::default());
         assert_eq!(
@@ -1644,6 +1735,8 @@ mod tests {
                 noop: 0,
             },
             reality: None,
+            picks: vec![],
+            unresolved: vec![],
         }
     }
 
@@ -2111,6 +2204,8 @@ mod tests {
                 noop: 0,
             },
             reality: Some(reality(17, 0, 0, 0, 0, 0, true)),
+            picks: vec![],
+            unresolved: vec![],
         };
         let rendered = render(
             &plan,
@@ -2211,6 +2306,8 @@ mod tests {
                 noop: 1,
             },
             reality: Some(reality(3, 1, 1, 1, 0, 1, false)),
+            picks: vec![],
+            unresolved: vec![],
         };
         let rendered = render(
             &plan,
@@ -2275,6 +2372,8 @@ mod tests {
                 noop: 1,
             },
             reality: Some(reality(1, 1, 0, 0, 0, 0, false)),
+            picks: vec![],
+            unresolved: vec![],
         };
         let rendered = render(
             &plan,
@@ -2324,6 +2423,8 @@ mod tests {
                 noop: 0,
             },
             reality: Some(reality(1, 0, 0, 0, 1, 0, true)),
+            picks: vec![],
+            unresolved: vec![],
         };
         let rendered = render(
             &plan,
@@ -2361,6 +2462,8 @@ mod tests {
                 noop: 0,
             },
             reality: Some(reality(0, 0, 0, 0, 0, 1, false)),
+            picks: vec![],
+            unresolved: vec![],
         };
         let rendered = render(
             &plan,
@@ -2394,6 +2497,8 @@ mod tests {
                 noop: 0,
             },
             reality: Some(reality(0, 0, 0, 1, 0, 0, false)),
+            picks: vec![],
+            unresolved: vec![],
         };
         let rendered = render(
             &plan,
@@ -2438,6 +2543,8 @@ mod tests {
                 noop: 0,
             },
             reality: Some(reality(0, 0, 0, 30, 0, 0, false)),
+            picks: vec![],
+            unresolved: vec![],
         };
         let rendered = render(
             &plan,
@@ -2490,6 +2597,8 @@ mod tests {
                 noop: 0,
             },
             reality: Some(reality(3, 0, 0, 0, 0, 0, true)),
+            picks: vec![],
+            unresolved: vec![],
         }
     }
 
@@ -2591,6 +2700,8 @@ mod tests {
                 noop: 0,
             },
             reality: Some(reality(0, 0, 0, 0, 0, 0, false)),
+            picks: vec![],
+            unresolved: vec![],
         };
         let rendered = render(
             &plan,
@@ -2661,6 +2772,8 @@ mod tests {
                 noop: 0,
             },
             reality: Some(reality(0, 1, 0, 0, 0, 0, false)),
+            picks: vec![],
+            unresolved: vec![],
         };
         let plain = render(
             &plan,
