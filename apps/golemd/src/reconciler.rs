@@ -19,6 +19,14 @@ pub enum EnactError {
     Fatal(String),
 }
 
+impl EnactError {
+    pub fn reason(&self) -> &str {
+        match self {
+            EnactError::Retryable(reason) | EnactError::Fatal(reason) => reason,
+        }
+    }
+}
+
 pub type EnactResult<T> = Result<T, EnactError>;
 
 /// What a [`Reconciler::prepare`] pre-pass reports back to the foreman. Today it

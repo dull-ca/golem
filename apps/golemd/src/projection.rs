@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::journal::{
-    AttemptPhase, GlyphOp, ReconcileAttempt, Revision, WalAction, WalStep, WalStepState,
+    AttemptPhase, GlyphOp, ReconcileAttempt, Revision, StepFailureClass, WalAction, WalStep,
+    WalStepState,
 };
 use crate::progress::ProgressEvent;
 use crate::report::{
@@ -251,9 +252,10 @@ pub fn project(
     for (unit, keyed) in group_units(attempt, steps) {
         let mut glyphs = Vec::new();
         for (key, rows) in &keyed {
-            let (state, rounds) = fold_state(rows);
-            let action = rows
-                .last()
+            let folded = fold_glyph(rows);
+            let (state, rounds) = (folded.state, folded.rounds);
+            let action = folded
+                .action_row
                 .map(|s| action_tag(s).to_string())
                 .unwrap_or_else(|| "install".into());
             let state = if action == "noop" && matches!(state, GlyphState::Applied) {
@@ -323,10 +325,11 @@ pub fn rebuild_report(
         let mut glyphs = Vec::new();
         let mut failures = Vec::new();
         for (key, rows) in &keyed {
-            let (state, rounds) = fold_state(rows);
-            let action = rows
-                .last()
-                .map(|s| glyph_action(s))
+            let folded = fold_glyph(rows);
+            let (state, rounds) = (folded.state, folded.rounds);
+            let action = folded
+                .action_row
+                .map(glyph_action)
                 .unwrap_or(GlyphAction::Install);
             let (state, action) =
                 if matches!(action, GlyphAction::Noop) && matches!(state, GlyphState::Applied) {
@@ -345,31 +348,34 @@ pub fn rebuild_report(
                 // op reads as `Applied` here; `Credited` never reaches this arm.
                 GlyphState::Credited => GlyphOutcome::Credited,
             };
-            let attempts = match outcome {
-                GlyphOutcome::Failed => rounds.max(1),
-                GlyphOutcome::Unchanged => 0,
-                _ => 1,
+            let failed = match state {
+                GlyphState::Failed => Some(RebuiltFailure::from_row(
+                    folded.held.or_else(|| last_failed_row(rows)),
+                    rounds,
+                    rollback_began,
+                )),
+                _ => None,
+            };
+            let attempts = match (&failed, outcome) {
+                (Some(failed), _) => failed.attempts,
+                (None, GlyphOutcome::Unchanged) => 0,
+                (None, _) => 1,
             };
             glyphs.push(GlyphLine {
                 glyph_key: key.clone(),
                 action,
                 outcome,
                 attempts,
-                message: None,
+                message: failed.as_ref().and_then(|failed| failed.message.clone()),
             });
-            if let (GlyphState::Failed, Some(failing)) = (
-                state,
-                rows.iter()
-                    .rev()
-                    .find(|row| row.state == WalStepState::Failed),
-            ) {
+            if let Some(failed) = failed {
                 failures.push(GlyphFailure {
                     glyph_key: key.clone(),
                     unit_path: unit_path.clone(),
-                    phase: fail_phase(failing, rollback_began),
-                    class: FailClassReport::RetriesExhausted,
-                    attempts: rounds.max(1),
-                    message: String::new(),
+                    phase: failed.phase,
+                    class: failed.class,
+                    attempts: failed.attempts,
+                    message: failed.message.unwrap_or_default(),
                     rolled_back: false,
                     details: None,
                 });
@@ -402,6 +408,76 @@ fn fail_phase(failing: &WalStep, rollback_began: Option<u64>) -> FailPhase {
         FailPhase::Reverse
     } else {
         FailPhase::Enact
+    }
+}
+
+struct FoldedGlyph<'a> {
+    state: GlyphState,
+    rounds: u32,
+    action_row: Option<&'a WalStep>,
+    held: Option<&'a WalStep>,
+}
+
+fn fold_glyph<'a>(rows: &[&'a WalStep]) -> FoldedGlyph<'a> {
+    let held = rows.iter().rev().copied().find(|row| is_held(row));
+    let (state, rounds) = match held {
+        Some(_) => (GlyphState::Failed, 1),
+        None => fold_state(rows),
+    };
+    FoldedGlyph {
+        state,
+        rounds,
+        action_row: held.or(rows.last().copied()),
+        held,
+    }
+}
+
+fn is_held(row: &WalStep) -> bool {
+    row.failure
+        .as_ref()
+        .is_some_and(|failure| failure.class == StepFailureClass::Held)
+}
+
+fn last_failed_row<'a>(rows: &[&'a WalStep]) -> Option<&'a WalStep> {
+    rows.iter()
+        .rev()
+        .copied()
+        .find(|row| row.state == WalStepState::Failed)
+}
+
+struct RebuiltFailure {
+    phase: FailPhase,
+    class: FailClassReport,
+    attempts: u32,
+    message: Option<String>,
+}
+
+impl RebuiltFailure {
+    fn from_row(last_failed: Option<&WalStep>, rounds: u32, rollback_began: Option<u64>) -> Self {
+        let phase = last_failed.map_or(FailPhase::Enact, |row| fail_phase(row, rollback_began));
+        match last_failed.and_then(|row| row.failure.as_ref()) {
+            Some(failure) => {
+                let (class, attempts) = match failure.class {
+                    StepFailureClass::Fatal => (FailClassReport::Fatal, 1),
+                    StepFailureClass::Transient => {
+                        (FailClassReport::RetriesExhausted, failure.round)
+                    }
+                    StepFailureClass::Held => (FailClassReport::Retryable, failure.round),
+                };
+                RebuiltFailure {
+                    phase,
+                    class,
+                    attempts,
+                    message: Some(failure.reason.clone()),
+                }
+            }
+            None => RebuiltFailure {
+                phase,
+                class: FailClassReport::RetriesExhausted,
+                attempts: rounds.max(1),
+                message: None,
+            },
+        }
     }
 }
 
@@ -447,6 +523,7 @@ mod tests {
             inverse: None,
             changed: None,
             unit_path: unit.iter().map(|s| s.to_string()).collect(),
+            failure: None,
             at: Utc::now(),
         }
     }
@@ -514,6 +591,7 @@ mod tests {
             inverse: None,
             changed: Some(false),
             unit_path: vec!["h1".into(), "<reloads>".into()],
+            failure: None,
             at: Utc::now(),
         }
     }

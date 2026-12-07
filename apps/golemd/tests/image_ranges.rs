@@ -1063,6 +1063,373 @@ fn a_rebuilt_report_keeps_a_held_unit() {
     assert_eq!(lines(&rebuilt), lines(&live));
 }
 
+fn failed_units_json(report: &golemd::report::ReconcileReport) -> Vec<serde_json::Value> {
+    let mut units: Vec<serde_json::Value> = report
+        .units
+        .iter()
+        .filter(|unit| !unit.failures.is_empty())
+        .map(|unit| {
+            serde_json::json!({
+                "unit_path": unit.unit_path,
+                "outcome": unit.outcome,
+                "failures": unit.failures,
+                "failed_glyphs": unit
+                    .glyphs
+                    .iter()
+                    .filter(|line| line.outcome == GlyphOutcome::Failed)
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    units.sort_by_key(|unit| unit["unit_path"].to_string());
+    units
+}
+
+fn failures_json(report: &golemd::report::ReconcileReport) -> Vec<serde_json::Value> {
+    failed_units_json(report)
+        .into_iter()
+        .flat_map(|unit| unit["failures"].as_array().cloned().unwrap_or_default())
+        .collect()
+}
+
+fn keeping_foreman_over(
+    room: Arc<MemoryPlanRoom>,
+    rec: Arc<ContainerHost>,
+    registry: Arc<Registry>,
+) -> Foreman {
+    Foreman::new("h1".into(), Box::new(room), Box::new(rec))
+        .with_retry_config(RetryConfig {
+            on_exhaust: OnExhaustConfig::Keep,
+            ..quiet_retry()
+        })
+        .with_tag_lister(Box::new(SharedRegistry(registry)))
+}
+
+fn rebuilt_report(
+    room: Arc<MemoryPlanRoom>,
+    rec: Arc<ContainerHost>,
+    registry: Arc<Registry>,
+) -> golemd::report::ReconcileReport {
+    let restarted = foreman_over(room, rec, registry);
+    let reconcile_id = restarted.latest_reconcile_id().unwrap().unwrap();
+    restarted
+        .progress_projection(reconcile_id, 0)
+        .unwrap()
+        .unwrap()
+        .report
+        .unwrap()
+}
+
+fn live_and_rebuilt_held_reports(
+    registry: Arc<Registry>,
+) -> (
+    golemd::report::ReconcileReport,
+    golemd::report::ReconcileReport,
+) {
+    let room = Arc::new(MemoryPlanRoom::new());
+    let rec = ContainerHost::new();
+    let live = foreman_over(room.clone(), rec.clone(), registry.clone())
+        .apply_manifest(&host(vec![app_unit()]))
+        .unwrap();
+    (live, rebuilt_report(room, rec, registry))
+}
+
+#[test]
+fn a_rebuilt_report_matches_the_live_one_for_a_unit_held_by_an_unreachable_registry() {
+    let registry = Registry::new();
+    registry.go_dark("reg/app");
+
+    let (live, rebuilt) = live_and_rebuilt_held_reports(registry);
+
+    let failures = failures_json(&live);
+    assert!(!failures.is_empty());
+    assert!(failures
+        .iter()
+        .all(|failure| failure["class"] == "retryable"
+            && failure["message"]
+                .as_str()
+                .unwrap()
+                .contains("registry unreachable")));
+    assert_eq!(failed_units_json(&rebuilt), failed_units_json(&live));
+}
+
+#[test]
+fn a_rebuilt_report_matches_the_live_one_for_a_unit_held_because_no_tag_matched() {
+    let registry = Registry::new();
+    registry.publish("reg/app", &["v2.0.0"]);
+
+    let (live, rebuilt) = live_and_rebuilt_held_reports(registry);
+
+    let failures = failures_json(&live);
+    assert!(!failures.is_empty());
+    assert!(failures
+        .iter()
+        .all(|failure| failure["message"].as_str().unwrap().contains("^1.3")));
+    assert_eq!(failed_units_json(&rebuilt), failed_units_json(&live));
+}
+
+#[test]
+fn a_rebuilt_report_matches_the_live_one_for_a_failed_in_unit_restart() {
+    let room = Arc::new(MemoryPlanRoom::new());
+    let rec = ContainerHost::new();
+    let registry = Registry::new();
+    registry.publish("reg/app", &["v1.4.2"]);
+    let bytes = host(vec![app_unit()]);
+    let f = keeping_foreman_over(room.clone(), rec.clone(), registry.clone());
+    f.apply_manifest(&bytes).unwrap();
+    registry.publish("reg/app", &["v1.4.3"]);
+    rec.fail_restart_while_file_holds("v1.4.3");
+
+    let live = f.apply_manifest(&bytes).unwrap();
+    let rebuilt = rebuilt_report(room, rec, registry);
+
+    assert_eq!(failures_json(&live)[0]["glyph_key"], "restart:app.service");
+    assert_eq!(failures_json(&live)[0]["class"], "retries-exhausted");
+    assert_eq!(failed_units_json(&rebuilt), failed_units_json(&live));
+}
+
+#[test]
+fn a_rebuilt_report_matches_the_live_one_for_a_failed_end_of_apply_restart() {
+    let room = Arc::new(MemoryPlanRoom::new());
+    let rec = ContainerHost::new();
+    let registry = Registry::new();
+    registry.publish("reg/web", &["v3.1.0"]);
+    let bytes = host(vec![leaf(
+        "web",
+        vec![quadlet(WEB_QUADLET, "reg/web", "^3"), apt("curl")],
+    )]);
+    let f = keeping_foreman_over(room.clone(), rec.clone(), registry.clone());
+    f.apply_manifest(&bytes).unwrap();
+    registry.publish("reg/web", &["v3.2.0"]);
+    rec.fail_restart_while_file_holds("v3.2.0");
+
+    let live = f.apply_manifest(&bytes).unwrap();
+    let rebuilt = rebuilt_report(room, rec, registry);
+
+    assert_eq!(failures_json(&live)[0]["glyph_key"], "restart:web.service");
+    assert_eq!(failures_json(&live)[0]["class"], "fatal");
+    assert_eq!(failed_units_json(&rebuilt), failed_units_json(&live));
+}
+
+#[test]
+fn a_rebuilt_report_keeps_the_class_reason_and_attempts_of_a_failed_restart_onto_the_restored_config(
+) {
+    let room = Arc::new(MemoryPlanRoom::new());
+    let rec = ContainerHost::new();
+    let registry = Registry::new();
+    registry.publish("reg/app", &["v1.4.2"]);
+    let bytes = host(vec![app_unit()]);
+    let f = foreman_over(room.clone(), rec.clone(), registry.clone());
+    f.apply_manifest(&bytes).unwrap();
+    registry.publish("reg/app", &["v1.4.3"]);
+    rec.fail_restart_while_file_holds("Image=reg/app");
+
+    let live = f.apply_manifest(&bytes).unwrap();
+    let rebuilt = rebuilt_report(room, rec, registry);
+
+    let restored = |report: &golemd::report::ReconcileReport| {
+        failures_json(report)
+            .into_iter()
+            .filter(|failure| failure["glyph_key"] == "restart-restored:app.service")
+            .map(|failure| {
+                (
+                    failure["class"].clone(),
+                    failure["attempts"].clone(),
+                    failure["message"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(restored(&live).len(), 1);
+    assert!(restored(&live)[0]
+        .2
+        .as_str()
+        .unwrap()
+        .contains("could not restart app.service onto the restored config"));
+    assert_eq!(restored(&rebuilt), restored(&live));
+}
+
+#[test]
+fn a_rebuilt_report_matches_the_live_one_for_a_failed_start() {
+    let room = Arc::new(MemoryPlanRoom::new());
+    let rec = ContainerHost::new();
+    let registry = Registry::new();
+    registry.publish("reg/app", &["v1.4.2"]);
+    let bytes = host(vec![app_unit()]);
+    let f = keeping_foreman_over(room.clone(), rec.clone(), registry.clone());
+    f.apply_manifest(&bytes).unwrap();
+    rec.fail_start_once_file_holds("v1.4.2");
+
+    let live = f.apply_manifest(&bytes).unwrap();
+    let rebuilt = rebuilt_report(room, rec, registry);
+
+    assert_eq!(failures_json(&live)[0]["glyph_key"], "systemd:app.service");
+    assert_eq!(failed_units_json(&rebuilt), failed_units_json(&live));
+}
+
+fn live_and_rebuilt_held_reports_after_a_first_apply(
+    rec: Arc<ContainerHost>,
+    on_second_apply: impl FnOnce(&ContainerHost),
+) -> (
+    golemd::report::ReconcileReport,
+    golemd::report::ReconcileReport,
+) {
+    let room = Arc::new(MemoryPlanRoom::new());
+    let registry = Registry::new();
+    registry.publish("reg/app", &["v1.4.2"]);
+    let bytes = host(vec![app_unit()]);
+    let f = foreman_over(room.clone(), rec.clone(), registry.clone());
+    f.apply_manifest(&bytes).unwrap();
+    registry.go_dark("reg/app");
+    on_second_apply(&rec);
+
+    let live = f.apply_manifest(&bytes).unwrap();
+    (live, rebuilt_report(room, rec, registry))
+}
+
+#[test]
+fn a_rebuilt_report_matches_the_live_one_for_a_held_unit_whose_start_fails() {
+    let (live, rebuilt) =
+        live_and_rebuilt_held_reports_after_a_first_apply(ContainerHost::new(), |rec| {
+            rec.fail_start_once_file_holds("v1.4.2")
+        });
+
+    let failures = failures_json(&live);
+    assert!(!failures.is_empty());
+    assert!(failures
+        .iter()
+        .all(|failure| failure["class"] == "retryable"));
+    assert_eq!(failed_units_json(&rebuilt), failed_units_json(&live));
+}
+
+#[test]
+fn a_rebuilt_report_matches_the_live_one_for_a_held_unit_whose_down_service_starts() {
+    let fake = Arc::new(FakeReconciler::new());
+    let room = Arc::new(MemoryPlanRoom::new());
+    let registry = Registry::new();
+    registry.publish("reg/app", &["v1.4.2"]);
+    let foreman_over_fake = |room: Arc<MemoryPlanRoom>| {
+        Foreman::new("h1".into(), Box::new(room), Box::new(fake.clone()))
+            .with_retry_config(quiet_retry())
+            .with_tag_lister(Box::new(SharedRegistry(registry.clone())))
+    };
+    let bytes = host(vec![app_unit()]);
+    let f = foreman_over_fake(room.clone());
+    f.apply_manifest(&bytes).unwrap();
+    registry.go_dark("reg/app");
+    fake.stop_unit("app.service");
+
+    let live = f.apply_manifest(&bytes).unwrap();
+    let restarted = foreman_over_fake(room);
+    let reconcile_id = restarted.latest_reconcile_id().unwrap().unwrap();
+    let rebuilt = restarted
+        .progress_projection(reconcile_id, 0)
+        .unwrap()
+        .unwrap()
+        .report
+        .unwrap();
+
+    assert!(failures_json(&live)
+        .iter()
+        .any(|failure| failure["glyph_key"] == "systemd:app.service"));
+    assert_eq!(failed_units_json(&rebuilt), failed_units_json(&live));
+}
+
+type ViewLine = (Vec<String>, String, serde_json::Value, serde_json::Value);
+
+fn failed_unit_lines_in_report(report: &golemd::report::ReconcileReport) -> Vec<ViewLine> {
+    let mut lines: Vec<ViewLine> = report
+        .units
+        .iter()
+        .filter(|unit| !unit.failures.is_empty())
+        .flat_map(|unit| {
+            unit.glyphs.iter().map(|line| {
+                (
+                    unit.unit_path.clone(),
+                    line.glyph_key.clone(),
+                    serde_json::to_value(line.action).unwrap(),
+                    serde_json::to_value(line.outcome).unwrap(),
+                )
+            })
+        })
+        .collect();
+    lines.sort_by_key(|line| (line.0.clone(), line.1.clone()));
+    lines
+}
+
+fn the_same_lines_in_progress(foreman: &Foreman, report_lines: &[ViewLine]) -> Vec<ViewLine> {
+    let reconcile_id = foreman.latest_reconcile_id().unwrap().unwrap();
+    let progress = foreman
+        .progress_projection(reconcile_id, 0)
+        .unwrap()
+        .unwrap();
+    report_lines
+        .iter()
+        .filter_map(|(unit_path, key, _, _)| {
+            progress
+                .units
+                .iter()
+                .filter(|unit| &unit.unit_path == unit_path)
+                .flat_map(|unit| unit.glyphs.iter())
+                .find(|glyph| &glyph.glyph_key == key)
+                .map(|glyph| {
+                    (
+                        unit_path.clone(),
+                        key.clone(),
+                        serde_json::Value::String(glyph.action.clone()),
+                        serde_json::to_value(glyph.state).unwrap(),
+                    )
+                })
+        })
+        .collect()
+}
+
+#[test]
+fn the_progress_view_agrees_with_the_report_for_a_held_unit_whose_down_service_starts() {
+    let fake = Arc::new(FakeReconciler::new());
+    let registry = Registry::new();
+    registry.publish("reg/app", &["v1.4.2"]);
+    let f = Foreman::new(
+        "h1".into(),
+        Box::new(Arc::new(MemoryPlanRoom::new())),
+        Box::new(fake.clone()),
+    )
+    .with_retry_config(quiet_retry())
+    .with_tag_lister(Box::new(SharedRegistry(registry.clone())));
+    let bytes = host(vec![app_unit()]);
+    f.apply_manifest(&bytes).unwrap();
+    registry.go_dark("reg/app");
+    fake.stop_unit("app.service");
+
+    let report = f.apply_manifest(&bytes).unwrap();
+
+    let report_lines = failed_unit_lines_in_report(&report);
+    assert!(report_lines
+        .iter()
+        .any(|line| line.1 == "systemd:app.service" && line.3 == "failed"));
+    assert_eq!(the_same_lines_in_progress(&f, &report_lines), report_lines);
+}
+
+#[test]
+fn the_progress_view_agrees_with_the_report_for_a_held_unit_whose_start_fails() {
+    let rec = ContainerHost::new();
+    let registry = Registry::new();
+    registry.publish("reg/app", &["v1.4.2"]);
+    let f = foreman(rec.clone(), registry.clone());
+    let bytes = host(vec![app_unit()]);
+    f.apply_manifest(&bytes).unwrap();
+    registry.go_dark("reg/app");
+    rec.fail_start_once_file_holds("v1.4.2");
+
+    let report = f.apply_manifest(&bytes).unwrap();
+
+    let report_lines = failed_unit_lines_in_report(&report);
+    assert!(report_lines
+        .iter()
+        .any(|line| line.1 == "systemd:app.service" && line.3 == "failed"));
+    assert_eq!(the_same_lines_in_progress(&f, &report_lines), report_lines);
+}
+
 struct LockProbe {
     foreman: OnceLock<Weak<Foreman>>,
     bytes: Vec<u8>,

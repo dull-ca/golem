@@ -8,7 +8,8 @@ use golemd::http;
 use golemd::journal::{GlyphOp, Outcome};
 use golemd::planroom::MemoryPlanRoom;
 use golemd::progress::{EventKind, EventLevel};
-use golemd::reconciler::{inverse_of, EnactResult, Reconciler};
+use golemd::reconciler::{inverse_of, EnactError, EnactResult, Reconciler};
+use golemd::report::GlyphOutcome;
 use scroll_format::{ContentId, Contents, Glyph, Manifest, Scroll};
 
 fn quiet_retry() -> RetryConfig {
@@ -92,6 +93,16 @@ impl Reconciler for StreamingOk {
             sink(EventLevel::Info, line);
         }
         self.apply(glyph, cid)
+    }
+    fn reverse(&self, _o: &Outcome) -> EnactResult<()> {
+        Ok(())
+    }
+}
+
+struct Refuses(fn() -> EnactError);
+impl Reconciler for Refuses {
+    fn apply(&self, _glyph: &Glyph, _cid: ContentId) -> EnactResult<Outcome> {
+        Err((self.0)())
     }
     fn reverse(&self, _o: &Outcome) -> EnactResult<()> {
         Ok(())
@@ -429,4 +440,163 @@ fn a_panic_in_the_reconcile_is_contained_and_the_daemon_keeps_serving() {
         .ingest(&manifest_bytes())
         .expect("a subsequent apply is accepted, not permanently 409'd by a poisoned lock");
     assert_ne!(next_id, id, "the next apply opens a fresh attempt");
+}
+
+fn failed_units_json(report: &golemd::report::ReconcileReport) -> Vec<serde_json::Value> {
+    let mut units: Vec<serde_json::Value> = report
+        .units
+        .iter()
+        .filter(|unit| !unit.failures.is_empty())
+        .map(|unit| {
+            serde_json::json!({
+                "unit_path": unit.unit_path,
+                "outcome": unit.outcome,
+                "failures": unit.failures,
+                "failed_glyphs": unit
+                    .glyphs
+                    .iter()
+                    .filter(|line| line.outcome == GlyphOutcome::Failed)
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    units.sort_by_key(|unit| unit["unit_path"].to_string());
+    units
+}
+
+fn keeping_retry(max_attempts: u32) -> RetryConfig {
+    RetryConfig {
+        max_attempts,
+        base_delay_ms: 0,
+        on_exhaust: golemd::config::OnExhaustConfig::Keep,
+        ..Default::default()
+    }
+}
+
+fn rebuilt_report(
+    room: Arc<MemoryPlanRoom>,
+    reconciler: impl Reconciler + 'static,
+) -> golemd::report::ReconcileReport {
+    let restarted = Foreman::new("h1".into(), Box::new(room), Box::new(reconciler));
+    let id = restarted.latest_reconcile_id().unwrap().unwrap();
+    restarted
+        .progress_projection(id, 0)
+        .unwrap()
+        .unwrap()
+        .report
+        .unwrap()
+}
+
+fn live_and_rebuilt_units(
+    refusal: fn() -> EnactError,
+    max_attempts: u32,
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let room = Arc::new(MemoryPlanRoom::new());
+    let live = Foreman::new(
+        "h1".into(),
+        Box::new(room.clone()),
+        Box::new(Refuses(refusal)),
+    )
+    .with_retry_config(keeping_retry(max_attempts))
+    .apply_manifest(&manifest_bytes())
+    .unwrap();
+    let rebuilt = rebuilt_report(room, Refuses(refusal));
+    (failed_units_json(&live), failed_units_json(&rebuilt))
+}
+
+#[test]
+fn a_rebuilt_report_matches_the_live_one_for_a_fatal_failure() {
+    let (live, rebuilt) =
+        live_and_rebuilt_units(|| EnactError::Fatal("dpkg lock is corrupt".into()), 3);
+
+    assert_eq!(live[0]["failures"][0]["class"], "fatal");
+    assert_eq!(live[0]["failures"][0]["attempts"], 1);
+    assert_eq!(live[0]["failures"][0]["message"], "dpkg lock is corrupt");
+    assert_eq!(rebuilt, live);
+}
+
+#[test]
+fn a_rebuilt_report_matches_the_live_one_when_retries_run_out() {
+    let (live, rebuilt) =
+        live_and_rebuilt_units(|| EnactError::Retryable("mirror timed out".into()), 3);
+
+    assert_eq!(live[0]["failures"][0]["class"], "retries-exhausted");
+    assert_eq!(live[0]["failures"][0]["attempts"], 3);
+    assert_eq!(live[0]["failures"][0]["message"], "mirror timed out");
+    assert_eq!(rebuilt, live);
+}
+
+struct RefusesToRemove;
+impl Reconciler for RefusesToRemove {
+    fn apply(&self, glyph: &Glyph, cid: ContentId) -> EnactResult<Outcome> {
+        Ok1.apply(glyph, cid)
+    }
+    fn reverse(&self, _o: &Outcome) -> EnactResult<()> {
+        Err(EnactError::Fatal("apt-get remove refused".into()))
+    }
+}
+
+#[test]
+fn a_rebuilt_report_matches_the_live_one_for_a_failed_removal() {
+    let room = Arc::new(MemoryPlanRoom::new());
+    let f = Foreman::new(
+        "h1".into(),
+        Box::new(room.clone()),
+        Box::new(RefusesToRemove),
+    )
+    .with_retry_config(keeping_retry(1));
+    f.apply_manifest(&manifest_bytes()).unwrap();
+    let empty = Scroll {
+        name: "h1".into(),
+        policy: None,
+        notifies: vec![],
+        contents: Contents::Glyphs(vec![]),
+    };
+
+    let live = f
+        .apply_manifest(&scroll_format::to_bytes(&Manifest::from_scrolls(
+            vec![empty],
+            "test",
+        )))
+        .unwrap();
+    let rebuilt = rebuilt_report(room, RefusesToRemove);
+
+    let live = failed_units_json(&live);
+    assert_eq!(live[0]["failures"][0]["phase"], "reverse");
+    assert_eq!(failed_units_json(&rebuilt), live);
+}
+
+#[derive(Default)]
+struct RetryableThenFatal {
+    calls: std::sync::atomic::AtomicU32,
+}
+impl Reconciler for RetryableThenFatal {
+    fn apply(&self, _glyph: &Glyph, _cid: ContentId) -> EnactResult<Outcome> {
+        match self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => Err(EnactError::Retryable("mirror timed out".into())),
+            _ => Err(EnactError::Fatal("package is corrupt".into())),
+        }
+    }
+    fn reverse(&self, _o: &Outcome) -> EnactResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_rebuilt_report_matches_the_live_one_for_a_fatal_failure_after_a_retry() {
+    let room = Arc::new(MemoryPlanRoom::new());
+    let live = Foreman::new(
+        "h1".into(),
+        Box::new(room.clone()),
+        Box::new(RetryableThenFatal::default()),
+    )
+    .with_retry_config(keeping_retry(3))
+    .apply_manifest(&manifest_bytes())
+    .unwrap();
+    let rebuilt = rebuilt_report(room, RetryableThenFatal::default());
+
+    let live = failed_units_json(&live);
+    assert_eq!(live[0]["failures"][0]["class"], "fatal");
+    assert_eq!(live[0]["failures"][0]["attempts"], 1);
+    assert_eq!(failed_units_json(&rebuilt), live);
 }

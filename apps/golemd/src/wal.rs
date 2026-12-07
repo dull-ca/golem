@@ -262,6 +262,7 @@ mod tests {
             }),
             changed: Some(true),
             unit_path: vec![],
+            failure: None,
             at: chrono::Utc::now(),
         }
     }

@@ -40,8 +40,8 @@ use crate::config::{EnactConfig, OnExhaustConfig, RetryConfig};
 use crate::file_diff::{self, FileDiffs, OnHost};
 use crate::image_tags::{resolve_scroll, NoPushes, NoRegistry, Pick, TagLister};
 use crate::journal::{
-    AppliedState, AttemptPhase, GlyphOp, Inverse, Outcome, ReconcileAttempt, Revision, WalAction,
-    WalStep, WalStepState,
+    AppliedState, AttemptPhase, GlyphOp, Inverse, Outcome, ReconcileAttempt, Revision, StepFailure,
+    StepFailureClass, WalAction, WalStep, WalStepState,
 };
 use crate::observe::Observations;
 use crate::plan_report::{
@@ -121,6 +121,21 @@ pub(crate) struct UnitResult {
     pub glyphs: Vec<GlyphLine>,
     pub failures: Vec<UnitFailure>,
     pub outcome: UnitOutcome,
+}
+
+fn step_failure(e: &EnactError, round: u32) -> StepFailure {
+    StepFailure {
+        class: match e {
+            EnactError::Fatal(_) => StepFailureClass::Fatal,
+            EnactError::Retryable(_) => StepFailureClass::Transient,
+        },
+        round,
+        reason: e.reason().to_string(),
+    }
+}
+
+fn restored_restart_failure_message(unit: &str, reason: &str) -> String {
+    format!("could not restart {unit} onto the restored config: {reason}")
 }
 
 fn classify(e: EnactError) -> StepClass {
@@ -1248,7 +1263,9 @@ impl Foreman {
             &key,
             &format!("restart {unit}"),
         );
-        let class = match self.journaled_restart(reconcile_id, ord, &key, unit, unit_path)? {
+        let class = match self.journaled_restart(reconcile_id, ord, &key, unit, unit_path, |e| {
+            step_failure(e, round)
+        })? {
             Ok(()) => StepClass::Ok,
             Err(e) => {
                 let class = classify(e);
@@ -1267,6 +1284,7 @@ impl Foreman {
         key: &str,
         unit: &str,
         unit_path: &[String],
+        failure_of: impl Fn(&EnactError) -> StepFailure,
     ) -> Result<crate::reconciler::EnactResult<()>> {
         let op = restart_op(unit);
         self.planroom.append_wal_step(
@@ -1285,7 +1303,7 @@ impl Foreman {
             Ok(()) => WalStepState::Done,
             Err(_) => WalStepState::Failed,
         };
-        self.planroom.append_wal_step(
+        self.planroom.append_wal_step_with_failure(
             reconcile_id,
             ord,
             key,
@@ -1295,6 +1313,7 @@ impl Foreman {
             Some(&Inverse::Nothing),
             Some(false),
             unit_path,
+            restarted.as_ref().err().map(failure_of).as_ref(),
         )?;
         Ok(restarted)
     }
@@ -1308,8 +1327,18 @@ impl Foreman {
         let mut restored = Vec::new();
         for (n, (unit_path, unit)) in restarts_onto_restored_config(steps).into_iter().enumerate() {
             let key = restored_restart_key(&unit);
-            let restarted =
-                self.journaled_restart(reconcile_id, ord_of(n, &unit), &key, &unit, &unit_path)?;
+            let restarted = self.journaled_restart(
+                reconcile_id,
+                ord_of(n, &unit),
+                &key,
+                &unit,
+                &unit_path,
+                |e| StepFailure {
+                    class: StepFailureClass::Fatal,
+                    round: 1,
+                    reason: restored_restart_failure_message(&unit, e.reason()),
+                },
+            )?;
             let failure = match restarted {
                 Ok(()) => {
                     info!(unit = %unit, "restart onto restored config");
@@ -1323,8 +1352,7 @@ impl Foreman {
                     None
                 }
                 Err(EnactError::Fatal(reason)) | Err(EnactError::Retryable(reason)) => {
-                    let message =
-                        format!("could not restart {unit} onto the restored config: {reason}");
+                    let message = restored_restart_failure_message(&unit, &reason);
                     error!(unit = %unit, reason = %reason, "restart onto restored config failed");
                     self.progress.record(
                         reconcile_id,
@@ -1677,7 +1705,7 @@ impl Foreman {
                 Ok(StepClass::Ok)
             }
             Err(e) => {
-                self.planroom.append_wal_step(
+                self.planroom.append_wal_step_with_failure(
                     reconcile_id,
                     ord,
                     &op.key(),
@@ -1687,6 +1715,7 @@ impl Foreman {
                     None,
                     None,
                     unit_path,
+                    Some(&step_failure(&e, round)),
                 )?;
                 let class = classify(e);
                 log_step_failure(&op.key(), round, &class);
@@ -1733,6 +1762,7 @@ impl Foreman {
             None,
             unit_path,
         )?;
+        let failure = converged.as_ref().err().map(|e| step_failure(e, round));
         let (state, class) = match converged {
             Ok(_) => {
                 info!(key = %op.key(), "start");
@@ -1752,7 +1782,7 @@ impl Foreman {
                 (WalStepState::Failed, class)
             }
         };
-        self.planroom.append_wal_step(
+        self.planroom.append_wal_step_with_failure(
             reconcile_id,
             ord,
             &key,
@@ -1762,6 +1792,7 @@ impl Foreman {
             Some(&Inverse::Nothing),
             Some(false),
             unit_path,
+            failure.as_ref(),
         )?;
         Ok(class)
     }
@@ -1807,7 +1838,7 @@ impl Foreman {
                 Ok(StepClass::Ok)
             }
             Err(e) => {
-                self.planroom.append_wal_step(
+                self.planroom.append_wal_step_with_failure(
                     reconcile_id,
                     ord,
                     &op.key(),
@@ -1817,6 +1848,7 @@ impl Foreman {
                     None,
                     None,
                     unit_path,
+                    Some(&step_failure(&e, round)),
                 )?;
                 let class = classify(e);
                 log_step_failure(&op.key(), round, &class);
@@ -1844,8 +1876,16 @@ impl Foreman {
         let base_ord = next_ord.fetch_add(ops.len() as u64, Ordering::SeqCst);
         for (offset, op) in ops.iter().enumerate() {
             let key = op.key();
-            for state in [WalStepState::Intended, WalStepState::Failed] {
-                self.planroom.append_wal_step(
+            let held = StepFailure {
+                class: StepFailureClass::Held,
+                round: 1,
+                reason: reason.to_string(),
+            };
+            for (state, failure) in [
+                (WalStepState::Intended, None),
+                (WalStepState::Failed, Some(&held)),
+            ] {
+                self.planroom.append_wal_step_with_failure(
                     reconcile_id,
                     base_ord + offset as u64,
                     &key,
@@ -1855,6 +1895,7 @@ impl Foreman {
                     None,
                     None,
                     &unit.path,
+                    failure,
                 )?;
             }
             warn!(glyph_key = %key, reason = %reason, "unit held; image tag unresolved");
@@ -2086,7 +2127,7 @@ impl Foreman {
                 Ok(()) => WalStepState::Done,
                 Err(_) => WalStepState::Failed,
             };
-            self.planroom.append_wal_step(
+            self.planroom.append_wal_step_with_failure(
                 reconcile_id,
                 step_ord,
                 &key,
@@ -2096,6 +2137,14 @@ impl Foreman {
                 Some(&Inverse::Nothing),
                 Some(false),
                 &unit_path,
+                reason
+                    .as_ref()
+                    .map(|reason| StepFailure {
+                        class: StepFailureClass::Fatal,
+                        round: 1,
+                        reason: reason.clone(),
+                    })
+                    .as_ref(),
             )?;
             lines.push(GlyphLine {
                 glyph_key: key.clone(),
@@ -2405,8 +2454,8 @@ impl Foreman {
                         &step.unit_path,
                     )?;
                 }
-                Err(_) => {
-                    self.planroom.append_wal_step(
+                Err(e) => {
+                    self.planroom.append_wal_step_with_failure(
                         attempt.reconcile_id,
                         step.step_ord,
                         &step.glyph_key,
@@ -2416,6 +2465,7 @@ impl Foreman {
                         None,
                         None,
                         &step.unit_path,
+                        Some(&step_failure(&e, 1)),
                     )?;
                 }
             }
@@ -5703,7 +5753,7 @@ mod tests {
             self.inner.attempts()
         }
         #[allow(clippy::too_many_arguments)]
-        fn append_wal_step(
+        fn append_wal_step_with_failure(
             &self,
             reconcile_id: u64,
             step_ord: u64,
@@ -5714,8 +5764,9 @@ mod tests {
             inverse: Option<&Inverse>,
             changed: Option<bool>,
             unit_path: &[String],
+            failure: Option<&StepFailure>,
         ) -> Result<WalStep> {
-            let step = self.inner.append_wal_step(
+            let step = self.inner.append_wal_step_with_failure(
                 reconcile_id,
                 step_ord,
                 glyph_key,
@@ -5725,6 +5776,7 @@ mod tests {
                 inverse,
                 changed,
                 unit_path,
+                failure,
             )?;
             let unit = unit_path.last().map(String::as_str).unwrap_or("");
             if self.gate_on == (unit, glyph_key, state)
@@ -7687,7 +7739,7 @@ mod tests {
             self.inner.attempts()
         }
         #[allow(clippy::too_many_arguments)]
-        fn append_wal_step(
+        fn append_wal_step_with_failure(
             &self,
             reconcile_id: u64,
             step_ord: u64,
@@ -7698,8 +7750,9 @@ mod tests {
             inverse: Option<&Inverse>,
             changed: Option<bool>,
             unit_path: &[String],
+            failure: Option<&StepFailure>,
         ) -> Result<WalStep> {
-            self.inner.append_wal_step(
+            self.inner.append_wal_step_with_failure(
                 reconcile_id,
                 step_ord,
                 glyph_key,
@@ -7709,6 +7762,7 @@ mod tests {
                 inverse,
                 changed,
                 unit_path,
+                failure,
             )
         }
         fn wal_steps(&self) -> Result<Vec<WalStep>> {
@@ -7841,7 +7895,7 @@ mod tests {
         fn attempts(&self) -> Result<Vec<ReconcileAttempt>> {
             self.inner.attempts()
         }
-        fn append_wal_step(
+        fn append_wal_step_with_failure(
             &self,
             reconcile_id: u64,
             step_ord: u64,
@@ -7852,8 +7906,9 @@ mod tests {
             inverse: Option<&Inverse>,
             changed: Option<bool>,
             unit_path: &[String],
+            failure: Option<&StepFailure>,
         ) -> Result<WalStep> {
-            self.inner.append_wal_step(
+            self.inner.append_wal_step_with_failure(
                 reconcile_id,
                 step_ord,
                 glyph_key,
@@ -7863,6 +7918,7 @@ mod tests {
                 inverse,
                 changed,
                 unit_path,
+                failure,
             )
         }
         fn wal_steps_for(&self, reconcile_id: u64) -> Result<Vec<WalStep>> {
@@ -7956,7 +8012,7 @@ mod tests {
             self.inner.attempts()
         }
         #[allow(clippy::too_many_arguments)]
-        fn append_wal_step(
+        fn append_wal_step_with_failure(
             &self,
             reconcile_id: u64,
             step_ord: u64,
@@ -7967,8 +8023,9 @@ mod tests {
             inverse: Option<&Inverse>,
             changed: Option<bool>,
             unit_path: &[String],
+            failure: Option<&StepFailure>,
         ) -> Result<WalStep> {
-            self.inner.append_wal_step(
+            self.inner.append_wal_step_with_failure(
                 reconcile_id,
                 step_ord,
                 glyph_key,
@@ -7978,6 +8035,7 @@ mod tests {
                 inverse,
                 changed,
                 unit_path,
+                failure,
             )
         }
         fn wal_steps(&self) -> Result<Vec<WalStep>> {

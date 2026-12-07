@@ -31,14 +31,14 @@
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use scroll_format::ContentId;
 use std::path::Path;
 use std::sync::Mutex;
 
 use crate::journal::{
-    AppliedState, AttemptPhase, GlyphOp, Inverse, ReconcileAttempt, Revision, WalAction, WalStep,
-    WalStepState,
+    AppliedState, AttemptPhase, GlyphOp, Inverse, ReconcileAttempt, Revision, StepFailure,
+    WalAction, WalStep, WalStepState,
 };
 
 /// Append to the WAL, read it back, and hold the applied-state cache. Two
@@ -74,6 +74,33 @@ pub trait PlanRoom: Send + Sync {
         inverse: Option<&Inverse>,
         changed: Option<bool>,
         unit_path: &[String],
+    ) -> Result<WalStep> {
+        self.append_wal_step_with_failure(
+            reconcile_id,
+            step_ord,
+            glyph_key,
+            action,
+            state,
+            op,
+            inverse,
+            changed,
+            unit_path,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn append_wal_step_with_failure(
+        &self,
+        reconcile_id: u64,
+        step_ord: u64,
+        glyph_key: &str,
+        action: WalAction,
+        state: WalStepState,
+        op: &GlyphOp,
+        inverse: Option<&Inverse>,
+        changed: Option<bool>,
+        unit_path: &[String],
+        failure: Option<&StepFailure>,
     ) -> Result<WalStep>;
     fn wal_steps(&self) -> Result<Vec<WalStep>>;
     fn wal_steps_for(&self, reconcile_id: u64) -> Result<Vec<WalStep>>;
@@ -107,7 +134,7 @@ impl<P: PlanRoom + ?Sized> PlanRoom for std::sync::Arc<P> {
     fn attempts(&self) -> Result<Vec<ReconcileAttempt>> {
         (**self).attempts()
     }
-    fn append_wal_step(
+    fn append_wal_step_with_failure(
         &self,
         reconcile_id: u64,
         step_ord: u64,
@@ -118,8 +145,9 @@ impl<P: PlanRoom + ?Sized> PlanRoom for std::sync::Arc<P> {
         inverse: Option<&Inverse>,
         changed: Option<bool>,
         unit_path: &[String],
+        failure: Option<&StepFailure>,
     ) -> Result<WalStep> {
-        (**self).append_wal_step(
+        (**self).append_wal_step_with_failure(
             reconcile_id,
             step_ord,
             glyph_key,
@@ -129,6 +157,7 @@ impl<P: PlanRoom + ?Sized> PlanRoom for std::sync::Arc<P> {
             inverse,
             changed,
             unit_path,
+            failure,
         )
     }
     fn wal_steps(&self) -> Result<Vec<WalStep>> {
@@ -159,7 +188,7 @@ impl SqlitePlanRoom {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
-        let conn = Connection::open(path).context("open sqlite")?;
+        let mut conn = Connection::open(path).context("open sqlite")?;
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -196,6 +225,7 @@ impl SqlitePlanRoom {
                 ON wal_step(reconcile_id, step_ord, seq);
             "#,
         )?;
+        add_wal_step_failure_column(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -305,7 +335,7 @@ impl PlanRoom for SqlitePlanRoom {
             .map_err(Into::into)
     }
 
-    fn append_wal_step(
+    fn append_wal_step_with_failure(
         &self,
         reconcile_id: u64,
         step_ord: u64,
@@ -316,8 +346,14 @@ impl PlanRoom for SqlitePlanRoom {
         inverse: Option<&Inverse>,
         changed: Option<bool>,
         unit_path: &[String],
+        failure: Option<&StepFailure>,
     ) -> Result<WalStep> {
+        ensure_failure_matches_state(state, failure)?;
         let now = Utc::now();
+        let failure_token = match failure {
+            Some(f) => Some(serde_json::to_string(f)?),
+            None => None,
+        };
         let inverse_token = match inverse {
             Some(i) => Some(serde_json::to_string(i)?),
             None => None,
@@ -325,8 +361,8 @@ impl PlanRoom for SqlitePlanRoom {
         let unit_path_token = serde_json::to_string(unit_path)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO wal_step(reconcile_id, step_ord, glyph_key, action, state, op, inverse, changed, unit_path, at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            "INSERT INTO wal_step(reconcile_id, step_ord, glyph_key, action, state, op, inverse, changed, unit_path, failure, at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![
                 reconcile_id as i64,
                 step_ord as i64,
@@ -337,6 +373,7 @@ impl PlanRoom for SqlitePlanRoom {
                 inverse_token,
                 changed.map(|c| c as i64),
                 unit_path_token,
+                failure_token,
                 now.to_rfc3339(),
             ],
         )?;
@@ -351,6 +388,7 @@ impl PlanRoom for SqlitePlanRoom {
             inverse: inverse.cloned(),
             changed,
             unit_path: unit_path.to_vec(),
+            failure: failure.cloned(),
             at: now,
         })
     }
@@ -358,7 +396,7 @@ impl PlanRoom for SqlitePlanRoom {
     fn wal_steps(&self) -> Result<Vec<WalStep>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT seq, reconcile_id, step_ord, glyph_key, action, state, op, inverse, changed, unit_path, at
+            "SELECT seq, reconcile_id, step_ord, glyph_key, action, state, op, inverse, changed, unit_path, failure, at
              FROM wal_step ORDER BY seq ASC",
         )?;
         let rows = stmt.query_map([], row_to_wal_step)?;
@@ -369,13 +407,35 @@ impl PlanRoom for SqlitePlanRoom {
     fn wal_steps_for(&self, reconcile_id: u64) -> Result<Vec<WalStep>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT seq, reconcile_id, step_ord, glyph_key, action, state, op, inverse, changed, unit_path, at
+            "SELECT seq, reconcile_id, step_ord, glyph_key, action, state, op, inverse, changed, unit_path, failure, at
              FROM wal_step WHERE reconcile_id = ?1 ORDER BY seq ASC",
         )?;
         let rows = stmt.query_map(params![reconcile_id as i64], row_to_wal_step)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
+}
+
+fn ensure_failure_matches_state(state: WalStepState, failure: Option<&StepFailure>) -> Result<()> {
+    anyhow::ensure!(
+        (state == WalStepState::Failed) == failure.is_some(),
+        "a {state:?} WAL step must carry a failure exactly when it is Failed"
+    );
+    Ok(())
+}
+
+fn add_wal_step_failure_column(conn: &mut Connection) -> Result<()> {
+    let migration = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let has_failure_column: bool = migration.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('wal_step') WHERE name = 'failure')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_failure_column {
+        migration.execute_batch("ALTER TABLE wal_step ADD COLUMN failure TEXT")?;
+    }
+    migration.commit()?;
+    Ok(())
 }
 
 fn phase_token(phase: AttemptPhase) -> String {
@@ -456,9 +516,11 @@ fn row_to_wal_step(r: &rusqlite::Row) -> rusqlite::Result<WalStep> {
     // failing the whole row — `unit_path` is a reporting label, not recovery
     // state (ADR 0031 §6), so it must never make a WAL step unrecoverable.
     let unit_path: Vec<String> = serde_json::from_str(&unit_path).unwrap_or_default();
-    let at: String = r.get(10)?;
+    let failure: Option<String> = r.get(10)?;
+    let failure = failure.and_then(|s| serde_json::from_str(&s).ok());
+    let at: String = r.get(11)?;
     let at = chrono::DateTime::parse_from_rfc3339(&at)
-        .map_err(|e| conv(10, Box::new(e)))?
+        .map_err(|e| conv(11, Box::new(e)))?
         .with_timezone(&Utc);
     Ok(WalStep {
         seq: r.get::<_, i64>(0)? as u64,
@@ -471,6 +533,7 @@ fn row_to_wal_step(r: &rusqlite::Row) -> rusqlite::Result<WalStep> {
         inverse,
         changed: changed.map(|c| c != 0),
         unit_path,
+        failure,
         at,
     })
 }
@@ -567,7 +630,7 @@ impl PlanRoom for MemoryPlanRoom {
         Ok(self.inner.lock().unwrap().attempts.clone())
     }
 
-    fn append_wal_step(
+    fn append_wal_step_with_failure(
         &self,
         reconcile_id: u64,
         step_ord: u64,
@@ -578,7 +641,9 @@ impl PlanRoom for MemoryPlanRoom {
         inverse: Option<&Inverse>,
         changed: Option<bool>,
         unit_path: &[String],
+        failure: Option<&StepFailure>,
     ) -> Result<WalStep> {
+        ensure_failure_matches_state(state, failure)?;
         let mut inner = self.inner.lock().unwrap();
         let step = WalStep {
             seq: inner.wal.len() as u64 + 1,
@@ -591,6 +656,7 @@ impl PlanRoom for MemoryPlanRoom {
             inverse: inverse.cloned(),
             changed,
             unit_path: unit_path.to_vec(),
+            failure: failure.cloned(),
             at: Utc::now(),
         };
         inner.wal.push(step.clone());
@@ -617,6 +683,7 @@ impl PlanRoom for MemoryPlanRoom {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::journal::StepFailureClass;
     use scroll_format::testing::{apt, leaf};
 
     fn sample() -> AppliedState {
@@ -764,6 +831,274 @@ mod tests {
             steps[0].unit_path,
             vec!["worker".to_string(), "base".to_string()]
         );
+    }
+
+    fn failure(class: StepFailureClass, round: u32, reason: &str) -> StepFailure {
+        StepFailure {
+            class,
+            round,
+            reason: reason.to_string(),
+        }
+    }
+
+    fn append_with_failure(
+        room: &dyn PlanRoom,
+        state: WalStepState,
+        failure: Option<&StepFailure>,
+    ) -> Result<WalStep> {
+        room.append_wal_step_with_failure(
+            1,
+            0,
+            "apt:nginx",
+            WalAction::Apply,
+            state,
+            &apt_op("nginx"),
+            None,
+            None,
+            &["worker".to_string()],
+            failure,
+        )
+    }
+
+    fn failure_roundtrip(room: &dyn PlanRoom) {
+        room.open_attempt(None).unwrap();
+        let held = failure(StepFailureClass::Held, 1, "no tag matches ^1.4");
+        append_with_failure(room, WalStepState::Failed, Some(&held)).unwrap();
+        room.append_wal_step(
+            1,
+            1,
+            "apt:curl",
+            WalAction::Apply,
+            WalStepState::Done,
+            &apt_op("curl"),
+            None,
+            Some(true),
+            &[],
+        )
+        .unwrap();
+
+        let steps = room.wal_steps_for(1).unwrap();
+        assert_eq!(steps[0].failure, Some(held));
+        assert_eq!(steps[1].failure, None);
+        assert_eq!(room.wal_steps().unwrap(), steps);
+    }
+
+    #[test]
+    fn sqlite_and_memory_keep_a_failure_the_same() {
+        failure_roundtrip(&MemoryPlanRoom::new());
+        failure_roundtrip(&SqlitePlanRoom::open(Path::new(":memory:")).unwrap());
+    }
+
+    fn refuses_a_failure_that_disagrees_with_its_state(room: &dyn PlanRoom) {
+        room.open_attempt(None).unwrap();
+        let fatal = failure(StepFailureClass::Fatal, 1, "dpkg lock is corrupt");
+
+        assert!(append_with_failure(room, WalStepState::Failed, None).is_err());
+        assert!(append_with_failure(room, WalStepState::Done, Some(&fatal)).is_err());
+        assert!(room
+            .append_wal_step(
+                1,
+                0,
+                "apt:nginx",
+                WalAction::Apply,
+                WalStepState::Failed,
+                &apt_op("nginx"),
+                None,
+                None,
+                &[],
+            )
+            .is_err());
+        assert!(room.wal_steps().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_step_cannot_be_written_without_its_failure() {
+        refuses_a_failure_that_disagrees_with_its_state(&MemoryPlanRoom::new());
+        refuses_a_failure_that_disagrees_with_its_state(
+            &SqlitePlanRoom::open(Path::new(":memory:")).unwrap(),
+        );
+    }
+
+    #[test]
+    fn a_failure_survives_reopening_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("planroom.db");
+        let unreachable = failure(StepFailureClass::Held, 1, "registry unreachable");
+        {
+            let room = SqlitePlanRoom::open(&path).unwrap();
+            room.open_attempt(None).unwrap();
+            append_with_failure(&room, WalStepState::Failed, Some(&unreachable)).unwrap();
+        }
+        let reopened = SqlitePlanRoom::open(&path).unwrap();
+        assert_eq!(reopened.wal_steps().unwrap()[0].failure, Some(unreachable));
+    }
+
+    #[test]
+    fn an_older_database_gains_the_failure_column_and_its_rows_read_without_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("planroom.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE reconcile_attempt (
+                    reconcile_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at        TEXT NOT NULL,
+                    scroll_content_id TEXT,
+                    phase             TEXT NOT NULL,
+                    settled_at        TEXT
+                );
+                CREATE TABLE wal_step (
+                    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    reconcile_id INTEGER NOT NULL REFERENCES reconcile_attempt(reconcile_id),
+                    step_ord     INTEGER NOT NULL,
+                    glyph_key    TEXT NOT NULL,
+                    action       TEXT NOT NULL,
+                    state        TEXT NOT NULL,
+                    op           TEXT NOT NULL,
+                    inverse      TEXT,
+                    changed      INTEGER,
+                    unit_path    TEXT NOT NULL DEFAULT '[]',
+                    at           TEXT NOT NULL
+                );
+                "#,
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reconcile_attempt(started_at, phase) VALUES(?1, 'enacting')",
+                params![Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO wal_step(reconcile_id, step_ord, glyph_key, action, state, op, at)
+                 VALUES(1, 0, 'apt:nginx', 'apply', 'failed', ?1, ?2)",
+                params![
+                    serde_json::to_string(&apt_op("nginx")).unwrap(),
+                    Utc::now().to_rfc3339()
+                ],
+            )
+            .unwrap();
+        }
+
+        let timed_out = failure(StepFailureClass::Transient, 2, "mirror timed out");
+        let room = SqlitePlanRoom::open(&path).unwrap();
+        append_with_failure(&room, WalStepState::Failed, Some(&timed_out)).unwrap();
+        let reopened = SqlitePlanRoom::open(&path).unwrap();
+
+        let failures: Vec<Option<StepFailure>> = reopened
+            .wal_steps()
+            .unwrap()
+            .into_iter()
+            .map(|step| step.failure)
+            .collect();
+        assert_eq!(failures, vec![None, Some(timed_out)]);
+    }
+
+    #[test]
+    fn a_failure_that_does_not_decode_reads_as_none_and_the_wal_still_folds() {
+        let room = SqlitePlanRoom::open(Path::new(":memory:")).unwrap();
+        room.open_attempt(None).unwrap();
+        let op = apt_op("nginx");
+        room.append_wal_step(
+            1,
+            0,
+            "apt:nginx",
+            WalAction::Apply,
+            WalStepState::Intended,
+            &op,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        let unreadable = failure(StepFailureClass::Fatal, 1, "dpkg lock is corrupt");
+        append_with_failure(&room, WalStepState::Failed, Some(&unreadable)).unwrap();
+        room.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE wal_step SET failure = 'not json' WHERE seq = 2", [])
+            .unwrap();
+
+        let steps = room.wal_steps().unwrap();
+
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[1].state, WalStepState::Failed);
+        assert_eq!(steps[1].failure, None);
+        assert!(crate::wal::applied_outcomes(&steps).is_empty());
+        assert_eq!(room.wal_steps_for(1).unwrap(), steps);
+    }
+
+    #[test]
+    fn the_stored_failure_class_never_reads_like_a_report_class() {
+        let tokens: Vec<String> = [
+            StepFailureClass::Fatal,
+            StepFailureClass::Transient,
+            StepFailureClass::Held,
+        ]
+        .into_iter()
+        .map(|class| {
+            serde_json::to_value(class)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+
+        assert_eq!(tokens, vec!["fatal", "transient", "held"]);
+    }
+
+    fn create_database_without_the_failure_column(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE reconcile_attempt (
+                reconcile_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                started_at        TEXT NOT NULL,
+                scroll_content_id TEXT,
+                phase             TEXT NOT NULL,
+                settled_at        TEXT
+            );
+            CREATE TABLE wal_step (
+                seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+                reconcile_id INTEGER NOT NULL REFERENCES reconcile_attempt(reconcile_id),
+                step_ord     INTEGER NOT NULL,
+                glyph_key    TEXT NOT NULL,
+                action       TEXT NOT NULL,
+                state        TEXT NOT NULL,
+                op           TEXT NOT NULL,
+                inverse      TEXT,
+                changed      INTEGER,
+                unit_path    TEXT NOT NULL DEFAULT '[]',
+                at           TEXT NOT NULL
+            );
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_older_database_opened_at_the_same_time_gains_the_failure_column_once() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("planroom.db");
+            create_database_without_the_failure_column(&path);
+            let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let opens: Vec<_> = (0..8)
+                .map(|_| {
+                    let path = path.clone();
+                    let start = start.clone();
+                    std::thread::spawn(move || {
+                        start.wait();
+                        SqlitePlanRoom::open(&path).map(|_| ())
+                    })
+                })
+                .collect();
+            for open in opens {
+                open.join().unwrap().unwrap();
+            }
+        }
     }
 
     #[test]

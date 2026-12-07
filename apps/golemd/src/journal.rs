@@ -220,6 +220,21 @@ pub enum WalAction {
     Rollback,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StepFailure {
+    pub class: StepFailureClass,
+    pub round: u32,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StepFailureClass {
+    Fatal,
+    Transient,
+    Held,
+}
+
 /// The lifecycle of one WAL step (ADR 0020 §1). A step is appended `Intended`
 /// before the reconciler is called and gains a terminal row after it returns:
 ///
@@ -310,5 +325,6 @@ pub struct WalStep {
     /// it, so the bracketing invariant and `step_ord`+`action` grouping are
     /// unchanged.
     pub unit_path: Vec<String>,
+    pub failure: Option<StepFailure>,
     pub at: DateTime<Utc>,
 }
