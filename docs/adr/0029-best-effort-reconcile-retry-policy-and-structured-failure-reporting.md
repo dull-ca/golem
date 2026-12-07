@@ -15,6 +15,12 @@ the whole host scroll, and to make the report tree-shaped. 0031 makes `Scroll`
 recursive and every scroll a failure-isolation boundary; this ADR is what those
 boundaries *do* at enact time.
 
+Amended by
+[ADR 0064](0064-a-failed-wal-step-stores-its-failure.md)
+(2026-12-07): each `Failed` WAL row now stores its failure class, round, and
+reason. A report rebuilt after a daemon restart reads them. The retry decision
+still uses the in-memory class, and recovery does not read the stored one.
+
 Refines ADR 0014 (the reconcile loop and journal), ADR 0015 (reversible
 reconcilers and content-addressed versioning), and ADR 0020 (the write-ahead
 reconcile log), and works in step with ADR 0031 (recursive scroll grouping). None

@@ -17,6 +17,12 @@ ADR 0013 (fleet and golemd ship in lockstep — no dual-protocol window). None o
 0020, 0031, or 0013 is superseded. Mark ADR 0029 "Superseded in part by 0033" in
 its status.
 
+Amended by
+[ADR 0064](0064-a-failed-wal-step-stores-its-failure.md)
+(2026-12-07): each `Failed` WAL row now stores its failure class, round, and
+reason. A report rebuilt after a daemon restart reads them. The retry decision
+still uses the in-memory class, and recovery does not read the stored one.
+
 ## Context
 
 `POST /manifest` is **synchronous today** (`http.rs:66`). The axum handler
