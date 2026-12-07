@@ -7,6 +7,14 @@ Accepted 2026-08-05. Extends the manifest model (ADR 0012/0013) and bumps
 Constrained by ADR 0004 (the IR is inert, fully-evaluated data) and by
 content addressing (ADR 0012/0015), which this must not weaken.
 
+Extended by
+[ADR 0060](0060-image-versions-are-resolved-by-golemd.md)
+(2026-12-06). A `Text` gains a second kind of hole, `Resolve HostValue`, which
+golemd fills on the host with an image tag. golemd fills it before the diff, so
+the content id covers the resolved tag. That avoids the cost named below for a
+`Reference`: a new tag is a new content id. `Secret` and its `Reference` arm
+are unchanged. `format_version` goes 5 → 6.
+
 ## Context
 
 Every deployment golem describes needs values that must not sit in source
