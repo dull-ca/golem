@@ -1034,6 +1034,7 @@ dependencies = [
  "chrono",
  "clap",
  "fastrand",
+ "golemd",
  "hex",
  "nix",
  "postcard",

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+testing = ["scroll-format/testing"]
+
 [dependencies]
 hex          = { workspace = true }
 scroll-format = { workspace = true, features = ["secrets"] }
@@ -27,3 +30,4 @@ workspace-hack = { version = "0.1", path = "../../libs/workspace-hack" }
 
 [dev-dependencies]
 reqwest      = { workspace = true }
+golemd       = { path = ".", features = ["testing"] }

@@ -26,4 +26,6 @@ pub mod reconciler;
 pub mod reconcilers;
 pub mod report;
 pub mod secrets;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod wal;

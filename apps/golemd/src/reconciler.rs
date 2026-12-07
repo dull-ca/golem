@@ -443,19 +443,6 @@ mod tests {
         );
     }
 
-    struct Converging;
-    impl Reconciler for Converging {
-        fn apply(&self, _glyph: &Glyph, _cid: ContentId) -> EnactResult<Outcome> {
-            unreachable!()
-        }
-        fn reverse(&self, _outcome: &Outcome) -> EnactResult<()> {
-            Ok(())
-        }
-        fn converge_service(&self, _unit: &str, _sink: &mut CommandSink<'_>) -> EnactResult<bool> {
-            Ok(true)
-        }
-    }
-
     struct PanickingConverge;
     impl Reconciler for PanickingConverge {
         fn apply(&self, _glyph: &Glyph, _cid: ContentId) -> EnactResult<Outcome> {
@@ -467,13 +454,6 @@ mod tests {
         fn converge_service(&self, _unit: &str, _sink: &mut CommandSink<'_>) -> EnactResult<bool> {
             panic!("converge blew up")
         }
-    }
-
-    #[test]
-    fn panic_catching_forwards_converge_service_to_the_inner_one() {
-        let guarded = PanicCatching::new(Converging);
-        let mut sink = |_: crate::progress::EventLevel, _: &str| {};
-        assert!(guarded.converge_service("app", &mut sink).unwrap());
     }
 
     #[test]

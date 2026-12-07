@@ -27,6 +27,8 @@ pub mod content_id;
 pub mod fleet_key;
 pub mod manifest;
 pub mod scroll;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 pub use content_id::{ContentId, ContentIdParseError};
 #[cfg(feature = "secrets")]
