@@ -990,11 +990,26 @@ fn qualify_expr_constructors(
         Expr::Filesystem { path, entry } => {
             qualify_expr_constructors(path, scope)?;
             match entry {
-                crate::ast::EntryExpr::File { contents, mode } => {
+                crate::ast::EntryExpr::File {
+                    contents,
+                    mode,
+                    owner,
+                    group,
+                } => {
                     qualify_expr_constructors(contents, scope)?;
-                    qualify_expr_constructors(mode, scope)
+                    qualify_expr_constructors(mode, scope)?;
+                    for ownership in [owner, group].into_iter().flatten() {
+                        qualify_expr_constructors(ownership, scope)?;
+                    }
+                    Ok(())
                 }
-                crate::ast::EntryExpr::Directory { mode } => qualify_expr_constructors(mode, scope),
+                crate::ast::EntryExpr::Directory { mode, owner, group } => {
+                    qualify_expr_constructors(mode, scope)?;
+                    for ownership in [owner, group].into_iter().flatten() {
+                        qualify_expr_constructors(ownership, scope)?;
+                    }
+                    Ok(())
+                }
                 crate::ast::EntryExpr::Symlink { target } => {
                     qualify_expr_constructors(target, scope)
                 }

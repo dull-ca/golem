@@ -1426,9 +1426,20 @@ fn infer_expr_inner(inf: &mut Infer, env: &TyEnv, e: &Spanned<Expr>) -> Result<T
             let pt = infer_expr(inf, env, path)?;
             inf.unify(&pt, &con("String"), &path.1)?;
             let fields: Vec<&Spanned<Expr>> = match entry {
-                EntryExpr::File { contents, mode } => vec![contents, mode],
-                EntryExpr::Directory { mode } => vec![mode],
-                EntryExpr::Symlink { target } => vec![target],
+                EntryExpr::File {
+                    contents,
+                    mode,
+                    owner,
+                    group,
+                } => [&**contents, &**mode]
+                    .into_iter()
+                    .chain([owner, group].into_iter().flatten().map(|field| &**field))
+                    .collect(),
+                EntryExpr::Directory { mode, owner, group } => [&**mode]
+                    .into_iter()
+                    .chain([owner, group].into_iter().flatten().map(|field| &**field))
+                    .collect(),
+                EntryExpr::Symlink { target } => vec![&**target],
             };
             for field in fields {
                 let ft = infer_expr(inf, env, field)?;
