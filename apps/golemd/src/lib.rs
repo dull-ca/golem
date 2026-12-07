@@ -11,6 +11,7 @@
 //! (`wal::projected_revisions`, ADR 0020 §6).
 
 pub mod config;
+mod constant_time;
 pub mod fake_reconciler;
 pub mod file_diff;
 pub mod foreman;
@@ -24,6 +25,7 @@ pub mod planroom;
 mod poll_clock;
 pub mod progress;
 pub mod projection;
+pub mod pushes;
 pub mod reconcile;
 pub mod reconciler;
 pub mod reconcilers;

@@ -809,4 +809,16 @@ impl PlanRoom for HookedPlanRoom {
     fn pushed_version(&self, hook: &str) -> anyhow::Result<Option<String>> {
         self.inner.pushed_version(hook)
     }
+    fn recorded_push(&self, hook: &str) -> anyhow::Result<Option<crate::planroom::RecordedPush>> {
+        self.inner.recorded_push(hook)
+    }
+    fn mark_push_deployed(
+        &self,
+        hook: &str,
+        image: &str,
+        version: &str,
+        tag: &str,
+    ) -> anyhow::Result<()> {
+        self.inner.mark_push_deployed(hook, image, version, tag)
+    }
 }

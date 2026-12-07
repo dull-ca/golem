@@ -121,7 +121,9 @@ async fn main() -> Result<()> {
     let planroom = SqlitePlanRoom::open(&cli.state_dir.join("planroom.db"))?;
     let config =
         golemd::config::load(cli.config.as_deref()).with_context(|| "load golemd config")?;
-    let keyring = load_keyring(cli.secrets_key_file.or(config.secrets.key_file.clone()))?;
+    let key_file = cli.secrets_key_file.or(config.secrets.key_file.clone());
+    let keyring = load_keyring(key_file.clone())?;
+    let push_keyring = load_keyring(key_file)?;
     let (reconciler, tags): (Box<dyn Reconciler>, Box<dyn TagLister>) = match cli.reconciler {
         ReconcilerKind::Host => (
             Box::new(HostReconciler::system().with_keyring(keyring)),
@@ -142,7 +144,8 @@ async fn main() -> Result<()> {
         Foreman::new(cli.host.clone(), Box::new(planroom), reconciler)
             .with_retry_config(config.retry)
             .with_enact_config(config.enact)
-            .with_tag_lister(tags),
+            .with_tag_lister(tags)
+            .with_keyring(push_keyring),
     );
 
     tokio::spawn(poll_on_schedule(foreman.clone()));
