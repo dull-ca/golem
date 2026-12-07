@@ -26,6 +26,15 @@ reported `Divergent` even where the diff has nothing to enact. Nothing there
 enacts anything, and the verbs, paths, and blast radius this ADR governs are
 unchanged.
 
+Answered for apply by
+[ADR 0059](0059-apply-converges-a-declared-service-that-is-down.md)
+(2026-12-06), for declared units only. On apply, a `Noop` `systemdService`
+glyph whose unit is not enabled and active is converged: golem clears a
+latched failure, runs `daemon-reload`, and runs `enable --now`. The step is
+journaled as `WalAction::Converge` with `Inverse::Nothing`. The "A `Noop` still
+reaches nothing" consequence below no longer holds for a declared unit. The
+restart bracket and the notify path are unchanged.
+
 ## Context
 
 Three sites went down and stayed down while golem reported the reconcile green.
