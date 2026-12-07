@@ -121,6 +121,7 @@ fn shown_chunk(chunk: &Chunk) -> String {
             let fingerprint = blake3::hash(ciphertext).to_hex();
             format!("‹secret: sealed under {key_id} #{}›", &fingerprint[..8])
         }
+        Chunk::Resolve(value) => value.to_string(),
     }
 }
 

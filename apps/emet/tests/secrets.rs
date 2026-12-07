@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use emet::ir::{Chunk, Contents, Entry, Glyph, Scroll, Secret, Text};
 use emet::secrets::SecretOptions;
 use emet::{compile_file_all, compile_file_all_with, Compiled};
-use scroll_format::{to_bytes, Manifest};
+use scroll_format::{to_bytes, HostValue, Manifest, TagSource};
 
 const FLEET_KEY: &str = "00112233445566778899aabbccddeeff\
                          00112233445566778899aabbccddeeff\
@@ -568,7 +568,7 @@ fn a_quadlet_workload_carries_a_secret_env_var_as_a_sealed_hole() {
         .chunks()
         .filter_map(|chunk| match chunk {
             Chunk::Lit(s) => Some(s.as_str()),
-            Chunk::Hole(_) => None,
+            Chunk::Hole(_) | Chunk::Resolve(_) => None,
         })
         .collect();
     assert!(
@@ -823,4 +823,21 @@ main =
     let compiled = compile_file_all(&entry).unwrap();
 
     assert_eq!(compiled.scrolls[0].all_glyphs().len(), 1);
+}
+
+#[test]
+fn an_image_tag_hole_survives_reifying_and_resealing() {
+    let text = Text::composed(vec![
+        Chunk::Lit("Image=reg.example/app:".to_string()),
+        Chunk::Resolve(HostValue::ImageTag {
+            image: "reg.example/app".to_string(),
+            range: "^1.3".to_string(),
+            source: TagSource::Registry,
+        }),
+    ]);
+
+    let reified = emet::secrets::reify(&text).expect("a host value is not a plain string");
+
+    assert_eq!(reified.plaintext(), None);
+    assert_eq!(reified.seal().unwrap(), text);
 }

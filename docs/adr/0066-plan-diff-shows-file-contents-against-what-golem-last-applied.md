@@ -71,7 +71,8 @@ from the glyph text without the keyring. A secret reference shows as
 `‹secret: sealed under <key id> #<hash>›`. The hash is the first eight hex
 digits of the BLAKE3 hash of the ciphertext. A new secret value gives a new
 ciphertext, so the line still shows as changed. The hash tells nothing about
-the plaintext. The content id already hashes the same ciphertext.
+the plaintext. The content id already hashes the same ciphertext. A host value
+that `golemd` could not fill shows in its display form.
 
 **Large and binary contents are not diffed.** A side that holds a NUL byte is
 `binary`. A side larger than 64 KiB is `too_large`. Each carries only its

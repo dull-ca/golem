@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use scroll_format::{FleetKey, MalformedFleetKey};
 
-use crate::ir::{Chunk, Secret, Text};
+use crate::ir::{Chunk, HostValue, Secret, Text};
 
 pub const GET: &str = "Secretspec.get";
 pub const IS_SECRET: &str = "String.isSecret";
@@ -25,6 +25,7 @@ pub enum TextPiece {
     Literal(String),
     Resolved(ResolvedSecret),
     Sealed(Secret),
+    HostValue(HostValue),
 }
 
 #[derive(Clone)]
@@ -51,6 +52,7 @@ impl fmt::Debug for TextPiece {
             TextPiece::Literal(s) => f.debug_tuple("Literal").field(s).finish(),
             TextPiece::Resolved(secret) => write!(f, "{secret:?}"),
             TextPiece::Sealed(_) => f.write_str("<sealed secret>"),
+            TextPiece::HostValue(value) => write!(f, "{value}"),
         }
     }
 }
@@ -77,7 +79,7 @@ impl SecretText {
             .iter()
             .filter_map(|piece| match piece {
                 TextPiece::Resolved(secret) => Some(secret.key.clone()),
-                TextPiece::Literal(_) | TextPiece::Sealed(_) => None,
+                TextPiece::Literal(_) | TextPiece::Sealed(_) | TextPiece::HostValue(_) => None,
             })
             .collect()
     }
@@ -92,7 +94,7 @@ impl SecretText {
             match piece {
                 TextPiece::Literal(s) => out.push_str(s),
                 TextPiece::Resolved(secret) => out.push_str(&secret.plaintext),
-                TextPiece::Sealed(_) => return None,
+                TextPiece::Sealed(_) | TextPiece::HostValue(_) => return None,
             }
         }
         Some(out)
@@ -105,6 +107,7 @@ impl SecretText {
                 TextPiece::Literal(s) => Chunk::Lit(s.clone()),
                 TextPiece::Resolved(secret) => Chunk::Hole(seal(&secret.plaintext)?),
                 TextPiece::Sealed(secret) => Chunk::Hole(secret.clone()),
+                TextPiece::HostValue(value) => Chunk::Resolve(value.clone()),
             });
         }
         Ok(Text::composed(chunks))
@@ -154,6 +157,7 @@ pub fn reify(text: &Text) -> Option<SecretText> {
         .map(|chunk| match chunk {
             Chunk::Lit(s) => TextPiece::Literal(s.clone()),
             Chunk::Hole(secret) => TextPiece::Sealed(secret.clone()),
+            Chunk::Resolve(value) => TextPiece::HostValue(value.clone()),
         })
         .collect();
     match compose(pieces) {

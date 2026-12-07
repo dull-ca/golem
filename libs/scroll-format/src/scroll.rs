@@ -96,6 +96,21 @@ pub enum Text {
 pub enum Chunk {
     Lit(String),
     Hole(Secret),
+    Resolve(HostValue),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostValue {
+    ImageTag {
+        image: String,
+        range: String,
+        source: TagSource,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TagSource {
+    Registry,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,7 +134,7 @@ impl Text {
                 (chunk, _) => canonical.push(chunk),
             }
         }
-        if canonical.iter().any(|c| matches!(c, Chunk::Hole(_))) {
+        if canonical.iter().any(|c| !matches!(c, Chunk::Lit(_))) {
             Text::Composed(canonical)
         } else {
             match canonical.pop() {
@@ -138,9 +153,35 @@ impl Text {
 
     pub fn holes(&self) -> impl Iterator<Item = &Secret> {
         self.chunks().filter_map(|chunk| match chunk {
-            Chunk::Lit(_) => None,
             Chunk::Hole(secret) => Some(secret),
+            Chunk::Lit(_) | Chunk::Resolve(_) => None,
         })
+    }
+
+    pub fn host_values(&self) -> impl Iterator<Item = &HostValue> {
+        self.chunks().filter_map(|chunk| match chunk {
+            Chunk::Resolve(value) => Some(value),
+            Chunk::Lit(_) | Chunk::Hole(_) => None,
+        })
+    }
+
+    pub fn resolve<E>(
+        &self,
+        mut resolve_value: impl FnMut(&HostValue) -> Result<String, E>,
+    ) -> Result<Text, E> {
+        match self {
+            Text::Plain(_) => Ok(self.clone()),
+            Text::Composed(chunks) => {
+                let resolved = chunks
+                    .iter()
+                    .map(|chunk| match chunk {
+                        Chunk::Resolve(value) => resolve_value(value).map(Chunk::Lit),
+                        other => Ok(other.clone()),
+                    })
+                    .collect::<Result<Vec<_>, E>>()?;
+                Ok(Text::composed(resolved))
+            }
+        }
     }
 
     pub fn chunks(&self) -> std::slice::Iter<'_, Chunk> {
@@ -168,6 +209,19 @@ impl Chunk {
             Chunk::Hole(Secret::Reference { provider, key }) => {
                 format!("<secret:{provider}:{key}>")
             }
+            Chunk::Resolve(HostValue::ImageTag {
+                image,
+                range,
+                source,
+            }) => format!("<tag:{image}:{range}:{}>", source.key_fragment()),
+        }
+    }
+}
+
+impl TagSource {
+    fn key_fragment(&self) -> &'static str {
+        match self {
+            TagSource::Registry => "registry",
         }
     }
 }
@@ -191,6 +245,7 @@ impl fmt::Display for Text {
             Text::Composed(chunks) => chunks.iter().try_for_each(|chunk| match chunk {
                 Chunk::Lit(s) => f.write_str(s),
                 Chunk::Hole(secret) => write!(f, "{secret}"),
+                Chunk::Resolve(value) => write!(f, "{value}"),
             }),
         }
     }
@@ -202,6 +257,16 @@ impl fmt::Display for Secret {
             Secret::Sealed { key_id, .. } => write!(f, "<sealed secret under key {key_id}>"),
             Secret::Reference { provider, key } => {
                 write!(f, "<secret {key} from provider {provider}>")
+            }
+        }
+    }
+}
+
+impl fmt::Display for HostValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HostValue::ImageTag { image, range, .. } => {
+                write!(f, "<latest tag of {image} in {range}>")
             }
         }
     }

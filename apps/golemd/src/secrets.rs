@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use scroll_format::{Chunk, FleetKey, MalformedFleetKey, Secret, Text, UnsealError};
+use scroll_format::{Chunk, FleetKey, HostValue, MalformedFleetKey, Secret, Text, UnsealError};
 
 use crate::reconciler::{EnactError, EnactResult};
 
@@ -64,6 +64,7 @@ impl Keyring {
                     match chunk {
                         Chunk::Lit(s) => joined.push_str(s),
                         Chunk::Hole(secret) => joined.push_str(&self.open_hole(secret, glyph_key)?),
+                        Chunk::Resolve(value) => return Err(unresolved(value, glyph_key)),
                     }
                 }
                 Ok(Cow::Owned(joined))
@@ -131,6 +132,16 @@ impl Keyring {
     }
 }
 
+fn unresolved(value: &HostValue, glyph_key: &str) -> EnactError {
+    match value {
+        HostValue::ImageTag { image, range, .. } => EnactError::Fatal(format!(
+            "{glyph_key}: the image tag of `{image}` in range `{range}` reached enact \
+             unresolved, and host-side tag resolution is not implemented in this golemd — \
+             recompile the manifest with a fixed tag"
+        )),
+    }
+}
+
 fn malformed_key(path: &Path, why: MalformedFleetKey) -> KeyFileError {
     KeyFileError(format!("the fleet secret key {} {why}", path.display()))
 }
@@ -139,6 +150,7 @@ fn malformed_key(path: &Path, why: MalformedFleetKey) -> KeyFileError {
 mod tests {
     use super::*;
     use scroll_format::testing::{sealed, FLEET_KEY};
+    use scroll_format::TagSource;
 
     fn key_file(dir: &tempfile::TempDir, hex: &str) -> std::path::PathBuf {
         let path = dir.path().join("fleet.key");
@@ -322,5 +334,21 @@ mod tests {
             key: "K".into(),
         })]);
         assert!(message(Keyring::without_key().open(&text, "file:/etc/x")).contains("keyring"));
+    }
+
+    #[test]
+    fn an_unresolved_image_tag_is_refused_by_image_and_range() {
+        let text = Text::composed(vec![
+            Chunk::Lit("Image=reg.example/app:".into()),
+            Chunk::Resolve(HostValue::ImageTag {
+                image: "reg.example/app".into(),
+                range: "^1.3".into(),
+                source: TagSource::Registry,
+            }),
+        ]);
+        let msg = message(Keyring::without_key().open(&text, "file:/etc/x"));
+        assert!(msg.contains("file:/etc/x"));
+        assert!(msg.contains("reg.example/app"));
+        assert!(msg.contains("^1.3"));
     }
 }
