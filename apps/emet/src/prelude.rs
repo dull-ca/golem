@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use crate::ast::{Constraint, Row, Scheme, Type};
 use crate::eval::{apply_top, BuiltinFn, Env, EvalError, Value};
 use crate::infer::TyEnv;
+use crate::ir::{HostValue, TagSource};
 use crate::secrets::{self, SecretText, TextPiece};
 
 // Sentinel type-variable ids for the polymorphic schemes below. Chosen at the
@@ -663,11 +664,15 @@ fn string_join(mut args: Vec<Value>) -> Value {
 }
 
 fn string_is_secret(mut args: Vec<Value>) -> Value {
-    boolean(matches!(args.pop().unwrap(), Value::SecretStr(_)))
+    boolean(matches!(args.pop().unwrap(), Value::SecretStr(text) if text.holds_secret()))
 }
 
 fn secretspec_get(_: Vec<Value>) -> Value {
     unreachable!("Secretspec.get is resolved by run_builtin, never by its table entry")
+}
+
+fn registry_latest_tag(_: Vec<Value>) -> Value {
+    unreachable!("Registry.latestTag is resolved by run_builtin, never by its table entry")
 }
 
 const COMPOSES_SECRETS: [&str; 4] = ["append", "String.append", "String.concat", "String.join"];
@@ -675,6 +680,9 @@ const COMPOSES_SECRETS: [&str; 4] = ["append", "String.append", "String.concat",
 pub fn run_builtin(name: &str, args: Vec<Value>, run: BuiltinFn) -> Result<Value, EvalError> {
     if name == secrets::GET {
         return resolve_secret(args);
+    }
+    if name == secrets::LATEST_TAG {
+        return latest_tag(args);
     }
     if !args.iter().any(|a| matches!(a, Value::SecretStr(_)))
         || name == secrets::IS_SECRET
@@ -701,6 +709,34 @@ fn resolve_secret(mut args: Vec<Value>) -> Result<Value, EvalError> {
         .map_err(secret_error)
 }
 
+fn latest_tag(args: Vec<Value>) -> Result<Value, EvalError> {
+    let builtin = secrets::LATEST_TAG;
+    let image = plain_argument(builtin, "image", &args[0])?;
+    let range = plain_argument(builtin, "range", &args[1])?;
+    host_value_text(secrets::image_tag(
+        builtin,
+        image,
+        range,
+        TagSource::Registry,
+    ))
+}
+
+fn plain_argument<'a>(builtin: &str, role: &str, arg: &'a Value) -> Result<&'a str, EvalError> {
+    match arg {
+        Value::Str(s) => Ok(s),
+        Value::SecretStr(_) => Err(secret_error(format!(
+            "`{builtin}` needs a plain {role}, not a secret or a host value"
+        ))),
+        _ => unreachable!("expected String"),
+    }
+}
+
+fn host_value_text(value: Result<HostValue, String>) -> Result<Value, EvalError> {
+    value
+        .map(|value| Value::SecretStr(SecretText::of_host_value(value)))
+        .map_err(secret_error)
+}
+
 fn transform_secret(name: &str, args: Vec<Value>, run: BuiltinFn) -> Result<Value, EvalError> {
     let sources: Vec<&SecretText> = args
         .iter()
@@ -709,6 +745,13 @@ fn transform_secret(name: &str, args: Vec<Value>, run: BuiltinFn) -> Result<Valu
             _ => None,
         })
         .collect();
+    if let Some(value) = sources.iter().flat_map(|text| text.host_values()).next() {
+        return Err(secret_error(format!(
+            "`{}` cannot inspect a host value — golemd fills in {value} on the host at apply \
+             time, so text holding it may only be joined into a larger string",
+            as_written(name)
+        )));
+    }
     let mut opened = Vec::with_capacity(args.len());
     for arg in &args {
         opened.push(match arg {
@@ -1556,6 +1599,12 @@ fn builtins() -> Vec<Builtin> {
             arity: 1,
             scheme: scheme(&[], fun(string(), string())),
             run: secretspec_get,
+        },
+        Builtin {
+            name: secrets::LATEST_TAG,
+            arity: 2,
+            scheme: scheme(&[], fun(string(), fun(string(), string()))),
+            run: registry_latest_tag,
         },
         Builtin {
             name: "String.length",

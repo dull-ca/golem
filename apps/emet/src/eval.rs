@@ -847,7 +847,7 @@ fn reject_secret_at_loose_mode(
     perms: &Perms,
     span: &Span,
 ) -> Result<(), EvalError> {
-    if !matches!(contents, Text::Composed(_)) || !readable_beyond_owner(perms) {
+    if contents.holes().next().is_none() || !readable_beyond_owner(perms) {
         return Ok(());
     }
     Err(EvalError {
@@ -866,7 +866,7 @@ fn reject_secret_in_a_file_golem_does_not_own(
     line: &Text,
     span: &Span,
 ) -> Result<(), EvalError> {
-    if !matches!(line, Text::Composed(_)) {
+    if line.holes().next().is_none() {
         return Ok(());
     }
     Err(EvalError {

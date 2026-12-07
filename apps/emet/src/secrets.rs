@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 
 use scroll_format::{FleetKey, MalformedFleetKey};
 
-use crate::ir::{Chunk, HostValue, Secret, Text};
+use crate::ir::{Chunk, HostValue, Secret, TagSource, Text};
 
 pub const GET: &str = "Secretspec.get";
 pub const IS_SECRET: &str = "String.isSecret";
+pub const LATEST_TAG: &str = "Registry.latestTag";
 
 const MANIFEST_FILE: &str = "secretspec.toml";
 
@@ -63,6 +64,23 @@ pub struct SecretText(Vec<TextPiece>);
 impl SecretText {
     pub fn of_secret(secret: ResolvedSecret) -> SecretText {
         SecretText(vec![TextPiece::Resolved(secret)])
+    }
+
+    pub fn of_host_value(value: HostValue) -> SecretText {
+        SecretText(vec![TextPiece::HostValue(value)])
+    }
+
+    pub fn holds_secret(&self) -> bool {
+        self.0
+            .iter()
+            .any(|piece| matches!(piece, TextPiece::Resolved(_) | TextPiece::Sealed(_)))
+    }
+
+    pub fn host_values(&self) -> impl Iterator<Item = &HostValue> {
+        self.0.iter().filter_map(|piece| match piece {
+            TextPiece::HostValue(value) => Some(value),
+            TextPiece::Literal(_) | TextPiece::Resolved(_) | TextPiece::Sealed(_) => None,
+        })
     }
 
     pub fn derived_from(plaintext: String, sources: &[&SecretText]) -> SecretText {
@@ -120,7 +138,7 @@ pub enum Composed {
 }
 
 pub fn compose(pieces: Vec<TextPiece>) -> Composed {
-    if pieces.iter().any(carries_secret) {
+    if pieces.iter().any(is_opaque) {
         Composed::Tainted(SecretText(merge_literals(pieces)))
     } else {
         Composed::Plain(
@@ -135,7 +153,7 @@ pub fn compose(pieces: Vec<TextPiece>) -> Composed {
     }
 }
 
-fn carries_secret(piece: &TextPiece) -> bool {
+fn is_opaque(piece: &TextPiece) -> bool {
     !matches!(piece, TextPiece::Literal(_))
 }
 
@@ -164,6 +182,38 @@ pub fn reify(text: &Text) -> Option<SecretText> {
         Composed::Tainted(text) => Some(text),
         Composed::Plain(_) => None,
     }
+}
+
+pub fn image_tag(
+    builtin: &str,
+    image: &str,
+    range: &str,
+    source: TagSource,
+) -> Result<HostValue, String> {
+    if image.is_empty() {
+        return Err(format!(
+            "`{builtin}` needs an image to list the tags of, but the image is empty"
+        ));
+    }
+    if names_a_tag_or_digest(image) {
+        return Err(format!(
+            "`{builtin}` needs an image without a tag or digest, but `{image}` names one — \
+             pass the repository alone and let the range pick the tag"
+        ));
+    }
+    semver::VersionReq::parse(range).map_err(|why| {
+        format!("`{builtin}` needs a semver range, but `{range}` is not one: {why}")
+    })?;
+    Ok(HostValue::ImageTag {
+        image: image.to_string(),
+        range: range.to_string(),
+        source,
+    })
+}
+
+fn names_a_tag_or_digest(image: &str) -> bool {
+    let repository = image.rsplit_once('/').map_or(image, |(_, last)| last);
+    image.contains('@') || repository.contains(':')
 }
 
 thread_local! {
