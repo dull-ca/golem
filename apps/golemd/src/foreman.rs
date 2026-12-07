@@ -449,7 +449,9 @@ impl Foreman {
             .flat_map(|(index, (unit_path, op))| {
                 let planned_op = PlannedOp::of(unit_path, op);
                 let planned_op = match &observations {
-                    Some(observations) => planned_op.observed_as(observations.get(&op.key())),
+                    Some(observations) => planned_op
+                        .observed_as(observations.get(&op.key()))
+                        .started_if_declared_service_is_down(op),
                     None => planned_op,
                 };
                 std::iter::once(planned_op).chain(

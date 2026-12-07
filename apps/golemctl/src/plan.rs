@@ -100,6 +100,7 @@ pub enum Action {
     Replace,
     Remove,
     Noop,
+    Start,
     Restart,
 }
 
@@ -469,14 +470,22 @@ fn distinct_summary(ops: &[PlannedOp]) -> PlanSummary {
             Action::Replace => summary.replace += 1,
             Action::Remove => summary.remove += 1,
             Action::Noop => summary.noop += 1,
-            Action::Restart => {}
+            Action::Start | Action::Restart => {}
         }
     }
     summary
 }
 
-fn changes_text(summary: &PlanSummary) -> String {
-    let changes = summary.install + summary.replace + summary.remove;
+fn distinct_starts(ops: &[PlannedOp]) -> usize {
+    ops.iter()
+        .filter(|op| op.action == Action::Start)
+        .map(|op| op.glyph_key.as_str())
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+fn changes_text(summary: &PlanSummary, starts: usize) -> String {
+    let changes = summary.install + summary.replace + summary.remove + starts;
     let mut segments = Vec::new();
     segments.push(match changes {
         0 => "no changes".to_string(),
@@ -493,6 +502,9 @@ fn changes_text(summary: &PlanSummary) -> String {
     if summary.remove > 0 {
         by_action.push(format!("{} remove", summary.remove));
     }
+    if starts > 0 {
+        by_action.push(format!("{starts} start"));
+    }
     if !by_action.is_empty() {
         segments.push(by_action.join(", "));
     }
@@ -508,7 +520,7 @@ fn footer_line(text: &str, options: &RenderOptions) -> String {
 
 fn footer_block(plan: &PlanResponse, options: &RenderOptions) -> Vec<String> {
     let mut lines = vec![footer_line(
-        &changes_text(&distinct_summary(&plan.ops)),
+        &changes_text(&distinct_summary(&plan.ops), distinct_starts(&plan.ops)),
         options,
     )];
     if options.against_host {
@@ -1004,6 +1016,7 @@ fn action_style(action: Action) -> (&'static str, &'static str, &'static str) {
         Action::Replace => ("~", "replace", YELLOW),
         Action::Remove => ("-", "remove", RED),
         Action::Noop => ("·", "noop", DIM),
+        Action::Start => ("▶", "start", GREEN),
         Action::Restart => ("↻", "restart", CYAN),
     }
 }
@@ -1326,6 +1339,32 @@ mod tests {
     }
 
     #[test]
+    fn a_start_action_parses_and_renders_as_its_own_step() {
+        let action: Action = serde_json::from_str("\"start\"").unwrap();
+        let plan = PlanResponse {
+            host: "web-01".into(),
+            scroll_content_id: "3f9c1adeadbeef".into(),
+            against_revision: None,
+            ops: vec![op(&["web"], "systemd:app.service", action)],
+            reloads: vec![],
+            summary: PlanSummary {
+                install: 0,
+                replace: 0,
+                remove: 0,
+                noop: 0,
+            },
+            reality: None,
+        };
+
+        let rendered = render(&plan, &RenderOptions::default());
+
+        assert!(
+            rendered.contains("▶ start   1 systemd unit  app.service (web)"),
+            "rendered was {rendered}"
+        );
+    }
+
+    #[test]
     fn a_restart_action_parses_and_renders_under_its_unit() {
         let action: Action = serde_json::from_str("\"restart\"").unwrap();
         let plan = PlanResponse {
@@ -1354,6 +1393,32 @@ mod tests {
 
         assert!(
             rendered.contains("↻ restart 1 systemd unit  app.service (web)"),
+            "rendered was {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_plan_with_only_a_start_does_not_say_no_changes() {
+        let plan = PlanResponse {
+            host: "web-01".into(),
+            scroll_content_id: "3f9c1adeadbeef".into(),
+            against_revision: None,
+            ops: vec![op(&["web"], "systemd:app.service", Action::Start)],
+            reloads: vec![],
+            summary: PlanSummary {
+                install: 0,
+                replace: 0,
+                remove: 0,
+                noop: 0,
+            },
+            reality: None,
+        };
+
+        let rendered = render(&plan, &RenderOptions::default());
+
+        assert!(!rendered.contains("no changes"), "rendered was {rendered}");
+        assert!(
+            rendered.contains("1 change · 1 start"),
             "rendered was {rendered}"
         );
     }
