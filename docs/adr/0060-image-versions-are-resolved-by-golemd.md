@@ -188,7 +188,8 @@ accepts this skew.
   scroll is a separate decision. Answered by
   [ADR 0061](0061-a-per-service-poll-reconciles-on-a-schedule.md).
 - A CI system cannot tell golem that a release is ready. A pushed tag source,
-  `TagSource::Pushed`, is a separate decision (ADR 0062).
+  `TagSource::Pushed`, is a separate decision. Answered by
+  [ADR 0062](0062-a-webhook-pushes-an-image-version.md).
 
 ## Alternatives considered
 

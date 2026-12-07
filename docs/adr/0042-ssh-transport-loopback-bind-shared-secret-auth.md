@@ -9,6 +9,12 @@ golemctl stay credential-free and verify nothing about a caller" is
 superseded on the golemd side by exactly one check; everything else there
 stands.
 
+Refined by
+[ADR 0062](0062-a-webhook-pushes-an-image-version.md)
+(2026-12-06). One route, `POST /pushes/<hook>`, is exempt from the fleet
+bearer gate and uses the hook's own token. golemd still binds loopback. A
+separate, credential-free forwarder, `golem-hookd`, is the public surface.
+
 ## Context
 
 golemd's port is root-equivalent control of its host, and the fleet verbs
