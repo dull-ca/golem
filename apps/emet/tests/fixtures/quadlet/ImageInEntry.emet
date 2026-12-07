@@ -1,0 +1,30 @@
+module Main exposing (..)
+
+import Quadlet exposing
+  ( imageIn
+  , Restart(..)
+  , Expose(..)
+  , Workload(..)
+  , workloadGlyphs
+  )
+
+main : List Scroll
+main =
+  [ scroll
+      { name = "ranged"
+      , glyphs =
+          workloadGlyphs
+            (Workload
+              { name = "ranged"
+              , image = imageIn "ghcr.io" "dull/golem" "^1.2"
+              , env = []
+              , envFiles = []
+              , labels = []
+              , ports = []
+              , networks = []
+              , volumes = []
+              , restart = Always
+              , expose = Unexposed
+              })
+      }
+  ]
