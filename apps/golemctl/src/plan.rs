@@ -1328,27 +1328,14 @@ mod tests {
     #[test]
     fn a_restart_action_parses_and_renders_under_its_unit() {
         let action: Action = serde_json::from_str("\"restart\"").unwrap();
-        let plan = PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
-            against_revision: None,
-            ops: vec![
-                op(
-                    &["web"],
-                    "file:/etc/containers/systemd/app.container",
-                    Action::Replace,
-                ),
-                op(&["web"], "restart:app.service", action),
-            ],
-            reloads: vec![],
-            summary: PlanSummary {
-                install: 0,
-                replace: 1,
-                remove: 0,
-                noop: 0,
-            },
-            reality: None,
-        };
+        let plan = install_only(vec![
+            op(
+                &["web"],
+                "file:/etc/containers/systemd/app.container",
+                Action::Replace,
+            ),
+            op(&["web"], "restart:app.service", action),
+        ]);
 
         let rendered = render(&plan, &RenderOptions::default());
 

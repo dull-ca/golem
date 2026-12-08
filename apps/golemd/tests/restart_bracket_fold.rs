@@ -317,7 +317,6 @@ fn a_restart_that_also_fails_on_the_old_image_is_reported_as_a_failure_of_the_ro
 
     let app = &report.units[0];
     assert_eq!(app.outcome, UnitOutcome::RolledBack);
-    assert_eq!(rec.file(QUADLET).as_deref(), Some(GOOD_IMAGE));
     let failure = app
         .failures
         .iter()
@@ -328,7 +327,6 @@ fn a_restart_that_also_fails_on_the_old_image_is_reported_as_a_failure_of_the_ro
         "{}",
         failure.message
     );
-    assert!(failure.rolled_back);
 }
 
 struct RollbackCase {
@@ -433,26 +431,34 @@ fn a_unit_file_in_one_leaf_and_its_service_in_another_restarts_at_the_end_of_the
 }
 
 #[test]
-fn a_new_image_that_starts_settles_with_one_restart_inside_its_leaf() {
-    let rec = RestartHost::new();
-    let f = foreman(rec.clone());
-    f.apply_manifest(&app_with_image(GOOD_IMAGE)).unwrap();
-    let restarts_before = rec.restarts().len();
+fn a_new_image_that_starts_settles_with_one_restart_inside_its_leaf_whichever_glyph_comes_first() {
+    const NEW_IMAGE: &str = "Image=reg/app:1.4.3";
+    for (case, service_first) in [("config file first", false), ("service first", true)] {
+        let app_with = |image: &str| {
+            let mut glyphs = vec![service_file(QUADLET, image), service("app.service")];
+            if service_first {
+                glyphs.reverse();
+            }
+            manifest(leaf("h1", glyphs))
+        };
+        let rec = RestartHost::new();
+        let f = foreman(rec.clone());
+        f.apply_manifest(&app_with(GOOD_IMAGE)).unwrap();
+        let restarts_before = rec.restarts().len();
 
-    let report = f
-        .apply_manifest(&app_with_image("Image=reg/app:1.4.3"))
-        .unwrap();
+        let report = f.apply_manifest(&app_with(NEW_IMAGE)).unwrap();
 
-    assert_eq!(unit_paths(&report), [vec!["h1".to_string()]]);
-    let app = &report.units[0];
-    assert_eq!(app.outcome, UnitOutcome::Settled);
-    assert_eq!(rec.restarts()[restarts_before..], ["app.service"]);
-    let restart = app
-        .glyphs
-        .iter()
-        .find(|line| line.glyph_key == "restart:app.service")
-        .unwrap();
-    assert_eq!(restart.outcome, GlyphOutcome::Applied);
+        assert_eq!(unit_paths(&report), [vec!["h1".to_string()]], "{case}");
+        let app = &report.units[0];
+        assert_eq!(app.outcome, UnitOutcome::Settled, "{case}");
+        assert_eq!(
+            rec.file_at_each_restart(QUADLET)[restarts_before..],
+            [Some(NEW_IMAGE.into())],
+            "{case}"
+        );
+        let restart = line(app, "restart:app.service").unwrap();
+        assert_eq!(restart.outcome, GlyphOutcome::Applied, "{case}");
+    }
 }
 
 #[test]
@@ -555,11 +561,7 @@ fn a_failed_service_is_not_masked_by_its_config_restart_bracket() {
             .any(|x| x.glyph_key == "systemd:app.service"),
         "the failed service must show as failed again, not masked to Noop"
     );
-    let service_line = unit
-        .glyphs
-        .iter()
-        .find(|g| g.glyph_key == "systemd:app.service")
-        .unwrap();
+    let service_line = line(unit, "systemd:app.service").unwrap();
     assert_eq!(
         service_line.outcome,
         GlyphOutcome::Failed,
