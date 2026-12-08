@@ -6,6 +6,8 @@ Accepted 2026-12-06 (decision by controller ruling, for Dr. Dub's review).
 Amends [ADR 0020](0020-write-ahead-reconcile-log.md) §5 for one case: a unit
 that the same leaf unit declares. Amends the "restart wins" rule of
 [ADR 0036](0036-plan-verb-and-unit-notifies-reload.md) for the same case.
+Changes where the restart that
+[ADR 0060](0060-image-versions-are-resolved-by-golemd.md) depends on runs.
 Keeps the restart verbs of
 [ADR 0057](0057-clearing-a-latched-failure-before-starting-a-unit.md).
 
@@ -18,6 +20,9 @@ fails no leaf unit.
 A Quadlet file names its container image on its `Image=` line. To deploy a new
 version, an operator changes the tag. golem replaces the file, and the §5
 restart starts the new image.
+
+ADR 0060 deploys a new image tag as a `Replace` of a Quadlet file. It says
+that a failed restart rolls the file back. Under §5, it does not.
 
 The reported case: an operator mistyped the image tag. golem replaced the
 Quadlet file and reported success. The restart then failed, because the image
@@ -56,11 +61,15 @@ A unit that the leaf does not declare keeps the §5 restart after all units.
 
 - A mistyped image tag that does not start rolls the Quadlet file back to the
   old tag, and the old image runs again.
-- A unit that `enable --now` just started can restart a second time. This is
-  safe.
+- A new tag that golemd resolves from an image range (ADR 0060) and that does
+  not start rolls back to the old tag in the same way.
+- A unit that the converge (ADR 0059) or `enable --now` just started can
+  restart a second time. This is safe.
 - A report rebuilt after a daemon restart shows a rolled-back unit as
-  `Partial`, not `RolledBack`. `projection::fold_state` does not see a
-  `Reversed` row after `Done`. This gap was there before this ADR.
+  `RolledBack`, with the same failure phases as the live report. When golemd
+  decides to roll a unit back, it writes a `WalAction::Rollback` marker row.
+  The rebuilt report reads that row, so it shows the rollback also when the
+  rollback had no step to reverse.
 - Recovery still runs an interrupted `<reloads>` restart again before
   rollback. So an undeclared unit can run contents that are no longer on
   disk. This ADR does not change that.

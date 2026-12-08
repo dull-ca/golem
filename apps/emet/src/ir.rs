@@ -5,5 +5,6 @@
 //! why every field is inert concrete data, is documented there.
 
 pub use scroll_format::{
-    Chunk, Contents, Entry, Glyph, OnExhaust, Perms, Policy, Scroll, Secret, Text,
+    Chunk, Contents, Entry, Glyph, HostValue, OnExhaust, Perms, Policy, Scroll, Secret, TagSource,
+    Text,
 };

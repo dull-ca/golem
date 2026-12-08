@@ -15,6 +15,13 @@ real artifact. This version models Quadlets directly — a `.container` unit and
 the separate `.volume` unit it references — so the types mirror the files golem
 writes, not an invented middle layer.
 
+Extended by
+[ADR 0060](0060-image-versions-are-resolved-by-golemd.md)
+(2026-12-06). `Ref` gains a `Range` arm, built with `imageIn`. Its `Image=`
+line holds a host-resolved hole. golemd fills the hole with the highest
+registry tag in the semver range at apply time. So a `Range` image changes the
+wire, through the new hole. The `Tag` and `Digest` arms do not.
+
 ## Scope — stated up front, on purpose
 
 **This library is Debian + systemd + Podman-Quadlet specific, deliberately.**

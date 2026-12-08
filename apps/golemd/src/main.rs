@@ -5,7 +5,9 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
 use golemd::fake_reconciler::FakeReconciler;
 use golemd::foreman::Foreman;
+use golemd::host::SystemCommandRunner;
 use golemd::http;
+use golemd::image_tags::{NoRegistry, SkopeoTags, TagLister};
 use golemd::planroom::SqlitePlanRoom;
 use golemd::reconciler::Reconciler;
 use golemd::reconcilers::HostReconciler;
@@ -104,9 +106,15 @@ async fn main() -> Result<()> {
     let config =
         golemd::config::load(cli.config.as_deref()).with_context(|| "load golemd config")?;
     let keyring = load_keyring(cli.secrets_key_file.or(config.secrets.key_file.clone()))?;
-    let reconciler: Box<dyn Reconciler> = match cli.reconciler {
-        ReconcilerKind::Host => Box::new(HostReconciler::system().with_keyring(keyring)),
-        ReconcilerKind::Fake => Box::new(FakeReconciler::new().with_keyring(keyring)),
+    let (reconciler, tags): (Box<dyn Reconciler>, Box<dyn TagLister>) = match cli.reconciler {
+        ReconcilerKind::Host => (
+            Box::new(HostReconciler::system().with_keyring(keyring)),
+            Box::new(SkopeoTags::new(SystemCommandRunner)),
+        ),
+        ReconcilerKind::Fake => (
+            Box::new(FakeReconciler::new().with_keyring(keyring)),
+            Box::new(NoRegistry::because("no registry in fake mode")),
+        ),
     };
     // Contain a host-adapter panic at the port so it never unwinds across the
     // foreman's write lock and wedges the daemon (ADR 0033, panic-guard). Tests
@@ -117,7 +125,8 @@ async fn main() -> Result<()> {
     let foreman = Arc::new(
         Foreman::new(cli.host.clone(), Box::new(planroom), reconciler)
             .with_retry_config(config.retry)
-            .with_enact_config(config.enact),
+            .with_enact_config(config.enact)
+            .with_tag_lister(tags),
     );
 
     let required_token = load_required_token(cli.auth_token_file.or(config.auth.token_file))?;

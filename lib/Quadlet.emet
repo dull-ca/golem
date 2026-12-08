@@ -23,6 +23,7 @@ module Quadlet exposing
   , Image(..)
   , image
   , imageAt
+  , imageIn
   , imageRef
   , Proto(..)
   , Port(..)
@@ -65,6 +66,7 @@ import Nftables exposing (nftablesBase, nftablesDropIn)
 type Ref
   = Tag String
   | Digest String
+  | Range String
 
 -- A fully-qualified image: the registry to pull from, the repository name, and
 -- the `Ref` that pins it. Built by `image`, `imageAt`, or `imageRef`; it reaches
@@ -98,6 +100,11 @@ imageLine img =
       case spec.ref of
         Tag t -> "${spec.registry}/${spec.name}:${t}"
         Digest d -> "${spec.registry}/${spec.name}@${d}"
+        Range r -> "${spec.registry}/${spec.name}:" ++ Registry.latestTag "${spec.registry}/${spec.name}" r
+
+imageIn : String -> String -> String -> Image
+imageIn registry name range =
+  Image { registry = registry, name = name, ref = Range range }
 
 defaultRegistry : String
 defaultRegistry = "docker.io"

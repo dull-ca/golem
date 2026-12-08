@@ -53,6 +53,8 @@ pub enum FailClassReport {
     Fatal,
     #[serde(rename = "retries-exhausted")]
     RetriesExhausted,
+    #[serde(rename = "retryable")]
+    Retryable,
 }
 
 /// One glyph a unit could not settle. `attempts` is the rounds it ran;

@@ -5,7 +5,9 @@ use golemd::journal::{AttemptPhase, GlyphOp, Inverse, WalAction};
 use golemd::planroom::{MemoryPlanRoom, PlanRoom};
 use golemd::reconciler::inverse_of;
 use golemd::report::{GlyphAction, GlyphOutcome, UnitOutcome};
-use golemd::testing::{crashed_attempt, one_attempt_foreman_over, MemoryHost};
+use golemd::testing::{
+    crashed_attempt, failed_units, one_attempt_foreman_over, rebuilt_latest_report, MemoryHost,
+};
 use scroll_format::testing::{branch, file, leaf, manifest_bytes, service};
 use scroll_format::{OnExhaust, Policy};
 
@@ -13,6 +15,7 @@ fn foreman(host: Arc<MemoryHost>) -> Foreman {
     one_attempt_foreman_over(Arc::new(MemoryPlanRoom::new()), host)
 }
 
+const UNIT_FILE: &str = "/etc/systemd/system/app.service";
 const QUADLET: &str = "/etc/containers/systemd/app.container";
 const GOOD_IMAGE: &str = "Image=reg/app:1.4.2";
 const MISTYPED_IMAGE: &str = "Image=reg/app:1.4.2-typo";
@@ -439,4 +442,121 @@ fn a_crash_after_a_restart_intended_recovers_cleanly() {
         reversed.contains(&"systemd:app.service".to_string()),
         "the unsettled attempt's applied service is rolled back"
     );
+}
+
+type BreakHost = dyn Fn(&MemoryHost);
+
+struct RebuildCase<'a> {
+    case: &'static str,
+    before: Option<Vec<u8>>,
+    after: Vec<u8>,
+    break_host: &'a BreakHost,
+    failure_shown: (&'static str, &'static str),
+}
+
+#[test]
+fn a_rebuilt_report_shows_a_unit_rollback_like_the_live_one() {
+    let cases = [
+        RebuildCase {
+            case: "a failed install with nothing to reverse",
+            before: None,
+            after: manifest_bytes(leaf("h1", vec![service("app.service")])),
+            break_host: &|rec| rec.fail_every_apply_of("systemd:app.service"),
+            failure_shown: ("systemd:app.service", "scripted fail"),
+        },
+        RebuildCase {
+            case: "a failed restart onto the restored config",
+            before: Some(app_with_image(GOOD_IMAGE)),
+            after: app_with_image(MISTYPED_IMAGE),
+            break_host: &|rec| rec.fail_restart_of("app.service", "Image=reg/app:"),
+            failure_shown: (
+                "restart-restored:app.service",
+                "could not restart app.service onto the restored config",
+            ),
+        },
+        RebuildCase {
+            case: "a failed remove",
+            before: Some(manifest_bytes(leaf(
+                "h1",
+                vec![
+                    file(UNIT_FILE, "v1"),
+                    file("/etc/app.conf", "v1"),
+                    service("app.service"),
+                ],
+            ))),
+            after: manifest_bytes(leaf("h1", vec![file(UNIT_FILE, "v1")])),
+            break_host: &|rec| rec.fail_every_reverse_of("systemd:app.service"),
+            failure_shown: ("systemd:app.service", "scripted reverse fail"),
+        },
+    ];
+    for RebuildCase {
+        case,
+        before,
+        after,
+        break_host,
+        failure_shown: (failed_key, reason),
+    } in cases
+    {
+        let room = Arc::new(MemoryPlanRoom::new());
+        let rec = MemoryHost::new();
+        let f = one_attempt_foreman_over(room.clone(), rec.clone());
+        if let Some(before) = before {
+            f.apply_manifest(&before).unwrap();
+        }
+        break_host(&rec);
+
+        let live = f.apply_manifest(&after).unwrap();
+        let rebuilt = rebuilt_latest_report(room);
+
+        assert!(
+            live.units
+                .iter()
+                .any(|unit| unit.outcome == UnitOutcome::RolledBack),
+            "{case}"
+        );
+        let live_failures = failed_units(&live);
+        assert!(
+            live_failures
+                .iter()
+                .flat_map(|unit| &unit.failures)
+                .any(|failure| failure.glyph_key == failed_key && failure.message.contains(reason)),
+            "{case}: {live_failures:?}"
+        );
+        assert_eq!(failed_units(&rebuilt), live_failures, "{case}");
+        let live_keys: Vec<&str> = live
+            .units
+            .iter()
+            .flat_map(|unit| unit.glyphs.iter())
+            .map(|line| line.glyph_key.as_str())
+            .collect();
+        for unit in &rebuilt.units {
+            for line in &unit.glyphs {
+                assert!(
+                    live_keys.contains(&line.glyph_key.as_str()),
+                    "{case}: the rebuilt report shows {} and the live one does not",
+                    line.glyph_key
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rollback_decision_leaves_the_applied_set_as_it_was() {
+    let rec = MemoryHost::new();
+    let f = foreman(rec.clone());
+    let unit_file = |contents: &str| {
+        manifest_bytes(leaf(
+            "h1",
+            vec![file(UNIT_FILE, contents), service("app.service")],
+        ))
+    };
+    let applied = |f: &Foreman| f.applied_state().unwrap().unwrap().outcomes;
+    f.apply_manifest(&unit_file("v1")).unwrap();
+    let before = applied(&f);
+
+    rec.fail_every_apply_of(&format!("file:{UNIT_FILE}"));
+    f.apply_manifest(&unit_file("v2")).unwrap();
+
+    assert_eq!(applied(&f), before);
 }

@@ -1,5 +1,5 @@
 use emet::compile_file;
-use emet::ir::{Entry, Glyph};
+use emet::ir::{Chunk, Entry, Glyph, HostValue, TagSource, Text};
 
 fn fixtures_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/quadlet")
@@ -419,5 +419,45 @@ fn container_glyphs_alone_carry_no_firewall_rule() {
     assert!(
         firewalled.iter().any(|k| k.contains("nftables")),
         "workloadGlyphs still pairs the container with golem's rules; got: {firewalled:?}"
+    );
+}
+
+#[test]
+fn quadlet_image_in_emits_a_resolve_chunk_in_the_container_file() {
+    let c = compile_file(&fixtures_dir().join("ImageInEntry.emet"))
+        .expect("ImageInEntry.emet compiles");
+    let path = "/etc/containers/systemd/ranged.container";
+    let contents = scroll(&c, "ranged")
+        .glyphs()
+        .iter()
+        .find_map(|g| match g {
+            Glyph::Filesystem {
+                path: p,
+                entry: Entry::File { contents, .. },
+            } if p == path => Some(contents),
+            _ => None,
+        })
+        .expect("container file glyph");
+    let Text::Composed(chunks) = contents else {
+        panic!("expected composed contents, got {contents:?}");
+    };
+    let resolve = chunks
+        .iter()
+        .position(|chunk| matches!(chunk, Chunk::Resolve(_)))
+        .expect("a Resolve chunk");
+    assert_eq!(
+        chunks[resolve],
+        Chunk::Resolve(HostValue::ImageTag {
+            image: "ghcr.io/dull/golem".to_string(),
+            range: "^1.2".to_string(),
+            source: TagSource::Registry,
+        })
+    );
+    let Chunk::Lit(before) = &chunks[resolve - 1] else {
+        panic!("expected a literal before the Resolve chunk");
+    };
+    assert!(
+        before.ends_with("Image=ghcr.io/dull/golem:"),
+        "got {before:?}"
     );
 }

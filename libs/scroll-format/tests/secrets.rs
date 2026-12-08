@@ -175,7 +175,7 @@ fn a_valueless_glyph_keeps_its_v4_content_id() {
 }
 
 #[test]
-fn a_v5_manifest_decodes_and_reports_the_current_format_version() {
+fn a_secret_bearing_manifest_decodes_and_reports_the_current_format_version() {
     let manifest = Manifest::from_scrolls(
         vec![Scroll {
             name: "app".to_string(),
@@ -186,8 +186,7 @@ fn a_v5_manifest_decodes_and_reports_the_current_format_version() {
         "0.1.0",
     );
     let decoded = from_bytes(&to_bytes(&manifest)).unwrap();
-    assert_eq!(decoded.format_version, 5);
-    assert_eq!(FORMAT_VERSION, 5);
+    assert_eq!(decoded.format_version, FORMAT_VERSION);
     match from_bytes(&{
         let mut stale = manifest.clone();
         stale.format_version = 4;
@@ -195,7 +194,7 @@ fn a_v5_manifest_decodes_and_reports_the_current_format_version() {
     }) {
         Err(FromBytesError::UnsupportedFormatVersion { found, supported }) => {
             assert_eq!(found, 4);
-            assert_eq!(supported, 5);
+            assert_eq!(supported, FORMAT_VERSION);
         }
         other => panic!("expected a v4 manifest to be refused, got {other:?}"),
     }

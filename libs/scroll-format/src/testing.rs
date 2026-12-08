@@ -1,4 +1,7 @@
-use crate::{to_bytes, Contents, Entry, Glyph, Manifest, Perms, Policy, Scroll, Text};
+use crate::{
+    to_bytes, Chunk, Contents, Entry, Glyph, HostValue, Manifest, Perms, Policy, Scroll, TagSource,
+    Text,
+};
 
 pub fn service(unit: &str) -> Glyph {
     Glyph::SystemdService { unit: unit.into() }
@@ -35,6 +38,64 @@ pub fn directory(path: &str) -> Glyph {
                 ..perms()
             },
         },
+    }
+}
+
+pub const FLEET_KEY: &str = "00112233445566778899aabbccddeeff\
+                             00112233445566778899aabbccddeeff\
+                             ffeeddccbbaa99887766554433221100\
+                             ffeeddccbbaa99887766554433221100";
+
+pub const OTHER_FLEET_KEY: &str = "ffeeddccbbaa99887766554433221100\
+                                   ffeeddccbbaa99887766554433221100\
+                                   00112233445566778899aabbccddeeff\
+                                   00112233445566778899aabbccddeeff";
+
+#[cfg(feature = "secrets")]
+pub fn sealed(plaintext: &str) -> crate::Secret {
+    crate::FleetKey::from_hex(FLEET_KEY)
+        .unwrap()
+        .seal(plaintext.as_bytes())
+        .unwrap()
+}
+
+pub fn image_tag(image: &str, range: &str) -> Chunk {
+    Chunk::Resolve(HostValue::ImageTag {
+        image: image.into(),
+        range: range.into(),
+        source: TagSource::Registry,
+    })
+}
+
+pub fn image_line(image: &str, range: &str) -> Text {
+    Text::composed(vec![
+        Chunk::Lit(format!("Image={image}:")),
+        image_tag(image, range),
+    ])
+}
+
+pub fn quadlet(path: &str, image: &str, range: &str) -> Glyph {
+    file(path, image_line(image, range))
+}
+
+pub fn quadlet_path(name: &str) -> String {
+    format!("/etc/containers/systemd/{name}.container")
+}
+
+pub fn container_unit(name: &str, image: &str, range: &str) -> Scroll {
+    leaf(
+        name,
+        vec![
+            quadlet(&quadlet_path(name), image, range),
+            service(&format!("{name}.service")),
+        ],
+    )
+}
+
+pub fn pin_line(name: &str, value: Chunk) -> Glyph {
+    Glyph::LineInFile {
+        path: "/etc/golem/pins".into(),
+        line: Text::composed(vec![Chunk::Lit(format!("{name}=")), value]),
     }
 }
 

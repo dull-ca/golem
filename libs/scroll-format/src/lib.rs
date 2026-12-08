@@ -38,5 +38,6 @@ pub use manifest::{
     AddressedScroll, FromBytesError, Manifest, FORMAT_VERSION,
 };
 pub use scroll::{
-    Chunk, Contents, Entry, Glyph, LeafUnit, OnExhaust, Perms, Policy, Scroll, Secret, Text,
+    Chunk, Contents, Entry, Glyph, HostValue, LeafUnit, OnExhaust, Perms, Policy, Scroll, Secret,
+    TagSource, Text,
 };

@@ -3,7 +3,7 @@
 > **The model.** You author a fleet in **Emet**, and `emetc` runs your program
 > to completion on your own machine — every function applied, every value
 > computed — then writes the result as a binary, content-addressed **manifest**
-> (`format_version` 5) holding one **scroll** per host.
+> (`format_version` 6) holding one **scroll** per host.
 >
 > A scroll is a tree. Its leaves hold **glyphs**, one OS resource each, over
 > four kinds: `aptPackage`, `systemdService`, the filesystem glyph
@@ -68,6 +68,8 @@ will not colour a buffer on its own.
 `/tmp/golem-state/planroom.db` (SQLite, WAL); removing that directory resets the
 node. Add `--reconciler host` to enact for real (apt/systemd/file); the default
 is `--reconciler fake`.
+A host that runs a scroll with `Quadlet.imageIn` needs `skopeo` installed
+first; the same apply cannot install it.
 
 `--config golemd.toml` points at a config file with four tables. `[retry]` sets
 the fleet-wide retry pace (backoff, jitter, attempt and wall-time limits), which

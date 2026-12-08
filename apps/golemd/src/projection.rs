@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::journal::{
-    AttemptPhase, GlyphOp, ReconcileAttempt, Revision, WalAction, WalStep, WalStepState,
+    AttemptPhase, GlyphOp, ReconcileAttempt, Revision, StepFailureClass, WalAction, WalStep,
+    WalStepState,
 };
 use crate::progress::ProgressEvent;
 use crate::report::{
@@ -107,7 +108,7 @@ fn action_tag(step: &WalStep) -> &'static str {
         WalAction::Restart => "restart",
         WalAction::Reload => "reload",
         WalAction::Converge => "start",
-        WalAction::Apply | WalAction::Reverse => match step.op {
+        WalAction::Apply | WalAction::Reverse | WalAction::Rollback => match step.op {
             GlyphOp::Install { .. } => "install",
             GlyphOp::Replace { .. } => "replace",
             GlyphOp::Remove { .. } => "remove",
@@ -150,6 +151,10 @@ fn fold_state(rows: &[&WalStep]) -> (GlyphState, u32) {
                         i += 1;
                     }
                 }
+            }
+            WalStepState::Reversed => {
+                last_terminal = Some(WalStepState::Reversed);
+                i += 1;
             }
             _ => i += 1,
         }
@@ -197,7 +202,7 @@ fn group_units<'a>(attempt: &ReconcileAttempt, steps: &'a [WalStep]) -> Vec<Grou
     let mut rows_by_key: BTreeMap<(Vec<String>, String), Vec<&WalStep>> = BTreeMap::new();
     for step in steps
         .iter()
-        .filter(|s| s.reconcile_id == attempt.reconcile_id)
+        .filter(|s| s.reconcile_id == attempt.reconcile_id && s.action != WalAction::Rollback)
     {
         let unit = step.unit_path.clone();
         if !order.contains(&unit) {
@@ -247,9 +252,10 @@ pub fn project(
     for (unit, keyed) in group_units(attempt, steps) {
         let mut glyphs = Vec::new();
         for (key, rows) in &keyed {
-            let (state, rounds) = fold_state(rows);
-            let action = rows
-                .last()
+            let folded = fold_glyph(rows);
+            let (state, rounds) = (folded.state, folded.rounds);
+            let action = folded
+                .action_row
                 .map(|s| action_tag(s).to_string())
                 .unwrap_or_else(|| "install".into());
             let state = if action == "noop" && matches!(state, GlyphState::Applied) {
@@ -310,13 +316,20 @@ pub fn rebuild_report(
 ) -> ReconcileReport {
     let mut units = Vec::new();
     for (unit_path, keyed) in group_units(attempt, steps) {
+        let rollback_began = steps
+            .iter()
+            .filter(|row| row.reconcile_id == attempt.reconcile_id && row.unit_path == unit_path)
+            .filter(|row| row.action == WalAction::Rollback || row.state == WalStepState::Reversed)
+            .map(|row| row.seq)
+            .min();
         let mut glyphs = Vec::new();
         let mut failures = Vec::new();
         for (key, rows) in &keyed {
-            let (state, rounds) = fold_state(rows);
-            let action = rows
-                .last()
-                .map(|s| glyph_action(s))
+            let folded = fold_glyph(rows);
+            let (state, rounds) = (folded.state, folded.rounds);
+            let action = folded
+                .action_row
+                .map(glyph_action)
                 .unwrap_or(GlyphAction::Install);
             let (state, action) =
                 if matches!(action, GlyphAction::Noop) && matches!(state, GlyphState::Applied) {
@@ -335,43 +348,49 @@ pub fn rebuild_report(
                 // op reads as `Applied` here; `Credited` never reaches this arm.
                 GlyphState::Credited => GlyphOutcome::Credited,
             };
-            let attempts = match outcome {
-                GlyphOutcome::Failed => rounds.max(1),
-                GlyphOutcome::Unchanged => 0,
-                _ => 1,
+            let failed = match state {
+                GlyphState::Failed => Some(RebuiltFailure::from_row(
+                    folded.held.or_else(|| last_failed_row(rows)),
+                    rounds,
+                    rollback_began,
+                )),
+                _ => None,
+            };
+            let attempts = match (&failed, outcome) {
+                (Some(failed), _) => failed.attempts,
+                (None, GlyphOutcome::Unchanged) => 0,
+                (None, _) => 1,
             };
             glyphs.push(GlyphLine {
                 glyph_key: key.clone(),
                 action,
                 outcome,
                 attempts,
-                message: None,
+                message: failed.as_ref().and_then(|failed| failed.message.clone()),
             });
-            if matches!(state, GlyphState::Failed) {
+            if let Some(failed) = failed {
                 failures.push(GlyphFailure {
                     glyph_key: key.clone(),
                     unit_path: unit_path.clone(),
-                    phase: FailPhase::Enact,
-                    class: FailClassReport::RetriesExhausted,
-                    attempts: rounds.max(1),
-                    message: String::new(),
+                    phase: failed.phase,
+                    class: failed.class,
+                    attempts: failed.attempts,
+                    message: failed.message.unwrap_or_default(),
                     rolled_back: false,
                     details: None,
                 });
             }
         }
-        let any_rolled_back = glyphs
-            .iter()
-            .any(|g| matches!(g.outcome, GlyphOutcome::RolledBack));
+        let rolled_back = rollback_began.is_some();
         let outcome = if failures.is_empty() {
             UnitOutcome::Settled
-        } else if any_rolled_back {
+        } else if rolled_back {
             UnitOutcome::RolledBack
         } else {
             UnitOutcome::Partial
         };
         for f in &mut failures {
-            f.rolled_back = any_rolled_back;
+            f.rolled_back = rolled_back;
         }
         units.push(UnitReport {
             unit_path,
@@ -383,12 +402,91 @@ pub fn rebuild_report(
     ReconcileReport::roll_up(revision, units)
 }
 
+fn fail_phase(failing: &WalStep, rollback_began: Option<u64>) -> FailPhase {
+    let failed_during_rollback = rollback_began.is_some_and(|began| failing.seq > began);
+    if failed_during_rollback || matches!(failing.op, GlyphOp::Remove { .. }) {
+        FailPhase::Reverse
+    } else {
+        FailPhase::Enact
+    }
+}
+
+struct FoldedGlyph<'a> {
+    state: GlyphState,
+    rounds: u32,
+    action_row: Option<&'a WalStep>,
+    held: Option<&'a WalStep>,
+}
+
+fn fold_glyph<'a>(rows: &[&'a WalStep]) -> FoldedGlyph<'a> {
+    let held = rows.iter().rev().copied().find(|row| is_held(row));
+    let (state, rounds) = match held {
+        Some(_) => (GlyphState::Failed, 1),
+        None => fold_state(rows),
+    };
+    FoldedGlyph {
+        state,
+        rounds,
+        action_row: held.or(rows.last().copied()),
+        held,
+    }
+}
+
+fn is_held(row: &WalStep) -> bool {
+    row.failure
+        .as_ref()
+        .is_some_and(|failure| failure.class == StepFailureClass::Held)
+}
+
+fn last_failed_row<'a>(rows: &[&'a WalStep]) -> Option<&'a WalStep> {
+    rows.iter()
+        .rev()
+        .copied()
+        .find(|row| row.state == WalStepState::Failed)
+}
+
+struct RebuiltFailure {
+    phase: FailPhase,
+    class: FailClassReport,
+    attempts: u32,
+    message: Option<String>,
+}
+
+impl RebuiltFailure {
+    fn from_row(last_failed: Option<&WalStep>, rounds: u32, rollback_began: Option<u64>) -> Self {
+        let phase = last_failed.map_or(FailPhase::Enact, |row| fail_phase(row, rollback_began));
+        match last_failed.and_then(|row| row.failure.as_ref()) {
+            Some(failure) => {
+                let (class, attempts) = match failure.class {
+                    StepFailureClass::Fatal => (FailClassReport::Fatal, 1),
+                    StepFailureClass::Transient => {
+                        (FailClassReport::RetriesExhausted, failure.round)
+                    }
+                    StepFailureClass::Held => (FailClassReport::Retryable, failure.round),
+                };
+                RebuiltFailure {
+                    phase,
+                    class,
+                    attempts,
+                    message: Some(failure.reason.clone()),
+                }
+            }
+            None => RebuiltFailure {
+                phase,
+                class: FailClassReport::RetriesExhausted,
+                attempts: rounds.max(1),
+                message: None,
+            },
+        }
+    }
+}
+
 fn glyph_action(step: &WalStep) -> GlyphAction {
     match step.action {
         WalAction::Restart => GlyphAction::Restart,
         WalAction::Reload => GlyphAction::Reload,
         WalAction::Converge => GlyphAction::Start,
-        WalAction::Apply | WalAction::Reverse => match step.op {
+        WalAction::Apply | WalAction::Reverse | WalAction::Rollback => match step.op {
             GlyphOp::Install { .. } => GlyphAction::Install,
             GlyphOp::Replace { .. } => GlyphAction::Replace,
             GlyphOp::Remove { .. } => GlyphAction::Remove,
@@ -425,6 +523,7 @@ mod tests {
             inverse: None,
             changed: None,
             unit_path: unit.iter().map(|s| s.to_string()).collect(),
+            failure: None,
             at: Utc::now(),
         }
     }
@@ -492,6 +591,7 @@ mod tests {
             inverse: None,
             changed: Some(false),
             unit_path: vec!["h1".into(), "<reloads>".into()],
+            failure: None,
             at: Utc::now(),
         }
     }
@@ -557,6 +657,23 @@ mod tests {
         let report = rebuild_report(&settled, &steps, revision());
         assert_eq!(report.units[0].glyphs[0].outcome, GlyphOutcome::Failed);
         assert_eq!(report.units[0].outcome, UnitOutcome::Partial);
+    }
+
+    #[test]
+    fn a_journal_from_before_the_rollback_marker_rebuilds_a_reversed_unit_as_rolled_back() {
+        let steps = vec![
+            step(1, 0, "apt:nginx", WalStepState::Intended, &["h1"]),
+            step(2, 0, "apt:nginx", WalStepState::Done, &["h1"]),
+            step(3, 1, "apt:pg", WalStepState::Intended, &["h1"]),
+            step(4, 1, "apt:pg", WalStepState::Failed, &["h1"]),
+            step(5, 0, "apt:nginx", WalStepState::Reversed, &["h1"]),
+        ];
+
+        let report = rebuild_report(&attempt(AttemptPhase::Committed), &steps, revision());
+
+        let unit = &report.units[0];
+        assert_eq!(unit.outcome, UnitOutcome::RolledBack);
+        assert!(unit.failures[0].rolled_back);
     }
 
     #[test]

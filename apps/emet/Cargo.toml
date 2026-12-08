@@ -11,12 +11,14 @@ chumsky = "0.10"
 clap = { workspace = true }
 secretspec = { workspace = true }
 scroll-format = { workspace = true, features = ["secrets"] }
+semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../libs/workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+scroll-format = { workspace = true, features = ["testing"] }
 
 [[bin]]
 name = "emetc"

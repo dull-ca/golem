@@ -15,6 +15,7 @@ use scroll_format::{ContentId, Glyph};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
+use crate::file_diff::FileDiff;
 use crate::journal::GlyphOp;
 use crate::observe::{Observation, Unknowable};
 use crate::report::GlyphAction;
@@ -32,6 +33,24 @@ pub struct PlanReport {
     /// "asked, and it matched" (ADR 0058).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reality: Option<Reality>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub picks: Vec<PlannedPick>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<UnresolvedUnit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlannedPick {
+    pub unit_path: Vec<String>,
+    pub image: String,
+    pub range: String,
+    pub tag: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnresolvedUnit {
+    pub unit_path: Vec<String>,
+    pub reason: String,
 }
 
 /// The wire spelling of [`Observation`](crate::observe::Observation): the same
@@ -74,6 +93,8 @@ pub struct PlannedOp {
     pub observed: Option<Observed>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unobservable: Option<Unobservable>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff: Option<FileDiff>,
 }
 
 /// Which way a predicted unit gets poked, mirroring the two derivations that
@@ -147,6 +168,7 @@ impl PlannedOp {
             describe: op.glyph().describe(),
             observed: None,
             unobservable: None,
+            diff: None,
         }
     }
 
@@ -163,6 +185,7 @@ impl PlannedOp {
             describe: glyph.describe(),
             observed: None,
             unobservable: None,
+            diff: None,
         }
     }
 
@@ -172,6 +195,11 @@ impl PlannedOp {
         if self.action == GlyphAction::Noop && is_declared_service && is_down {
             self.action = GlyphAction::Start;
         }
+        self
+    }
+
+    pub fn diffed_as(mut self, diff: FileDiff) -> Self {
+        self.diff = Some(diff);
         self
     }
 
@@ -211,6 +239,16 @@ impl PlanSummary {
 }
 
 impl Reality {
+    pub fn unless_any_unit_is_unresolved(
+        mut self,
+        unresolved: &std::collections::BTreeMap<Vec<String>, String>,
+    ) -> Self {
+        if !unresolved.is_empty() {
+            self.host_already_matches = false;
+        }
+        self
+    }
+
     pub fn over(ops: &[PlannedOp]) -> Self {
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         let mut reality = Reality {
@@ -392,6 +430,8 @@ mod tests {
             ops: vec![op],
             reloads: vec![],
             reality: None,
+            picks: vec![],
+            unresolved: vec![],
         };
 
         let json = serde_json::to_string(&report).unwrap();

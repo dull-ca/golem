@@ -219,9 +219,11 @@ fn applied_cid(step: &WalStep) -> ContentId {
             new_cid, old_cid, ..
         } => match step.action {
             WalAction::Reverse => *old_cid,
-            WalAction::Apply | WalAction::Restart | WalAction::Reload | WalAction::Converge => {
-                *new_cid
-            }
+            WalAction::Apply
+            | WalAction::Restart
+            | WalAction::Reload
+            | WalAction::Converge
+            | WalAction::Rollback => *new_cid,
         },
     }
 }
@@ -260,6 +262,7 @@ mod tests {
             }),
             changed: Some(true),
             unit_path: vec![],
+            failure: None,
             at: chrono::Utc::now(),
         }
     }

@@ -44,10 +44,12 @@ Policy {
 }
 
 Text = Plain String
-     | Composed [ Lit String | Hole Secret ]
+     | Composed [ Lit String | Hole Secret | Resolve HostValue ]
 
 Secret = Sealed    { key_id : String, ciphertext : Bytes }
        | Reference { provider : String, key : String }   // reserved; refused at enact
+
+HostValue = ImageTag { image : String, range : String, source : Registry }   // golemd resolves before the diff
 ```
 
 A manifest carries the **whole fleet** — every host's scroll. Each

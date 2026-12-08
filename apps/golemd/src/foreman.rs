@@ -37,13 +37,16 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 use crate::config::{EnactConfig, OnExhaustConfig, RetryConfig};
+use crate::file_diff::{self, FileDiffs, OnHost};
+use crate::image_tags::{resolve_scroll, NoPushes, NoRegistry, Pick, TagLister};
 use crate::journal::{
-    AppliedState, AttemptPhase, GlyphOp, Inverse, Outcome, ReconcileAttempt, Revision, WalAction,
-    WalStep, WalStepState,
+    AppliedState, AttemptPhase, GlyphOp, Inverse, Outcome, ReconcileAttempt, Revision, StepFailure,
+    StepFailureClass, WalAction, WalStep, WalStepState,
 };
 use crate::observe::Observations;
 use crate::plan_report::{
-    PlanReport, PlanSummary, PlannedOp, PredictedReload, Reality, ReloadKind,
+    PlanReport, PlanSummary, PlannedOp, PlannedPick, PredictedReload, Reality, ReloadKind,
+    UnresolvedUnit,
 };
 use crate::planroom::PlanRoom;
 use crate::progress::{EventKind, EventLevel, ProgressRegistry};
@@ -120,6 +123,21 @@ pub(crate) struct UnitResult {
     pub outcome: UnitOutcome,
 }
 
+fn step_failure(e: &EnactError, round: u32) -> StepFailure {
+    StepFailure {
+        class: match e {
+            EnactError::Fatal(_) => StepFailureClass::Fatal,
+            EnactError::Retryable(_) => StepFailureClass::Transient,
+        },
+        round,
+        reason: e.reason().to_string(),
+    }
+}
+
+fn restored_restart_failure_message(unit: &str, reason: &str) -> String {
+    format!("could not restart {unit} onto the restored config: {reason}")
+}
+
 fn classify(e: EnactError) -> StepClass {
     match e {
         EnactError::Fatal(m) => StepClass::Failed(RetryClass::Fatal, m),
@@ -157,6 +175,7 @@ pub struct Foreman {
     write: RwLock<()>,
     progress: ProgressRegistry,
     reports: Mutex<std::collections::BTreeMap<u64, ReconcileReport>>,
+    tags: Box<dyn TagLister>,
 }
 
 #[derive(Debug)]
@@ -220,6 +239,7 @@ impl Foreman {
             write: RwLock::new(()),
             progress: ProgressRegistry::new(),
             reports: Mutex::new(std::collections::BTreeMap::new()),
+            tags: Box::new(NoRegistry::because("no tag lister configured")),
         };
         if let Err(e) = foreman.recover() {
             warn!(?e, "startup recovery failed");
@@ -234,6 +254,11 @@ impl Foreman {
 
     pub fn with_enact_config(mut self, cfg: EnactConfig) -> Self {
         self.enact = cfg;
+        self
+    }
+
+    pub fn with_tag_lister(mut self, tags: Box<dyn TagLister>) -> Self {
+        self.tags = tags;
         self
     }
 
@@ -378,6 +403,15 @@ impl Foreman {
         bytes: &[u8],
         scope: PlanScope,
     ) -> Result<PlanReport, ForemanError> {
+        self.plan_manifest_showing(bytes, scope, FileDiffs::Omitted)
+    }
+
+    pub fn plan_manifest_showing(
+        &self,
+        bytes: &[u8],
+        scope: PlanScope,
+        diffs: FileDiffs,
+    ) -> Result<PlanReport, ForemanError> {
         let manifest = from_bytes(bytes).map_err(|e| ForemanError::ManifestUndecodable {
             detail: e.to_string(),
         })?;
@@ -391,9 +425,11 @@ impl Foreman {
         // would never notice (finding 4 of the 2026-08-11 snapshot-recheck
         // review). `JournalOnly` takes no snapshot and no lock at all,
         // exactly as before.
-        let host_snapshot = match scope {
-            PlanScope::JournalOnly => None,
-            PlanScope::JournalAndHost => Some(self.write_activity_snapshot()?),
+        let reads_the_host = scope == PlanScope::JournalAndHost || diffs == FileDiffs::Shown;
+        let host_snapshot = if reads_the_host {
+            Some(self.write_activity_snapshot()?)
+        } else {
+            None
         };
         let against_revision =
             self.planroom
@@ -408,14 +444,13 @@ impl Foreman {
                 detail: e.to_string(),
             })?;
         let prior = applied_outcomes(&steps);
-        let units = desired.scroll.leaf_units();
+        let resolved = resolve_scroll(&desired.scroll, self.tags.as_ref(), &NoPushes);
+        let held = &resolved.failures;
+        let units = resolved.scroll.leaf_units();
         let mut placed: Vec<(Vec<String>, GlyphOp)> = Vec::new();
         let mut restarts_after: Vec<(usize, PlannedOp)> = Vec::new();
-        for unit in &units {
-            let ops: Vec<GlyphOp> = plan(&prior, &leaf_as_scroll(unit))
-                .into_iter()
-                .filter(|o| !matches!(o, GlyphOp::Remove { .. }))
-                .collect();
+        for unit in units.iter().filter(|unit| !held.contains_key(&unit.path)) {
+            let ops = unit_diff(&prior, unit);
             for restart in declared_restarts(&ops) {
                 restarts_after.push((
                     placed.len() + restart.runs_after(),
@@ -425,7 +460,7 @@ impl Foreman {
             placed.extend(ops.into_iter().map(|op| (unit.path.clone(), op)));
         }
         for group in self
-            .plan_vanished_removes(&prior, &desired.scroll, &units)
+            .plan_vanished_removes(&prior, &resolved.scroll, &units, held)
             .map_err(ForemanError::Internal)?
         {
             for op in group.ops {
@@ -436,12 +471,29 @@ impl Foreman {
         // built, no write lock touched — so this scope's response is exactly
         // what golemd returned before `--against-host` existed (ADR 0058),
         // and it never gates on a live apply either.
-        let observations = match host_snapshot {
-            None => None,
-            Some(before) => {
-                let all_ops: Vec<GlyphOp> = placed.iter().map(|(_, op)| op.clone()).collect();
-                Some(self.observe_against_host(before, &all_ops)?)
-            }
+        let hand_edit_probes: Vec<GlyphOp> = match diffs {
+            FileDiffs::Omitted => Vec::new(),
+            FileDiffs::Shown => placed
+                .iter()
+                .filter(|(_, op)| file_diff::is_diffable(op))
+                .filter_map(|(_, op)| file_diff::last_applied_file(&prior, op))
+                .map(file_diff::hand_edit_probe)
+                .collect(),
+        };
+        let (observations, live_files) = match host_snapshot {
+            None => (None, Observations::default()),
+            Some(before) => self.observe_against_host(before, || {
+                let observations = (scope == PlanScope::JournalAndHost).then(|| {
+                    let all_ops: Vec<GlyphOp> = placed.iter().map(|(_, op)| op.clone()).collect();
+                    self.reconciler.observe(&all_ops)
+                });
+                let live_files = if hand_edit_probes.is_empty() {
+                    Observations::default()
+                } else {
+                    self.reconciler.observe(&hand_edit_probes)
+                };
+                (observations, live_files)
+            })?,
         };
         let planned: Vec<PlannedOp> = placed
             .iter()
@@ -454,6 +506,15 @@ impl Foreman {
                         .started_if_declared_service_is_down(op),
                     None => planned_op,
                 };
+                let planned_op = match diffs {
+                    FileDiffs::Shown if file_diff::is_diffable(op) => {
+                        let last_applied = file_diff::last_applied_file(&prior, op);
+                        let on_host =
+                            last_applied.map(|glyph| OnHost::from(live_files.get(&glyph.key())));
+                        planned_op.diffed_as(file_diff::file_diff(last_applied, op, on_host))
+                    }
+                    _ => planned_op,
+                };
                 std::iter::once(planned_op).chain(
                     restarts_after
                         .iter()
@@ -462,15 +523,25 @@ impl Foreman {
                 )
             })
             .collect();
-        let reality = observations.as_ref().map(|_| Reality::over(&planned));
+        let reality = observations
+            .as_ref()
+            .map(|_| Reality::over(&planned).unless_any_unit_is_unresolved(held));
         Ok(PlanReport {
             host: self.host.clone(),
             scroll_content_id: desired.content_id.to_string(),
             against_revision,
             summary: PlanSummary::over(&planned),
             ops: planned,
-            reloads: predicted_reloads(&desired.scroll, &placed),
+            reloads: predicted_reloads(&resolved.scroll, &placed),
             reality,
+            picks: resolved.picks.iter().map(planned_pick).collect(),
+            unresolved: held
+                .iter()
+                .map(|(unit_path, reason)| UnresolvedUnit {
+                    unit_path: unit_path.clone(),
+                    reason: reason.clone(),
+                })
+                .collect(),
         })
     }
 
@@ -544,17 +615,17 @@ impl Foreman {
     /// only a read guard, and only for the instant it takes to read the
     /// latest attempt — so two probes' snapshots freely interleave instead
     /// of queuing behind one another.
-    fn observe_against_host(
+    fn observe_against_host<T>(
         &self,
         before: Option<(u64, AttemptPhase)>,
-        ops: &[GlyphOp],
-    ) -> Result<Observations, ForemanError> {
-        let observations = self.reconciler.observe(ops);
+        probe: impl FnOnce() -> T,
+    ) -> Result<T, ForemanError> {
+        let probed = probe();
         let after = self.write_activity_snapshot()?;
         if before != after {
             return Err(ForemanError::HostBusy(HostBusyReason::ActivityMoved));
         }
-        Ok(observations)
+        Ok(probed)
     }
 
     fn select(&self, scrolls: &[AddressedScroll]) -> SelectedScroll {
@@ -600,6 +671,7 @@ impl Foreman {
         desired: SelectedScroll,
     ) -> Result<ReconcileReport, ForemanError> {
         let _w = self.write_guard();
+        let resolved = resolve_scroll(&desired.scroll, self.tags.as_ref(), &NoPushes);
         let steps = self
             .planroom
             .wal_steps()
@@ -612,7 +684,8 @@ impl Foreman {
         // started lazily on the first unit that actually retries and shared across
         // all units, bounding the whole reconcile — not each unit (ADR 0029 §3).
         let retry_clock: Mutex<Option<Instant>> = Mutex::new(None);
-        let units = desired.scroll.leaf_units();
+        let held = &resolved.failures;
+        let units = resolved.scroll.leaf_units();
         let mut unit_reports = Vec::new();
         // NOTE: `next_ord` is an AtomicU64 so each worker reserves its unit's
         // disjoint `step_ord` block from its own thread (ADR 0034 §3);
@@ -622,10 +695,11 @@ impl Foreman {
         let unit_ops: Vec<Vec<GlyphOp>> = units
             .iter()
             .map(|unit| {
-                plan(&prior, &leaf_as_scroll(unit))
-                    .into_iter()
-                    .filter(|o| !matches!(o, GlyphOp::Remove { .. }))
-                    .collect()
+                if held.contains_key(&unit.path) {
+                    Vec::new()
+                } else {
+                    unit_diff(&prior, unit)
+                }
             })
             .collect();
         // NOTE: `enact_or_credit` reads three attempt-scoped sets, each covering a
@@ -697,6 +771,20 @@ impl Foreman {
                         break;
                     }
                     let unit = &units[idx];
+                    if let Some(reason) = held.get(&unit.path) {
+                        match self.hold_unit(
+                            reconcile_id,
+                            &next_ord,
+                            &prior,
+                            unit,
+                            reason,
+                            &converge_claimed,
+                        ) {
+                            Ok(report) => results.lock().unwrap()[idx] = Some(report),
+                            Err(e) => *enact_err.lock().unwrap() = Some(e),
+                        }
+                        continue;
+                    }
                     let effective = resolve_retry(&self.retry, &unit.policy_chain);
                     match self.enact_unit(
                         reconcile_id,
@@ -727,7 +815,7 @@ impl Foreman {
         unit_reports.extend(results.into_inner().unwrap().into_iter().flatten());
 
         for group in self
-            .plan_vanished_removes(&prior, &desired.scroll, &units)
+            .plan_vanished_removes(&prior, &resolved.scroll, &units, held)
             .map_err(ForemanError::Internal)?
         {
             let effective = resolve_retry(&self.retry, &group.policy_chain);
@@ -751,7 +839,7 @@ impl Foreman {
         }
 
         if let Some(reloads) = self
-            .propagate_config(reconcile_id, &desired.scroll)
+            .propagate_config(reconcile_id, &resolved.scroll)
             .map_err(ForemanError::Internal)?
         {
             unit_reports.push(reloads);
@@ -845,6 +933,7 @@ impl Foreman {
         prior: &[Outcome],
         desired: &'a Scroll,
         units: &[LeafUnit<'_>],
+        held: &std::collections::BTreeMap<Vec<String>, String>,
     ) -> Result<Vec<RemoveGroup<'a>>> {
         let removes: Vec<GlyphOp> = plan(prior, desired)
             .into_iter()
@@ -860,6 +949,9 @@ impl Foreman {
         let mut directories_resolved: Option<Vec<String>> = None;
         for op in removes {
             let recorded_path = recorded.get(&op.key()).cloned().unwrap_or_default();
+            if held.contains_key(&recorded_path) {
+                continue;
+            }
             let resolved =
                 surviving_prefix(&recorded_path, &nodes).unwrap_or_else(|| vec![self.host.clone()]);
             if removed_directory_path(&op).is_some() {
@@ -1077,6 +1169,12 @@ impl Foreman {
         let rolled_back = has_failures && retry.on_exhaust == OnExhaustConfig::Rollback;
         let mut restored = Vec::new();
         if rolled_back {
+            self.journal_rollback_decision(
+                reconcile_id,
+                base_ord,
+                rollback_cause(ops, &restarts, &failures),
+                unit_path,
+            )?;
             self.rollback_unit(reconcile_id, unit_path)?;
             let steps: Vec<WalStep> = self
                 .planroom
@@ -1165,7 +1263,9 @@ impl Foreman {
             &key,
             &format!("restart {unit}"),
         );
-        let class = match self.journaled_restart(reconcile_id, ord, &key, unit, unit_path)? {
+        let class = match self.journaled_restart(reconcile_id, ord, &key, unit, unit_path, |e| {
+            step_failure(e, round)
+        })? {
             Ok(()) => StepClass::Ok,
             Err(e) => {
                 let class = classify(e);
@@ -1184,6 +1284,7 @@ impl Foreman {
         key: &str,
         unit: &str,
         unit_path: &[String],
+        failure_of: impl Fn(&EnactError) -> StepFailure,
     ) -> Result<crate::reconciler::EnactResult<()>> {
         let op = restart_op(unit);
         self.planroom.append_wal_step(
@@ -1202,7 +1303,7 @@ impl Foreman {
             Ok(()) => WalStepState::Done,
             Err(_) => WalStepState::Failed,
         };
-        self.planroom.append_wal_step(
+        self.planroom.append_wal_step_with_failure(
             reconcile_id,
             ord,
             key,
@@ -1212,6 +1313,7 @@ impl Foreman {
             Some(&Inverse::Nothing),
             Some(false),
             unit_path,
+            restarted.as_ref().err().map(failure_of).as_ref(),
         )?;
         Ok(restarted)
     }
@@ -1225,8 +1327,18 @@ impl Foreman {
         let mut restored = Vec::new();
         for (n, (unit_path, unit)) in restarts_onto_restored_config(steps).into_iter().enumerate() {
             let key = restored_restart_key(&unit);
-            let restarted =
-                self.journaled_restart(reconcile_id, ord_of(n, &unit), &key, &unit, &unit_path)?;
+            let restarted = self.journaled_restart(
+                reconcile_id,
+                ord_of(n, &unit),
+                &key,
+                &unit,
+                &unit_path,
+                |e| StepFailure {
+                    class: StepFailureClass::Fatal,
+                    round: 1,
+                    reason: restored_restart_failure_message(&unit, e.reason()),
+                },
+            )?;
             let failure = match restarted {
                 Ok(()) => {
                     info!(unit = %unit, "restart onto restored config");
@@ -1240,8 +1352,7 @@ impl Foreman {
                     None
                 }
                 Err(EnactError::Fatal(reason)) | Err(EnactError::Retryable(reason)) => {
-                    let message =
-                        format!("could not restart {unit} onto the restored config: {reason}");
+                    let message = restored_restart_failure_message(&unit, &reason);
                     error!(unit = %unit, reason = %reason, "restart onto restored config failed");
                     self.progress.record(
                         reconcile_id,
@@ -1594,7 +1705,7 @@ impl Foreman {
                 Ok(StepClass::Ok)
             }
             Err(e) => {
-                self.planroom.append_wal_step(
+                self.planroom.append_wal_step_with_failure(
                     reconcile_id,
                     ord,
                     &op.key(),
@@ -1604,6 +1715,7 @@ impl Foreman {
                     None,
                     None,
                     unit_path,
+                    Some(&step_failure(&e, round)),
                 )?;
                 let class = classify(e);
                 log_step_failure(&op.key(), round, &class);
@@ -1650,6 +1762,7 @@ impl Foreman {
             None,
             unit_path,
         )?;
+        let failure = converged.as_ref().err().map(|e| step_failure(e, round));
         let (state, class) = match converged {
             Ok(_) => {
                 info!(key = %op.key(), "start");
@@ -1669,7 +1782,7 @@ impl Foreman {
                 (WalStepState::Failed, class)
             }
         };
-        self.planroom.append_wal_step(
+        self.planroom.append_wal_step_with_failure(
             reconcile_id,
             ord,
             &key,
@@ -1679,6 +1792,7 @@ impl Foreman {
             Some(&Inverse::Nothing),
             Some(false),
             unit_path,
+            failure.as_ref(),
         )?;
         Ok(class)
     }
@@ -1724,7 +1838,7 @@ impl Foreman {
                 Ok(StepClass::Ok)
             }
             Err(e) => {
-                self.planroom.append_wal_step(
+                self.planroom.append_wal_step_with_failure(
                     reconcile_id,
                     ord,
                     &op.key(),
@@ -1734,6 +1848,7 @@ impl Foreman {
                     None,
                     None,
                     unit_path,
+                    Some(&step_failure(&e, round)),
                 )?;
                 let class = classify(e);
                 log_step_failure(&op.key(), round, &class);
@@ -1748,6 +1863,90 @@ impl Foreman {
     // poll's event ring, mapping the retry class to a level a client renders: a
     // retryable failure is a `warn` (another round follows), a fatal one an
     // `error` (ADR 0033 §2).
+    fn hold_unit(
+        &self,
+        reconcile_id: u64,
+        next_ord: &AtomicU64,
+        prior: &[Outcome],
+        unit: &LeafUnit<'_>,
+        reason: &str,
+        converge_claimed: &Mutex<std::collections::HashSet<String>>,
+    ) -> Result<UnitReport> {
+        let ops = unit_diff(prior, unit);
+        let base_ord = next_ord.fetch_add(ops.len() as u64, Ordering::SeqCst);
+        for (offset, op) in ops.iter().enumerate() {
+            let key = op.key();
+            let held = StepFailure {
+                class: StepFailureClass::Held,
+                round: 1,
+                reason: reason.to_string(),
+            };
+            for (state, failure) in [
+                (WalStepState::Intended, None),
+                (WalStepState::Failed, Some(&held)),
+            ] {
+                self.planroom.append_wal_step_with_failure(
+                    reconcile_id,
+                    base_ord + offset as u64,
+                    &key,
+                    WalAction::Apply,
+                    state,
+                    op,
+                    None,
+                    None,
+                    &unit.path,
+                    failure,
+                )?;
+            }
+            warn!(glyph_key = %key, reason = %reason, "unit held; image tag unresolved");
+            self.progress
+                .record(reconcile_id, EventLevel::Warn, &unit.path, &key, reason);
+            if let GlyphOp::Noop {
+                glyph: Glyph::SystemdService { unit: service },
+                ..
+            } = op
+            {
+                if converge_claimed.lock().unwrap().insert(service.clone()) {
+                    self.enact_converge(
+                        reconcile_id,
+                        base_ord + offset as u64,
+                        op,
+                        service,
+                        &unit.path,
+                        1,
+                    )?;
+                }
+            }
+        }
+        Ok(UnitReport {
+            unit_path: unit.path.clone(),
+            outcome: UnitOutcome::Partial,
+            glyphs: ops
+                .iter()
+                .map(|op| GlyphLine {
+                    glyph_key: op.key(),
+                    action: glyph_action_of(op),
+                    outcome: GlyphOutcome::Failed,
+                    attempts: 1,
+                    message: Some(reason.to_string()),
+                })
+                .collect(),
+            failures: ops
+                .iter()
+                .map(|op| GlyphFailure {
+                    glyph_key: op.key(),
+                    unit_path: unit.path.clone(),
+                    phase: FailPhase::Enact,
+                    class: FailClassReport::Retryable,
+                    attempts: 1,
+                    message: reason.to_string(),
+                    rolled_back: false,
+                    details: None,
+                })
+                .collect(),
+        })
+    }
+
     fn record_failure(
         &self,
         reconcile_id: u64,
@@ -1928,7 +2127,7 @@ impl Foreman {
                 Ok(()) => WalStepState::Done,
                 Err(_) => WalStepState::Failed,
             };
-            self.planroom.append_wal_step(
+            self.planroom.append_wal_step_with_failure(
                 reconcile_id,
                 step_ord,
                 &key,
@@ -1938,6 +2137,14 @@ impl Foreman {
                 Some(&Inverse::Nothing),
                 Some(false),
                 &unit_path,
+                reason
+                    .as_ref()
+                    .map(|reason| StepFailure {
+                        class: StepFailureClass::Fatal,
+                        round: 1,
+                        reason: reason.clone(),
+                    })
+                    .as_ref(),
             )?;
             lines.push(GlyphLine {
                 glyph_key: key.clone(),
@@ -2062,8 +2269,8 @@ impl Foreman {
         let undone = match target.action {
             WalAction::Apply => self.reconciler.reverse(&outcome),
             WalAction::Reverse => self.reconciler.apply(target.op.glyph(), cid).map(|_| ()),
-            WalAction::Restart | WalAction::Reload | WalAction::Converge => {
-                unreachable!("a Restart, Reload, or Converge step is never reversible")
+            WalAction::Restart | WalAction::Reload | WalAction::Converge | WalAction::Rollback => {
+                unreachable!("a Restart, Reload, Converge, or Rollback step is never reversible")
             }
         };
         if let Err(e) = undone {
@@ -2079,6 +2286,27 @@ impl Foreman {
             target.inverse.as_ref(),
             target.changed,
             &target.unit_path,
+        )?;
+        Ok(())
+    }
+
+    fn journal_rollback_decision(
+        &self,
+        reconcile_id: u64,
+        ord: u64,
+        cause: GlyphOp,
+        unit_path: &[String],
+    ) -> Result<()> {
+        self.planroom.append_wal_step(
+            reconcile_id,
+            ord,
+            &rollback_key(unit_path),
+            WalAction::Rollback,
+            WalStepState::Done,
+            &cause,
+            Some(&Inverse::Nothing),
+            Some(false),
+            unit_path,
         )?;
         Ok(())
     }
@@ -2188,6 +2416,7 @@ impl Foreman {
                     }
                     _ => Ok(None),
                 },
+                WalAction::Rollback => Ok(None),
                 WalAction::Converge => match step.op.glyph() {
                     Glyph::SystemdService { unit } => {
                         let mut discard = |_: EventLevel, _: &str| {};
@@ -2208,9 +2437,10 @@ impl Foreman {
                         WalAction::Reverse => {
                             (step.inverse.clone().unwrap_or(Inverse::Nothing), true)
                         }
-                        WalAction::Restart | WalAction::Reload | WalAction::Converge => {
-                            (Inverse::Nothing, false)
-                        }
+                        WalAction::Restart
+                        | WalAction::Reload
+                        | WalAction::Converge
+                        | WalAction::Rollback => (Inverse::Nothing, false),
                     };
                     self.planroom.append_wal_step(
                         attempt.reconcile_id,
@@ -2224,8 +2454,8 @@ impl Foreman {
                         &step.unit_path,
                     )?;
                 }
-                Err(_) => {
-                    self.planroom.append_wal_step(
+                Err(e) => {
+                    self.planroom.append_wal_step_with_failure(
                         attempt.reconcile_id,
                         step.step_ord,
                         &step.glyph_key,
@@ -2235,6 +2465,7 @@ impl Foreman {
                         None,
                         None,
                         &step.unit_path,
+                        Some(&step_failure(&e, 1)),
                     )?;
                 }
             }
@@ -2526,6 +2757,22 @@ fn shared_owners(
                 .collect()
         })
         .collect()
+}
+
+fn unit_diff(prior: &[Outcome], unit: &LeafUnit<'_>) -> Vec<GlyphOp> {
+    plan(prior, &leaf_as_scroll(unit))
+        .into_iter()
+        .filter(|o| !matches!(o, GlyphOp::Remove { .. }))
+        .collect()
+}
+
+fn planned_pick(pick: &Pick) -> PlannedPick {
+    PlannedPick {
+        unit_path: pick.unit_path.clone(),
+        image: pick.image.clone(),
+        range: pick.range.clone(),
+        tag: pick.tag.clone(),
+    }
 }
 
 fn enacted_cid_of(op: &GlyphOp) -> ContentId {
@@ -2889,9 +3136,11 @@ fn applied_cid_of(op: &GlyphOp, action: WalAction) -> ContentId {
             new_cid, old_cid, ..
         } => match action {
             WalAction::Reverse => *old_cid,
-            WalAction::Apply | WalAction::Restart | WalAction::Reload | WalAction::Converge => {
-                *new_cid
-            }
+            WalAction::Apply
+            | WalAction::Restart
+            | WalAction::Reload
+            | WalAction::Converge
+            | WalAction::Rollback => *new_cid,
         },
     }
 }
@@ -3159,6 +3408,28 @@ fn restored_restart_key(unit: &str) -> String {
     format!("restart-restored:{unit}")
 }
 
+fn rollback_key(unit_path: &[String]) -> String {
+    format!("rollback:{}", unit_path.join("/"))
+}
+
+fn rollback_cause(
+    ops: &[GlyphOp],
+    restarts: &[DeclaredRestart],
+    failures: &[UnitFailure],
+) -> GlyphOp {
+    let first = &failures[0].glyph_key;
+    ops.iter()
+        .find(|op| &op.key() == first)
+        .cloned()
+        .or_else(|| {
+            restarts
+                .iter()
+                .find(|restart| &restart_key(&restart.unit) == first)
+                .map(|restart| restart_op(&restart.unit))
+        })
+        .expect("a unit failure names one of the unit's ops or declared restarts")
+}
+
 pub(crate) fn restart_key(unit: &str) -> String {
     format!("restart:{unit}")
 }
@@ -3416,6 +3687,7 @@ mod tests {
     use crate::reconciler::EnactResult;
     use crate::report::{FailClassReport, TopOutcome, UnitOutcome};
     use crate::secrets::Keyring;
+    use crate::testing::{HookedPlanRoom, Tripwire};
     use scroll_format::testing::{apt, branch, directory, file, leaf, manifest_of};
     use scroll_format::{Glyph, Manifest, OnExhaust, Policy};
     use std::collections::BTreeMap;
@@ -5426,108 +5698,34 @@ mod tests {
         );
     }
 
-    struct GatedPlanRoom {
-        inner: MemoryPlanRoom,
+    fn room_gated_after_writing(
         gate_on: (&'static str, &'static str, WalStepState),
-        armed: std::sync::atomic::AtomicBool,
-        parked: Arc<std::sync::atomic::AtomicBool>,
-        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-    }
-    impl GatedPlanRoom {
-        fn new(
-            gate_on: (&'static str, &'static str, WalStepState),
-        ) -> (
-            Self,
-            Arc<std::sync::atomic::AtomicBool>,
-            std::sync::mpsc::Sender<()>,
-        ) {
-            let parked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let (tx, rx) = std::sync::mpsc::channel();
-            let gated = Self {
-                inner: MemoryPlanRoom::new(),
-                gate_on,
-                armed: std::sync::atomic::AtomicBool::new(true),
-                parked: parked.clone(),
-                release: Mutex::new(Some(rx)),
-            };
-            (gated, parked, tx)
-        }
-    }
-    impl PlanRoom for GatedPlanRoom {
-        fn applied_state(&self) -> Result<Option<AppliedState>> {
-            self.inner.applied_state()
-        }
-        fn put_applied_state(&self, state: &AppliedState) -> Result<()> {
-            self.inner.put_applied_state(state)
-        }
-        fn revisions(&self) -> Result<Vec<Revision>> {
-            self.inner.revisions()
-        }
-        fn revision(&self, id: u64) -> Result<Option<Revision>> {
-            self.inner.revision(id)
-        }
-        fn latest_revision_id(&self) -> Result<Option<u64>> {
-            self.inner.latest_revision_id()
-        }
-        fn open_attempt(&self, scroll_content_id: Option<ContentId>) -> Result<ReconcileAttempt> {
-            self.inner.open_attempt(scroll_content_id)
-        }
-        fn set_attempt_phase(&self, reconcile_id: u64, phase: AttemptPhase) -> Result<()> {
-            self.inner.set_attempt_phase(reconcile_id, phase)
-        }
-        fn latest_attempt(&self) -> Result<Option<ReconcileAttempt>> {
-            self.inner.latest_attempt()
-        }
-        fn attempts(&self) -> Result<Vec<ReconcileAttempt>> {
-            self.inner.attempts()
-        }
-        #[allow(clippy::too_many_arguments)]
-        fn append_wal_step(
-            &self,
-            reconcile_id: u64,
-            step_ord: u64,
-            glyph_key: &str,
-            action: WalAction,
-            state: WalStepState,
-            op: &GlyphOp,
-            inverse: Option<&Inverse>,
-            changed: Option<bool>,
-            unit_path: &[String],
-        ) -> Result<WalStep> {
-            let step = self.inner.append_wal_step(
-                reconcile_id,
-                step_ord,
-                glyph_key,
-                action,
-                state,
-                op,
-                inverse,
-                changed,
-                unit_path,
-            )?;
-            let unit = unit_path.last().map(String::as_str).unwrap_or("");
-            if self.gate_on == (unit, glyph_key, state)
-                && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
-            {
-                self.parked.store(true, std::sync::atomic::Ordering::SeqCst);
-                if let Some(rx) = self.release.lock().unwrap().take() {
+    ) -> (
+        HookedPlanRoom,
+        Arc<std::sync::atomic::AtomicBool>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let parked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let release = Mutex::new(Some(rx));
+        let gate = Tripwire::armed();
+        let parks = parked.clone();
+        let room = HookedPlanRoom::new().after_wal_append(move |step| {
+            let unit = step.unit_path.last().map(String::as_str).unwrap_or("");
+            if gate_on == (unit, step.glyph_key.as_str(), step.state) && gate.trip() {
+                parks.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(rx) = release.lock().unwrap().take() {
                     let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
                 }
             }
-            Ok(step)
-        }
-        fn wal_steps(&self) -> Result<Vec<WalStep>> {
-            self.inner.wal_steps()
-        }
-        fn wal_steps_for(&self, reconcile_id: u64) -> Result<Vec<WalStep>> {
-            self.inner.wal_steps_for(reconcile_id)
-        }
+        });
+        (room, parked, tx)
     }
 
     #[test]
     fn a_poll_between_the_credited_wal_write_and_the_credit_fact_still_reads_credited() {
         let (planroom, parked, release) =
-            GatedPlanRoom::new(("second", "apt:podman", WalStepState::Done));
+            room_gated_after_writing(("second", "apt:podman", WalStepState::Done));
         let reconciler = Arc::new(ScriptedReconciler::new().ok_default());
         let foreman = Arc::new(
             Foreman::new("host".into(), Box::new(planroom), Box::new(reconciler))
@@ -7402,112 +7600,38 @@ mod tests {
     /// `latest_attempt` call before a test ever gets a handle back, so
     /// arming happens explicitly, after construction, rather than the gate
     /// firing on the literal first call.
-    struct GatedLatestAttempt {
-        inner: MemoryPlanRoom,
-        armed: std::sync::atomic::AtomicBool,
-        entered: std::sync::mpsc::Sender<()>,
-        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-    }
-    impl GatedLatestAttempt {
-        fn new() -> (
-            Self,
-            std::sync::mpsc::Receiver<()>,
-            std::sync::mpsc::Sender<()>,
-        ) {
-            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel();
-            (
-                Self {
-                    inner: MemoryPlanRoom::new(),
-                    armed: std::sync::atomic::AtomicBool::new(false),
-                    entered: entered_tx,
-                    release: Mutex::new(Some(release_rx)),
-                },
-                entered_rx,
-                release_tx,
-            )
-        }
-        fn arm(&self) {
-            self.armed.store(true, Ordering::SeqCst);
-        }
-    }
-    impl PlanRoom for GatedLatestAttempt {
-        fn applied_state(&self) -> Result<Option<AppliedState>> {
-            self.inner.applied_state()
-        }
-        fn put_applied_state(&self, state: &AppliedState) -> Result<()> {
-            self.inner.put_applied_state(state)
-        }
-        fn revisions(&self) -> Result<Vec<Revision>> {
-            self.inner.revisions()
-        }
-        fn revision(&self, id: u64) -> Result<Option<Revision>> {
-            self.inner.revision(id)
-        }
-        fn latest_revision_id(&self) -> Result<Option<u64>> {
-            self.inner.latest_revision_id()
-        }
-        fn open_attempt(&self, scroll_content_id: Option<ContentId>) -> Result<ReconcileAttempt> {
-            self.inner.open_attempt(scroll_content_id)
-        }
-        fn set_attempt_phase(&self, reconcile_id: u64, phase: AttemptPhase) -> Result<()> {
-            self.inner.set_attempt_phase(reconcile_id, phase)
-        }
-        fn latest_attempt(&self) -> Result<Option<ReconcileAttempt>> {
-            if self.armed.swap(false, Ordering::SeqCst) {
-                let _ = self.entered.send(());
-                if let Some(release_rx) = self.release.lock().unwrap().take() {
+    fn room_gated_on_latest_attempt() -> (
+        HookedPlanRoom,
+        Tripwire,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered = Mutex::new(entered_tx);
+        let release = Mutex::new(Some(release_rx));
+        let gate = Tripwire::disarmed();
+        let trips = gate.clone();
+        let room = HookedPlanRoom::new().before_latest_attempt(move |_| {
+            if trips.trip() {
+                let _ = entered.lock().unwrap().send(());
+                if let Some(release_rx) = release.lock().unwrap().take() {
                     let _ = release_rx.recv();
                 }
             }
-            self.inner.latest_attempt()
-        }
-        fn attempts(&self) -> Result<Vec<ReconcileAttempt>> {
-            self.inner.attempts()
-        }
-        #[allow(clippy::too_many_arguments)]
-        fn append_wal_step(
-            &self,
-            reconcile_id: u64,
-            step_ord: u64,
-            glyph_key: &str,
-            action: WalAction,
-            state: WalStepState,
-            op: &GlyphOp,
-            inverse: Option<&Inverse>,
-            changed: Option<bool>,
-            unit_path: &[String],
-        ) -> Result<WalStep> {
-            self.inner.append_wal_step(
-                reconcile_id,
-                step_ord,
-                glyph_key,
-                action,
-                state,
-                op,
-                inverse,
-                changed,
-                unit_path,
-            )
-        }
-        fn wal_steps(&self) -> Result<Vec<WalStep>> {
-            self.inner.wal_steps()
-        }
-        fn wal_steps_for(&self, reconcile_id: u64) -> Result<Vec<WalStep>> {
-            self.inner.wal_steps_for(reconcile_id)
-        }
+        });
+        (room, gate, entered_rx, release_tx)
     }
 
     #[test]
     fn two_concurrent_snapshots_do_not_exclude_each_other() {
-        let (planroom, entered_rx, release_tx) = GatedLatestAttempt::new();
-        let planroom = Arc::new(planroom);
+        let (planroom, gate, entered_rx, release_tx) = room_gated_on_latest_attempt();
         let foreman = Arc::new(Foreman::new(
             "host".into(),
-            Box::new(planroom.clone()),
+            Box::new(planroom),
             Box::new(FakeReconciler::new()),
         ));
-        planroom.arm();
+        gate.arm();
 
         let f = foreman.clone();
         let first = std::thread::spawn(move || f.write_activity_snapshot());
@@ -7568,100 +7692,30 @@ mod tests {
     /// the first time the WAL is read after it is armed. It reproduces a reconcile
     /// settling underneath a plan, in the one window `plan_manifest`'s
     /// unsynchronised reads leave open.
-    struct CommitsARevisionOnWalRead {
-        inner: MemoryPlanRoom,
-        armed: Mutex<bool>,
-    }
-    impl CommitsARevisionOnWalRead {
-        fn new() -> Self {
-            Self {
-                inner: MemoryPlanRoom::new(),
-                armed: Mutex::new(false),
+    fn room_committing_a_revision_on_wal_read() -> (HookedPlanRoom, Tripwire) {
+        let gate = Tripwire::disarmed();
+        let trips = gate.clone();
+        let room = HookedPlanRoom::new().before_wal_steps(move |inner| {
+            if trips.trip() {
+                commit_an_empty_attempt(inner);
             }
-        }
-        fn arm(&self) {
-            *self.armed.lock().unwrap() = true;
-        }
-    }
-    impl PlanRoom for CommitsARevisionOnWalRead {
-        fn wal_steps(&self) -> Result<Vec<WalStep>> {
-            let fire = std::mem::replace(&mut *self.armed.lock().unwrap(), false);
-            if fire {
-                let attempt = self.inner.open_attempt(None)?;
-                self.inner
-                    .set_attempt_phase(attempt.reconcile_id, AttemptPhase::Committed)?;
-            }
-            self.inner.wal_steps()
-        }
-        fn applied_state(&self) -> Result<Option<AppliedState>> {
-            self.inner.applied_state()
-        }
-        fn put_applied_state(&self, state: &AppliedState) -> Result<()> {
-            self.inner.put_applied_state(state)
-        }
-        fn revisions(&self) -> Result<Vec<Revision>> {
-            self.inner.revisions()
-        }
-        fn revision(&self, id: u64) -> Result<Option<Revision>> {
-            self.inner.revision(id)
-        }
-        fn latest_revision_id(&self) -> Result<Option<u64>> {
-            self.inner.latest_revision_id()
-        }
-        fn open_attempt(&self, scroll_content_id: Option<ContentId>) -> Result<ReconcileAttempt> {
-            self.inner.open_attempt(scroll_content_id)
-        }
-        fn set_attempt_phase(&self, reconcile_id: u64, phase: AttemptPhase) -> Result<()> {
-            self.inner.set_attempt_phase(reconcile_id, phase)
-        }
-        fn latest_attempt(&self) -> Result<Option<ReconcileAttempt>> {
-            self.inner.latest_attempt()
-        }
-        fn attempts(&self) -> Result<Vec<ReconcileAttempt>> {
-            self.inner.attempts()
-        }
-        fn append_wal_step(
-            &self,
-            reconcile_id: u64,
-            step_ord: u64,
-            glyph_key: &str,
-            action: WalAction,
-            state: WalStepState,
-            op: &GlyphOp,
-            inverse: Option<&Inverse>,
-            changed: Option<bool>,
-            unit_path: &[String],
-        ) -> Result<WalStep> {
-            self.inner.append_wal_step(
-                reconcile_id,
-                step_ord,
-                glyph_key,
-                action,
-                state,
-                op,
-                inverse,
-                changed,
-                unit_path,
-            )
-        }
-        fn wal_steps_for(&self, reconcile_id: u64) -> Result<Vec<WalStep>> {
-            self.inner.wal_steps_for(reconcile_id)
-        }
+        });
+        (room, gate)
     }
 
     #[test]
     fn a_revision_committed_under_a_running_plan_never_overtakes_its_label() {
-        let planroom = Arc::new(CommitsARevisionOnWalRead::new());
+        let (planroom, gate) = room_committing_a_revision_on_wal_read();
         let foreman = Foreman::new(
             "host".into(),
-            Box::new(planroom.clone()),
+            Box::new(planroom),
             Box::new(ScriptedReconciler::new().ok_default()),
         );
         let bytes = manifest_of(vec![leaf("host", vec![apt("nginx")])]);
         foreman.apply_manifest(&bytes).unwrap();
         let before = foreman.latest_revision_id().unwrap();
 
-        planroom.arm();
+        gate.arm();
         let report = foreman.plan_manifest(&bytes).unwrap();
 
         assert_ne!(
@@ -7685,100 +7739,35 @@ mod tests {
     /// reads, the commit lands after the "before" snapshot and is caught by
     /// the "after" one; taken only right before `observe`, the same commit
     /// lands before *both* snapshots and vanishes.
-    struct CommitsAnAttemptOnRevisionRead {
-        inner: MemoryPlanRoom,
-        armed: Mutex<bool>,
-    }
-    impl CommitsAnAttemptOnRevisionRead {
-        fn new() -> Self {
-            Self {
-                inner: MemoryPlanRoom::new(),
-                armed: Mutex::new(false),
+    fn room_committing_an_attempt_on_revision_read() -> (HookedPlanRoom, Tripwire) {
+        let gate = Tripwire::disarmed();
+        let trips = gate.clone();
+        let room = HookedPlanRoom::new().before_latest_revision_id(move |inner| {
+            if trips.trip() {
+                commit_an_empty_attempt(inner);
             }
-        }
-        fn arm(&self) {
-            *self.armed.lock().unwrap() = true;
-        }
+        });
+        (room, gate)
     }
-    impl PlanRoom for CommitsAnAttemptOnRevisionRead {
-        fn latest_revision_id(&self) -> Result<Option<u64>> {
-            let fire = std::mem::replace(&mut *self.armed.lock().unwrap(), false);
-            if fire {
-                let attempt = self.inner.open_attempt(None)?;
-                self.inner
-                    .set_attempt_phase(attempt.reconcile_id, AttemptPhase::Committed)?;
-            }
-            self.inner.latest_revision_id()
-        }
-        fn applied_state(&self) -> Result<Option<AppliedState>> {
-            self.inner.applied_state()
-        }
-        fn put_applied_state(&self, state: &AppliedState) -> Result<()> {
-            self.inner.put_applied_state(state)
-        }
-        fn revisions(&self) -> Result<Vec<Revision>> {
-            self.inner.revisions()
-        }
-        fn revision(&self, id: u64) -> Result<Option<Revision>> {
-            self.inner.revision(id)
-        }
-        fn open_attempt(&self, scroll_content_id: Option<ContentId>) -> Result<ReconcileAttempt> {
-            self.inner.open_attempt(scroll_content_id)
-        }
-        fn set_attempt_phase(&self, reconcile_id: u64, phase: AttemptPhase) -> Result<()> {
-            self.inner.set_attempt_phase(reconcile_id, phase)
-        }
-        fn latest_attempt(&self) -> Result<Option<ReconcileAttempt>> {
-            self.inner.latest_attempt()
-        }
-        fn attempts(&self) -> Result<Vec<ReconcileAttempt>> {
-            self.inner.attempts()
-        }
-        #[allow(clippy::too_many_arguments)]
-        fn append_wal_step(
-            &self,
-            reconcile_id: u64,
-            step_ord: u64,
-            glyph_key: &str,
-            action: WalAction,
-            state: WalStepState,
-            op: &GlyphOp,
-            inverse: Option<&Inverse>,
-            changed: Option<bool>,
-            unit_path: &[String],
-        ) -> Result<WalStep> {
-            self.inner.append_wal_step(
-                reconcile_id,
-                step_ord,
-                glyph_key,
-                action,
-                state,
-                op,
-                inverse,
-                changed,
-                unit_path,
-            )
-        }
-        fn wal_steps(&self) -> Result<Vec<WalStep>> {
-            self.inner.wal_steps()
-        }
-        fn wal_steps_for(&self, reconcile_id: u64) -> Result<Vec<WalStep>> {
-            self.inner.wal_steps_for(reconcile_id)
-        }
+
+    fn commit_an_empty_attempt(room: &MemoryPlanRoom) {
+        let attempt = room.open_attempt(None).unwrap();
+        room.set_attempt_phase(attempt.reconcile_id, AttemptPhase::Committed)
+            .unwrap();
     }
 
     #[test]
     fn a_host_plan_catches_an_attempt_committed_between_the_unguarded_journal_read_and_the_snapshot(
     ) {
-        let planroom = Arc::new(CommitsAnAttemptOnRevisionRead::new());
+        let (planroom, gate) = room_committing_an_attempt_on_revision_read();
         let foreman = Foreman::new(
             "host".into(),
-            Box::new(planroom.clone()),
+            Box::new(planroom),
             Box::new(ScriptedReconciler::new().ok_default()),
         );
         let bytes = manifest_of(vec![leaf("host", vec![apt("nginx")])]);
 
-        planroom.arm();
+        gate.arm();
         let err = foreman
             .plan_manifest_scoped(&bytes, PlanScope::JournalAndHost)
             .expect_err(

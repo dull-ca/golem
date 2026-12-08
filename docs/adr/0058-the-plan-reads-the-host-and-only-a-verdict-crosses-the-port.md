@@ -41,6 +41,11 @@ plan with `--against-host` shows that step as a `start` line. The reality diff
 itself stays read-only. No `Observation` reaches `run_reconcile`; the apply
 runs its own probes.
 
+Extended by
+[ADR 0066](0066-plan-diff-shows-file-contents-against-what-golem-last-applied.md)
+(2026-12-07). `--diff` asks the same port whether the host still realizes the
+glyph that golem last applied. Only that verdict crosses the port.
+
 ## Context
 
 `golemctl plan` answers "what will this apply do?" out of the journal alone —
