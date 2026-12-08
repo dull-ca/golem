@@ -8,7 +8,7 @@ use golemd::planroom::{MemoryPlanRoom, PlanRoom};
 use golemd::report::{GlyphAction, GlyphOutcome, ReconcileReport, TopOutcome, UnitOutcome};
 use golemd::testing::{
     failed_units_json, foreman_over, foreman_with_registry, h1_manifest, line,
-    rebuilt_latest_report, unit_path, ContainerHost, FakeRegistry,
+    rebuilt_latest_report, unit_path, FakeRegistry, MemoryHost,
 };
 use scroll_format::testing::{apt, branch, image_tag, leaf, manifest_bytes, quadlet, service};
 use scroll_format::{Chunk, Glyph, Scroll, Text};
@@ -42,7 +42,7 @@ fn web_unit() -> Scroll {
 
 #[test]
 fn first_apply_writes_the_highest_matching_tag() {
-    let rec = ContainerHost::new();
+    let rec = MemoryHost::new();
     let registry = FakeRegistry::new();
     registry.publish(
         "reg/app",
@@ -61,7 +61,7 @@ fn first_apply_writes_the_highest_matching_tag() {
 
 #[test]
 fn a_new_tag_replaces_the_file_and_restarts_the_unit() {
-    let rec = ContainerHost::new();
+    let rec = MemoryHost::new();
     let registry = FakeRegistry::new();
     registry.publish("reg/app", &["v1.4.2"]);
     let f = foreman_with_registry(rec.clone(), registry.clone());
@@ -86,7 +86,7 @@ fn a_new_tag_replaces_the_file_and_restarts_the_unit() {
 
 #[test]
 fn an_unresolvable_unit_fails_alone_and_removes_nothing() {
-    let rec = ContainerHost::new();
+    let rec = MemoryHost::new();
     let registry = FakeRegistry::new();
     registry.publish("reg/app", &["v1.4.2"]);
     registry.publish("reg/web", &["v3.1.0"]);
@@ -148,7 +148,7 @@ fn an_unresolvable_unit_fails_alone_and_removes_nothing() {
 fn the_applied_state_keeps_the_scroll_as_authored_with_its_range_unresolved() {
     let registry = FakeRegistry::new();
     registry.publish("reg/app", &["v1.4.2"]);
-    let f = foreman_with_registry(ContainerHost::new(), registry);
+    let f = foreman_with_registry(MemoryHost::new(), registry);
     let authored = branch("h1", vec![app_unit()]);
 
     f.apply_manifest(&manifest_bytes(authored.clone())).unwrap();
@@ -161,7 +161,7 @@ fn plan_lists_each_pick() {
     let registry = FakeRegistry::new();
     registry.publish("reg/app", &["v1.3.0", "v1.4.2", "v2.0.0"]);
     registry.publish("reg/web", &["v3.1.0"]);
-    let f = foreman_with_registry(ContainerHost::new(), registry);
+    let f = foreman_with_registry(MemoryHost::new(), registry);
 
     let plan = f
         .plan_manifest(&h1_manifest(vec![app_unit(), web_unit()]))
@@ -192,7 +192,7 @@ fn plan_lists_each_pick() {
 fn plan_against_host_observes_the_resolved_contents() {
     let registry = FakeRegistry::new();
     registry.publish("reg/app", &["v1.4.2"]);
-    let f = foreman_with_registry(ContainerHost::new(), registry);
+    let f = foreman_with_registry(MemoryHost::new(), registry);
     let bytes = h1_manifest(vec![app_unit()]);
     f.apply_manifest(&bytes).unwrap();
 
@@ -214,7 +214,7 @@ fn plan_reports_an_unresolvable_unit_with_its_reason_never_as_sealed() {
     let registry = FakeRegistry::new();
     registry.publish("reg/web", &["v3.1.0"]);
     registry.go_dark("reg/app");
-    let f = foreman_with_registry(ContainerHost::new(), registry);
+    let f = foreman_with_registry(MemoryHost::new(), registry);
 
     let plan = f
         .plan_manifest_scoped(
@@ -237,7 +237,7 @@ fn plan_reports_an_unresolvable_unit_with_its_reason_never_as_sealed() {
 
 #[test]
 fn an_unchanged_tag_reapplies_as_noop_without_restart() {
-    let rec = ContainerHost::new();
+    let rec = MemoryHost::new();
     let registry = FakeRegistry::new();
     registry.publish("reg/app", &["v1.4.2"]);
     let f = foreman_with_registry(rec.clone(), registry);
@@ -262,7 +262,7 @@ fn a_rebuilt_report_matches_the_live_one_for_a_unit_held_by_an_unreachable_regis
     registry.publish("reg/web", &["v3.1.0"]);
     registry.go_dark("reg/app");
 
-    let live = foreman_over(room.clone(), ContainerHost::new())
+    let live = foreman_over(room.clone(), MemoryHost::new())
         .with_tag_lister(Box::new(registry))
         .apply_manifest(&h1_manifest(vec![app_unit(), web_unit()]))
         .unwrap();
@@ -284,14 +284,14 @@ fn a_rebuilt_report_matches_the_live_one_for_a_unit_held_by_an_unreachable_regis
 
 struct HeldApply {
     room: Arc<MemoryPlanRoom>,
-    rec: Arc<ContainerHost>,
+    rec: Arc<MemoryHost>,
     foreman: Foreman,
     live: ReconcileReport,
 }
 
-fn apply_again_once_the_registry_goes_dark(arrange: impl FnOnce(&ContainerHost)) -> HeldApply {
+fn apply_again_once_the_registry_goes_dark(arrange: impl FnOnce(&MemoryHost)) -> HeldApply {
     let room = Arc::new(MemoryPlanRoom::new());
-    let rec = ContainerHost::new();
+    let rec = MemoryHost::new();
     let registry = FakeRegistry::new();
     registry.publish("reg/app", &["v1.4.2"]);
     let foreman =
@@ -443,7 +443,7 @@ fn resolution_runs_under_the_write_lock() {
         saw: Mutex::new(Vec::new()),
     });
     let f = Arc::new(
-        foreman_over(Arc::new(MemoryPlanRoom::new()), ContainerHost::new())
+        foreman_over(Arc::new(MemoryPlanRoom::new()), MemoryHost::new())
             .with_tag_lister(Box::new(ProbingRegistry(probe.clone()))),
     );
     probe.foreman.set(Arc::downgrade(&f)).unwrap();

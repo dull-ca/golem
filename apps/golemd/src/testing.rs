@@ -385,6 +385,8 @@ pub struct MemoryHost {
     failing_reverses: Mutex<Vec<String>>,
     failing_restarts: Mutex<BTreeMap<String, String>>,
     crashing_restarts: Mutex<BTreeMap<String, String>>,
+    failing_starts: Mutex<BTreeMap<String, String>>,
+    stopped: Mutex<BTreeSet<String>>,
 }
 
 impl MemoryHost {
@@ -459,6 +461,21 @@ impl MemoryHost {
         self.crashing_restarts.lock().unwrap().clear();
     }
 
+    pub fn fail_start_of(&self, unit: &str, while_a_file_holds: &str) {
+        self.failing_starts
+            .lock()
+            .unwrap()
+            .insert(unit.to_string(), while_a_file_holds.to_string());
+    }
+
+    pub fn stop_unit(&self, unit: &str) {
+        self.stopped.lock().unwrap().insert(unit.to_string());
+    }
+
+    pub fn is_running(&self, unit: &str) -> bool {
+        !self.stopped.lock().unwrap().contains(unit)
+    }
+
     fn scripted_to_fail(&self, failing: &Mutex<BTreeMap<String, String>>, unit: &str) -> bool {
         failing
             .lock()
@@ -489,6 +506,9 @@ impl Reconciler for MemoryHost {
                 entry: Entry::File { contents, perms },
             } => self.files.write(path, contents, perms)?,
             Glyph::SystemdService { .. } => self.enable(glyph, cid),
+            Glyph::LineInFile { line, .. } if line.plain().is_none() => {
+                return Err(EnactError::Fatal("unresolved line".to_string()))
+            }
             _ => (inverse_of(glyph), true),
         };
         Ok(Outcome {
@@ -518,105 +538,6 @@ impl Reconciler for MemoryHost {
         Ok(())
     }
 
-    fn restart_unit(&self, unit: &str) -> EnactResult<()> {
-        if self.scripted_to_fail(&self.crashing_restarts, unit) {
-            panic!("golemd died restarting {unit}");
-        }
-        self.restarts.lock().unwrap().push(unit.to_string());
-        self.files_at_each_restart
-            .lock()
-            .unwrap()
-            .push(self.files.snapshot());
-        if self.scripted_to_fail(&self.failing_restarts, unit) {
-            return Err(EnactError::Retryable(format!(
-                "{unit} failed to start: image not found"
-            )));
-        }
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-pub struct ContainerHost {
-    files: MemoryFiles,
-    stopped: Mutex<BTreeSet<String>>,
-    restarts: Mutex<Vec<String>>,
-    failing_restarts: Mutex<BTreeMap<String, String>>,
-    failing_starts: Mutex<BTreeMap<String, String>>,
-}
-
-impl ContainerHost {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    pub fn file(&self, path: &str) -> Option<String> {
-        self.files.read(path)
-    }
-
-    pub fn restarts(&self) -> Vec<String> {
-        self.restarts.lock().unwrap().clone()
-    }
-
-    pub fn fail_restart_of(&self, unit: &str, while_a_file_holds: &str) {
-        self.failing_restarts
-            .lock()
-            .unwrap()
-            .insert(unit.to_string(), while_a_file_holds.to_string());
-    }
-
-    pub fn fail_start_of(&self, unit: &str, while_a_file_holds: &str) {
-        self.failing_starts
-            .lock()
-            .unwrap()
-            .insert(unit.to_string(), while_a_file_holds.to_string());
-    }
-
-    pub fn stop_unit(&self, unit: &str) {
-        self.stopped.lock().unwrap().insert(unit.to_string());
-    }
-
-    pub fn is_running(&self, unit: &str) -> bool {
-        !self.stopped.lock().unwrap().contains(unit)
-    }
-
-    fn scripted_to_fail(&self, failing: &Mutex<BTreeMap<String, String>>, unit: &str) -> bool {
-        failing
-            .lock()
-            .unwrap()
-            .get(unit)
-            .is_some_and(|needle| self.files.any_holds(needle))
-    }
-}
-
-impl Reconciler for ContainerHost {
-    fn apply(&self, glyph: &Glyph, cid: ContentId) -> EnactResult<Outcome> {
-        let (inverse, changed) = match glyph {
-            Glyph::Filesystem {
-                path,
-                entry: Entry::File { contents, perms },
-            } => self.files.write(path, contents, perms)?,
-            Glyph::LineInFile { line, .. } if line.plain().is_none() => {
-                return Err(EnactError::Fatal("unresolved line".to_string()))
-            }
-            _ => (inverse_of(glyph), true),
-        };
-        Ok(Outcome {
-            op: GlyphOp::Install {
-                cid,
-                glyph: glyph.clone(),
-            },
-            cid,
-            inverse,
-            changed,
-        })
-    }
-
-    fn reverse(&self, outcome: &Outcome) -> EnactResult<()> {
-        self.files.reverse(&outcome.inverse);
-        Ok(())
-    }
-
     fn observe(&self, ops: &[GlyphOp]) -> Observations {
         ops.iter()
             .map(|op| {
@@ -639,7 +560,14 @@ impl Reconciler for ContainerHost {
     }
 
     fn restart_unit(&self, unit: &str) -> EnactResult<()> {
+        if self.scripted_to_fail(&self.crashing_restarts, unit) {
+            panic!("golemd died restarting {unit}");
+        }
         self.restarts.lock().unwrap().push(unit.to_string());
+        self.files_at_each_restart
+            .lock()
+            .unwrap()
+            .push(self.files.snapshot());
         if self.scripted_to_fail(&self.failing_restarts, unit) {
             return Err(EnactError::Retryable(format!(
                 "{unit} failed to restart: image not found"

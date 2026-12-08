@@ -11,7 +11,7 @@ use golemd::planroom::MemoryPlanRoom;
 use golemd::progress::{EventKind, EventLevel};
 use golemd::reconciler::{inverse_of, EnactError, EnactResult, Reconciler};
 use golemd::testing::{
-    failed_units_json, foreman_over, keep_on_exhaust, rebuilt_latest_report, ContainerHost,
+    failed_units_json, foreman_over, keep_on_exhaust, rebuilt_latest_report, MemoryHost,
 };
 use scroll_format::testing::{apt, file, leaf, manifest_bytes as manifest_bytes_of, service};
 use scroll_format::{ContentId, Contents, Glyph, Manifest, Scroll};
@@ -560,7 +560,7 @@ struct FailedServiceCase {
     case: &'static str,
     before: Vec<u8>,
     after: Vec<u8>,
-    failing: fn(&ContainerHost),
+    failing: fn(&MemoryHost),
     glyph_key: &'static str,
     class: &'static str,
     attempts: u32,
@@ -613,7 +613,7 @@ fn a_rebuilt_report_matches_the_live_one_for_each_failed_restart_or_start() {
     } in cases
     {
         let room = Arc::new(MemoryPlanRoom::new());
-        let rec = ContainerHost::new();
+        let rec = MemoryHost::new();
         let f = foreman_over(room.clone(), rec.clone()).with_retry_config(keep_on_exhaust(2));
         f.apply_manifest(&before).unwrap();
         failing(&rec);
@@ -644,7 +644,7 @@ fn a_rebuilt_report_matches_the_live_one_for_each_failed_restart_or_start() {
 fn a_rebuilt_report_keeps_the_class_reason_and_attempts_of_a_failed_restart_onto_the_restored_config(
 ) {
     let room = Arc::new(MemoryPlanRoom::new());
-    let rec = ContainerHost::new();
+    let rec = MemoryHost::new();
     let f = foreman_over(room.clone(), rec.clone());
     f.apply_manifest(&app_running("Image=reg/app:1.4.2"))
         .unwrap();
