@@ -5,10 +5,8 @@ use emet::secrets::SecretOptions;
 use emet::{compile_file_all, compile_file_all_with, Compiled};
 use scroll_format::{to_bytes, Manifest};
 
-mod support {
-    pub mod project;
-}
-use support::project::Project;
+mod common;
+use common::project::Project;
 
 fn only_glyph(compiled: &Compiled) -> &Glyph {
     match &compiled.scrolls[..] {

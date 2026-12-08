@@ -2,10 +2,8 @@ use emet::compile;
 use emet::compile_file_all_with;
 use emet::ir::{Chunk, Contents, Entry, Glyph, HostValue, Scroll, TagSource, Text};
 
-mod support {
-    pub mod project;
-}
-use support::project::Project;
+mod common;
+use common::project::Project;
 
 const MIXED_TEXT: &str =
     r#""Image=" ++ Registry.latestTag "reg.example/app" "^1" ++ Secretspec.get "TOKEN""#;

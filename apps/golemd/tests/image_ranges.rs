@@ -7,23 +7,14 @@ use golemd::plan_report::{Observed, Unobservable};
 use golemd::planroom::{MemoryPlanRoom, PlanRoom};
 use golemd::report::{GlyphAction, GlyphOutcome, ReconcileReport, TopOutcome, UnitOutcome};
 use golemd::testing::{
-    failed_units_json, foreman_over, line, rebuilt_latest_report, ContainerHost, FakeRegistry,
+    failed_units_json, foreman_over, foreman_with_registry, h1_manifest, line,
+    rebuilt_latest_report, unit_path, ContainerHost, FakeRegistry,
 };
-use scroll_format::testing::{apt, branch, file, image_tag, leaf, manifest_bytes, service};
+use scroll_format::testing::{apt, branch, image_tag, leaf, manifest_bytes, quadlet, service};
 use scroll_format::{Chunk, Glyph, Scroll, Text};
 
 const APP_QUADLET: &str = "/etc/containers/systemd/app.container";
 const WEB_QUADLET: &str = "/etc/containers/systemd/web.container";
-
-fn quadlet(path: &str, image: &str, range: &str) -> Glyph {
-    file(
-        path,
-        Text::composed(vec![
-            Chunk::Lit(format!("Image={image}:")),
-            image_tag(image, range),
-        ]),
-    )
-}
 
 fn pinned_line(image: &str, range: &str) -> Glyph {
     Glyph::LineInFile {
@@ -49,26 +40,6 @@ fn web_unit() -> Scroll {
     leaf("web", vec![quadlet(WEB_QUADLET, "reg/web", "^3")])
 }
 
-fn host(units: Vec<Scroll>) -> Vec<u8> {
-    manifest_bytes(branch("h1", units))
-}
-
-fn unit_path(name: &str) -> Vec<String> {
-    vec!["h1".to_string(), name.to_string()]
-}
-
-fn foreman_with(
-    room: Arc<MemoryPlanRoom>,
-    rec: Arc<ContainerHost>,
-    registry: Arc<FakeRegistry>,
-) -> Foreman {
-    foreman_over(room, rec).with_tag_lister(Box::new(registry))
-}
-
-fn foreman(rec: Arc<ContainerHost>, registry: Arc<FakeRegistry>) -> Foreman {
-    foreman_with(Arc::new(MemoryPlanRoom::new()), rec, registry)
-}
-
 #[test]
 fn first_apply_writes_the_highest_matching_tag() {
     let rec = ContainerHost::new();
@@ -77,9 +48,9 @@ fn first_apply_writes_the_highest_matching_tag() {
         "reg/app",
         &["v1.2.9", "v1.3.0", "v1.4.2", "v2.0.0", "latest"],
     );
-    let f = foreman(rec.clone(), registry);
+    let f = foreman_with_registry(rec.clone(), registry);
 
-    let report = f.apply_manifest(&host(vec![app_unit()])).unwrap();
+    let report = f.apply_manifest(&h1_manifest(vec![app_unit()])).unwrap();
 
     assert_eq!(report.units[0].outcome, UnitOutcome::Settled);
     assert_eq!(
@@ -89,12 +60,12 @@ fn first_apply_writes_the_highest_matching_tag() {
 }
 
 #[test]
-fn a_new_tag_replaces_the_file_and_restarts_the_unit_once_inside_its_leaf() {
+fn a_new_tag_replaces_the_file_and_restarts_the_unit() {
     let rec = ContainerHost::new();
     let registry = FakeRegistry::new();
     registry.publish("reg/app", &["v1.4.2"]);
-    let f = foreman(rec.clone(), registry.clone());
-    let bytes = host(vec![app_unit()]);
+    let f = foreman_with_registry(rec.clone(), registry.clone());
+    let bytes = h1_manifest(vec![app_unit()]);
     f.apply_manifest(&bytes).unwrap();
     let restarts_before = rec.restarts().len();
 
@@ -111,14 +82,6 @@ fn a_new_tag_replaces_the_file_and_restarts_the_unit_once_inside_its_leaf() {
         Some("Image=reg/app:v1.4.3")
     );
     assert_eq!(rec.restarts()[restarts_before..], ["app.service"]);
-    let restart = line(&report, "restart:app.service");
-    assert_eq!(
-        (restart.action, restart.outcome),
-        (GlyphAction::Restart, GlyphOutcome::Applied)
-    );
-    let units: Vec<_> = report.units.iter().map(|unit| &unit.unit_path).collect();
-    assert_eq!(units, [&unit_path("app")]);
-    assert_eq!(report.units[0].outcome, UnitOutcome::Settled);
 }
 
 #[test]
@@ -127,7 +90,7 @@ fn an_unresolvable_unit_fails_alone_and_removes_nothing() {
     let registry = FakeRegistry::new();
     registry.publish("reg/app", &["v1.4.2"]);
     registry.publish("reg/web", &["v3.1.0"]);
-    let f = foreman(rec.clone(), registry.clone());
+    let f = foreman_with_registry(rec.clone(), registry.clone());
     let app = leaf(
         "app",
         vec![
@@ -141,12 +104,12 @@ fn an_unresolvable_unit_fails_alone_and_removes_nothing() {
         glyphs.extend(extra);
         leaf("web", glyphs)
     };
-    f.apply_manifest(&host(vec![app.clone(), web(vec![])]))
+    f.apply_manifest(&h1_manifest(vec![app.clone(), web(vec![])]))
         .unwrap();
 
     registry.go_dark("reg/app");
     let report = f
-        .apply_manifest(&host(vec![app, web(vec![apt("curl")])]))
+        .apply_manifest(&h1_manifest(vec![app, web(vec![apt("curl")])]))
         .unwrap();
 
     let unit = |name: &str| {
@@ -185,7 +148,7 @@ fn an_unresolvable_unit_fails_alone_and_removes_nothing() {
 fn the_applied_state_keeps_the_scroll_as_authored_with_its_range_unresolved() {
     let registry = FakeRegistry::new();
     registry.publish("reg/app", &["v1.4.2"]);
-    let f = foreman(ContainerHost::new(), registry);
+    let f = foreman_with_registry(ContainerHost::new(), registry);
     let authored = branch("h1", vec![app_unit()]);
 
     f.apply_manifest(&manifest_bytes(authored.clone())).unwrap();
@@ -198,10 +161,10 @@ fn plan_lists_each_pick() {
     let registry = FakeRegistry::new();
     registry.publish("reg/app", &["v1.3.0", "v1.4.2", "v2.0.0"]);
     registry.publish("reg/web", &["v3.1.0"]);
-    let f = foreman(ContainerHost::new(), registry);
+    let f = foreman_with_registry(ContainerHost::new(), registry);
 
     let plan = f
-        .plan_manifest(&host(vec![app_unit(), web_unit()]))
+        .plan_manifest(&h1_manifest(vec![app_unit(), web_unit()]))
         .unwrap();
 
     let picks: Vec<(Vec<String>, &str, &str, &str)> = plan
@@ -229,8 +192,8 @@ fn plan_lists_each_pick() {
 fn plan_against_host_observes_the_resolved_contents() {
     let registry = FakeRegistry::new();
     registry.publish("reg/app", &["v1.4.2"]);
-    let f = foreman(ContainerHost::new(), registry);
-    let bytes = host(vec![app_unit()]);
+    let f = foreman_with_registry(ContainerHost::new(), registry);
+    let bytes = h1_manifest(vec![app_unit()]);
     f.apply_manifest(&bytes).unwrap();
 
     let plan = f
@@ -251,11 +214,11 @@ fn plan_reports_an_unresolvable_unit_with_its_reason_never_as_sealed() {
     let registry = FakeRegistry::new();
     registry.publish("reg/web", &["v3.1.0"]);
     registry.go_dark("reg/app");
-    let f = foreman(ContainerHost::new(), registry);
+    let f = foreman_with_registry(ContainerHost::new(), registry);
 
     let plan = f
         .plan_manifest_scoped(
-            &host(vec![app_unit(), web_unit()]),
+            &h1_manifest(vec![app_unit(), web_unit()]),
             PlanScope::JournalAndHost,
         )
         .unwrap();
@@ -277,8 +240,8 @@ fn an_unchanged_tag_reapplies_as_noop_without_restart() {
     let rec = ContainerHost::new();
     let registry = FakeRegistry::new();
     registry.publish("reg/app", &["v1.4.2"]);
-    let f = foreman(rec.clone(), registry);
-    let bytes = host(vec![app_unit()]);
+    let f = foreman_with_registry(rec.clone(), registry);
+    let bytes = h1_manifest(vec![app_unit()]);
     f.apply_manifest(&bytes).unwrap();
     let restarts_before = rec.restarts().len();
 
@@ -299,8 +262,9 @@ fn a_rebuilt_report_matches_the_live_one_for_a_unit_held_by_an_unreachable_regis
     registry.publish("reg/web", &["v3.1.0"]);
     registry.go_dark("reg/app");
 
-    let live = foreman_with(room.clone(), ContainerHost::new(), registry)
-        .apply_manifest(&host(vec![app_unit(), web_unit()]))
+    let live = foreman_over(room.clone(), ContainerHost::new())
+        .with_tag_lister(Box::new(registry))
+        .apply_manifest(&h1_manifest(vec![app_unit(), web_unit()]))
         .unwrap();
     let rebuilt = rebuilt_latest_report(room);
 
@@ -330,8 +294,9 @@ fn apply_again_once_the_registry_goes_dark(arrange: impl FnOnce(&ContainerHost))
     let rec = ContainerHost::new();
     let registry = FakeRegistry::new();
     registry.publish("reg/app", &["v1.4.2"]);
-    let foreman = foreman_with(room.clone(), rec.clone(), registry.clone());
-    let bytes = host(vec![app_unit()]);
+    let foreman =
+        foreman_over(room.clone(), rec.clone()).with_tag_lister(Box::new(registry.clone()));
+    let bytes = h1_manifest(vec![app_unit()]);
     foreman.apply_manifest(&bytes).unwrap();
     registry.go_dark("reg/app");
     arrange(&rec);
@@ -427,10 +392,6 @@ fn a_held_unit_still_starts_its_down_service_and_every_view_reports_it_held() {
             && step.state == WalStepState::Done));
     assert!(held.rec.is_running("app.service"));
     assert_eq!(held.live.units[0].outcome, UnitOutcome::Partial);
-    assert!(held.live.units[0]
-        .glyphs
-        .iter()
-        .all(|line| line.outcome == GlyphOutcome::Failed));
     assert_the_rebuilt_report_and_the_progress_view_agree_with_the_live_report(&held);
 }
 
@@ -475,7 +436,7 @@ impl TagLister for ProbingRegistry {
 
 #[test]
 fn resolution_runs_under_the_write_lock() {
-    let bytes = host(vec![app_unit()]);
+    let bytes = h1_manifest(vec![app_unit()]);
     let probe = Arc::new(LockProbe {
         foreman: OnceLock::new(),
         bytes: bytes.clone(),

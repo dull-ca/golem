@@ -1,20 +1,16 @@
 use scroll_format::testing::{file, image_tag};
-use scroll_format::{content_id_of_glyph, Chunk, Glyph, HostValue, Secret, TagSource, Text};
+use scroll_format::{content_id_of_glyph, Chunk, Glyph, Secret, Text};
 
 const QUADLET_PATH: &str = "/etc/containers/systemd/app.container";
 
-fn app_tag() -> HostValue {
-    HostValue::ImageTag {
-        image: "reg.example/app".to_string(),
-        range: "^1.3".to_string(),
-        source: TagSource::Registry,
-    }
+fn app_tag() -> Chunk {
+    image_tag("reg.example/app", "^1.3")
 }
 
 fn image_line_in_range() -> Text {
     Text::composed(vec![
         Chunk::Lit("Image=reg.example/app:".to_string()),
-        Chunk::Resolve(app_tag()),
+        app_tag(),
         Chunk::Lit("\n".to_string()),
     ])
 }
@@ -24,7 +20,7 @@ fn a_resolve_chunk_survives_canonicalization() {
     let split = Text::composed(vec![
         Chunk::Lit("Image=".to_string()),
         Chunk::Lit("reg.example/app:".to_string()),
-        Chunk::Resolve(app_tag()),
+        app_tag(),
         Chunk::Lit(String::new()),
         Chunk::Lit("\n".to_string()),
     ]);
@@ -33,11 +29,18 @@ fn a_resolve_chunk_survives_canonicalization() {
         split,
         Text::Composed(vec![
             Chunk::Lit("Image=reg.example/app:".to_string()),
-            Chunk::Resolve(app_tag()),
+            app_tag(),
             Chunk::Lit("\n".to_string()),
         ])
     );
-    assert_eq!(split.host_values().collect::<Vec<_>>(), vec![&app_tag()]);
+    assert_eq!(
+        split
+            .host_values()
+            .cloned()
+            .map(Chunk::Resolve)
+            .collect::<Vec<_>>(),
+        vec![app_tag()]
+    );
 }
 
 #[test]
@@ -60,7 +63,7 @@ fn resolving_keeps_secret_holes_composed() {
         ciphertext: vec![1, 2, 3],
     });
     let text = Text::composed(vec![
-        Chunk::Resolve(app_tag()),
+        app_tag(),
         Chunk::Lit(" PW=".to_string()),
         hole.clone(),
     ]);

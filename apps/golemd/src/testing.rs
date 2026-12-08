@@ -54,8 +54,19 @@ pub fn keep_on_exhaust(max_attempts: u32) -> RetryConfig {
     }
 }
 
+pub fn foreman_with_registry<R: Reconciler + 'static>(
+    reconciler: R,
+    registry: impl TagLister + 'static,
+) -> Foreman {
+    foreman_over(Arc::new(MemoryPlanRoom::new()), reconciler).with_tag_lister(Box::new(registry))
+}
+
 pub fn h1_manifest(units: Vec<Scroll>) -> Vec<u8> {
     manifest_bytes(branch("h1", units))
+}
+
+pub fn unit_path(name: &str) -> Vec<String> {
+    vec!["h1".to_string(), name.to_string()]
 }
 
 pub fn lines<'a, 'k>(
@@ -145,19 +156,23 @@ pub fn failed_units_json(report: &ReconcileReport) -> Vec<serde_json::Value> {
 }
 
 #[derive(Default)]
-pub struct FakeRegistry {
+struct RegistryState {
     tags: Mutex<BTreeMap<String, Vec<String>>>,
     unreachable: Mutex<BTreeSet<String>>,
     listed: Mutex<Vec<String>>,
 }
 
+#[derive(Clone, Default)]
+pub struct FakeRegistry(Arc<RegistryState>);
+
 impl FakeRegistry {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub fn publish(&self, image: &str, tags: &[&str]) {
-        self.tags
+        self.0
+            .tags
             .lock()
             .unwrap()
             .entry(image.to_string())
@@ -166,24 +181,25 @@ impl FakeRegistry {
     }
 
     pub fn go_dark(&self, image: &str) {
-        self.unreachable.lock().unwrap().insert(image.to_string());
+        self.0.unreachable.lock().unwrap().insert(image.to_string());
     }
 
     pub fn listed(&self) -> Vec<String> {
-        self.listed.lock().unwrap().clone()
+        self.0.listed.lock().unwrap().clone()
     }
 }
 
 impl TagLister for FakeRegistry {
     fn list_tags(&self, image: &str) -> Result<Vec<String>, TagError> {
-        self.listed.lock().unwrap().push(image.to_string());
-        if self.unreachable.lock().unwrap().contains(image) {
+        self.0.listed.lock().unwrap().push(image.to_string());
+        if self.0.unreachable.lock().unwrap().contains(image) {
             return Err(TagError::SkopeoFailed {
                 image: image.to_string(),
                 detail: "registry unreachable".to_string(),
             });
         }
         Ok(self
+            .0
             .tags
             .lock()
             .unwrap()

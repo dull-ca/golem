@@ -67,6 +67,17 @@ pub fn image_tag(image: &str, range: &str) -> Chunk {
     })
 }
 
+pub fn image_line(image: &str, range: &str) -> Text {
+    Text::composed(vec![
+        Chunk::Lit(format!("Image={image}:")),
+        image_tag(image, range),
+    ])
+}
+
+pub fn quadlet(path: &str, image: &str, range: &str) -> Glyph {
+    file(path, image_line(image, range))
+}
+
 pub fn leaf(name: &str, glyphs: Vec<Glyph>) -> Scroll {
     Scroll {
         name: name.into(),

@@ -558,12 +558,12 @@ fn web_without_its_service(image: &str) -> Vec<u8> {
 
 struct FailedServiceCase {
     case: &'static str,
-    retry: RetryConfig,
     before: Vec<u8>,
     after: Vec<u8>,
     failing: fn(&ContainerHost),
     glyph_key: &'static str,
     class: &'static str,
+    attempts: u32,
     message: &'static str,
 }
 
@@ -572,49 +572,49 @@ fn a_rebuilt_report_matches_the_live_one_for_each_failed_restart_or_start() {
     let cases = [
         FailedServiceCase {
             case: "an in-unit restart",
-            retry: keep_on_exhaust(1),
             before: app_running("Image=reg/app:1.4.2"),
             after: app_running("Image=reg/app:1.4.3"),
             failing: |rec| rec.fail_restart_of("app.service", "1.4.3"),
             glyph_key: "restart:app.service",
             class: "retries-exhausted",
+            attempts: 2,
             message: "app.service failed to restart",
         },
         FailedServiceCase {
             case: "an end-of-apply restart",
-            retry: keep_on_exhaust(1),
             before: web_without_its_service("Image=reg/web:3.1.0"),
             after: web_without_its_service("Image=reg/web:3.2.0"),
             failing: |rec| rec.fail_restart_of("web.service", "3.2.0"),
             glyph_key: "restart:web.service",
             class: "fatal",
+            attempts: 1,
             message: "web.service failed to restart",
         },
         FailedServiceCase {
             case: "a start",
-            retry: keep_on_exhaust(1),
             before: app_running("Image=reg/app:1.4.2"),
             after: app_running("Image=reg/app:1.4.2"),
             failing: |rec| rec.fail_start_of("app.service", "1.4.2"),
             glyph_key: "systemd:app.service",
             class: "retries-exhausted",
+            attempts: 2,
             message: "app.service failed to start",
         },
     ];
     for FailedServiceCase {
         case,
-        retry,
         before,
         after,
         failing,
         glyph_key,
         class,
+        attempts,
         message,
     } in cases
     {
         let room = Arc::new(MemoryPlanRoom::new());
         let rec = ContainerHost::new();
-        let f = foreman_over(room.clone(), rec.clone()).with_retry_config(retry);
+        let f = foreman_over(room.clone(), rec.clone()).with_retry_config(keep_on_exhaust(2));
         f.apply_manifest(&before).unwrap();
         failing(&rec);
 
@@ -626,6 +626,7 @@ fn a_rebuilt_report_matches_the_live_one_for_each_failed_restart_or_start() {
             .find(|failure| failure["glyph_key"] == glyph_key)
             .unwrap_or_else(|| panic!("{case}: no failure for {glyph_key} in {live:?}"));
         assert_eq!(failure["class"], class, "{case}");
+        assert_eq!(failure["attempts"], attempts, "{case}");
         assert!(
             failure["message"].as_str().unwrap().contains(message),
             "{case}: {}",

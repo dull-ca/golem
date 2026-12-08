@@ -37,12 +37,6 @@ pub trait TagLister: Send + Sync {
     fn list_tags(&self, image: &str) -> Result<Vec<String>, TagError>;
 }
 
-impl<T: TagLister + ?Sized> TagLister for std::sync::Arc<T> {
-    fn list_tags(&self, image: &str) -> Result<Vec<String>, TagError> {
-        (**self).list_tags(image)
-    }
-}
-
 pub trait PushedVersions: Send + Sync {
     fn pushed_tag(&self, image: &str) -> Option<String>;
 }
@@ -299,8 +293,7 @@ mod tests {
     use crate::host::CommandOutput;
     use crate::reconciler::{EnactError, EnactResult};
     use crate::testing::FakeRegistry;
-    use scroll_format::testing::{branch, file, image_tag, leaf};
-    use scroll_format::{Chunk, Text};
+    use scroll_format::testing::{branch, image_line, leaf, quadlet};
     use std::sync::Mutex;
 
     fn tags(list: &[&str]) -> Vec<String> {
@@ -418,17 +411,6 @@ mod tests {
                 assert!(error.to_string().contains(word), "{error}");
             }
         }
-    }
-
-    fn quadlet(path: &str, image: &str, range: &str) -> Glyph {
-        file(path, image_line(image, range))
-    }
-
-    fn image_line(image: &str, range: &str) -> Text {
-        Text::composed(vec![
-            Chunk::Lit(format!("Image={image}:")),
-            image_tag(image, range),
-        ])
     }
 
     fn unit_path(name: &str) -> Vec<String> {

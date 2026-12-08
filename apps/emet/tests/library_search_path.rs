@@ -1,9 +1,7 @@
 use emet::{compile_file, compile_file_all, Phase};
 
-mod support {
-    pub mod project;
-}
-use support::project::Project;
+mod common;
+use common::project::Project;
 
 fn scroll_keys(c: &emet::Compiled) -> Vec<String> {
     c.scrolls

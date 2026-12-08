@@ -148,7 +148,7 @@ fn malformed_key(path: &Path, why: MalformedFleetKey) -> KeyFileError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scroll_format::testing::{image_tag, sealed, FLEET_KEY};
+    use scroll_format::testing::{image_line, sealed, FLEET_KEY};
 
     fn key_file(dir: &tempfile::TempDir, hex: &str) -> std::path::PathBuf {
         let path = dir.path().join("fleet.key");
@@ -336,10 +336,7 @@ mod tests {
 
     #[test]
     fn an_unresolved_image_tag_is_refused_by_image_and_range() {
-        let text = Text::composed(vec![
-            Chunk::Lit("Image=reg.example/app:".into()),
-            image_tag("reg.example/app", "^1.3"),
-        ]);
+        let text = image_line("reg.example/app", "^1.3");
         let msg = message(Keyring::without_key().open(&text, "file:/etc/x"));
         assert!(msg.contains("file:/etc/x"), "{msg}");
         assert!(msg.contains("reg.example/app"), "{msg}");

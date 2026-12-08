@@ -6,6 +6,8 @@
 
 use emet::{compile, ir::Glyph, Error, Phase};
 
+pub mod project;
+
 /// Wrap glyph source (the old `[ <glyphs> ]` body) into a one-scroll `main`.
 pub fn one_scroll(glyphs_src: &str) -> String {
     format!("main : List Scroll\nmain = [ scroll {{ name = \"test\", glyphs = {glyphs_src} }} ]\n")
