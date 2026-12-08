@@ -9,23 +9,16 @@ use golemd::planroom::{MemoryPlanRoom, SqlitePlanRoom};
 use golemd::reconcilers::HostReconciler;
 use golemd::report::{FailClassReport, TopOutcome};
 use golemd::secrets::Keyring;
+use scroll_format::testing::{sealed, OTHER_FLEET_KEY};
 use scroll_format::{
-    to_bytes, Chunk, Contents, Entry, FleetKey, Glyph, Manifest, Perms, Scroll, Secret, Text,
+    to_bytes, Chunk, Contents, Entry, Glyph, Manifest, Perms, Scroll, Secret, Text,
 };
 
 /// The fleet key `apps/emet/tests/secrets.rs` seals with, and the one
 /// `SEALED_BY_EMETC` below was compiled against.
-const FLEET_KEY: &str = "00112233445566778899aabbccddeeff\
-                         00112233445566778899aabbccddeeff\
-                         ffeeddccbbaa99887766554433221100\
-                         ffeeddccbbaa99887766554433221100";
+const FLEET_KEY: &str = scroll_format::testing::FLEET_KEY;
 
 const FLEET_KEY_ID: &str = "6fb6c6005355abf3";
-
-const OTHER_FLEET_KEY: &str = "ffeeddccbbaa99887766554433221100\
-                               ffeeddccbbaa99887766554433221100\
-                               00112233445566778899aabbccddeeff\
-                               00112233445566778899aabbccddeeff";
 
 const SECRET_PLAINTEXT: &str = "hunter2-correct-horse";
 
@@ -83,13 +76,6 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
-}
-
-fn seal(plaintext: &str, key_hex: &str) -> Secret {
-    FleetKey::from_hex(key_hex)
-        .unwrap()
-        .seal(plaintext.as_bytes())
-        .unwrap()
 }
 
 fn perms() -> Perms {
@@ -171,7 +157,7 @@ fn a_sealed_file_reaches_the_host_as_plaintext() {
             &target,
             Text::composed(vec![
                 Chunk::Lit("password=".into()),
-                Chunk::Hole(seal(SECRET_PLAINTEXT, FLEET_KEY)),
+                Chunk::Hole(sealed(SECRET_PLAINTEXT)),
                 Chunk::Lit("\n".into()),
             ]),
         )]))
@@ -225,7 +211,7 @@ fn a_sealed_value_with_no_key_configured_is_a_fatal_failure_naming_the_flag() {
     let report = foreman
         .apply_manifest(&manifest(vec![file_glyph(
             &fixture.path("app.conf"),
-            Text::composed(vec![Chunk::Hole(seal(SECRET_PLAINTEXT, FLEET_KEY))]),
+            Text::composed(vec![Chunk::Hole(sealed(SECRET_PLAINTEXT))]),
         )]))
         .unwrap();
 
@@ -249,7 +235,7 @@ fn a_sealed_value_under_another_key_is_a_fatal_failure_naming_both_key_ids() {
     let report = foreman
         .apply_manifest(&manifest(vec![file_glyph(
             &fixture.path("app.conf"),
-            Text::composed(vec![Chunk::Hole(seal(SECRET_PLAINTEXT, FLEET_KEY))]),
+            Text::composed(vec![Chunk::Hole(sealed(SECRET_PLAINTEXT))]),
         )]))
         .unwrap();
 
@@ -350,7 +336,7 @@ fn no_plaintext_reaches_the_report_the_events_or_the_plan() {
             &target,
             Text::composed(vec![
                 Chunk::Lit("password=".into()),
-                Chunk::Hole(seal(SECRET_PLAINTEXT, FLEET_KEY)),
+                Chunk::Hole(sealed(SECRET_PLAINTEXT)),
                 Chunk::Lit("\n".into()),
             ]),
         ),
@@ -358,7 +344,7 @@ fn no_plaintext_reaches_the_report_the_events_or_the_plan() {
             path: line_target.clone(),
             line: Text::composed(vec![
                 Chunk::Lit("token=".into()),
-                Chunk::Hole(seal(SECRET_PLAINTEXT, FLEET_KEY)),
+                Chunk::Hole(sealed(SECRET_PLAINTEXT)),
             ]),
         },
     ]);
@@ -423,7 +409,7 @@ fn a_failed_write_of_a_sealed_file_reports_no_plaintext() {
             &format!("{blocked}/app.conf"),
             Text::composed(vec![
                 Chunk::Lit("password=".into()),
-                Chunk::Hole(seal(SECRET_PLAINTEXT, FLEET_KEY)),
+                Chunk::Hole(sealed(SECRET_PLAINTEXT)),
             ]),
         )]))
         .unwrap();
@@ -444,7 +430,7 @@ fn a_sealed_line_is_journalled_sealed_and_reverses_from_the_ciphertext() {
     let foreman = host_foreman(Some(&key));
     let line = Text::composed(vec![
         Chunk::Lit("token=".into()),
-        Chunk::Hole(seal(SECRET_PLAINTEXT, FLEET_KEY)),
+        Chunk::Hole(sealed(SECRET_PLAINTEXT)),
     ]);
 
     let report = foreman
@@ -496,7 +482,7 @@ fn a_rotated_secrets_prior_plaintext_is_journalled_sealed_and_still_reverses() {
                 &target,
                 Text::composed(vec![
                     Chunk::Lit("password=".into()),
-                    Chunk::Hole(seal(plaintext, FLEET_KEY)),
+                    Chunk::Hole(sealed(plaintext)),
                 ]),
             )]))
             .unwrap();
@@ -549,7 +535,7 @@ fn a_sealed_files_mode_is_the_authored_one_and_is_set_before_the_rename() {
     let secret = || {
         Text::composed(vec![
             Chunk::Lit("password=".into()),
-            Chunk::Hole(seal(SECRET_PLAINTEXT, FLEET_KEY)),
+            Chunk::Hole(sealed(SECRET_PLAINTEXT)),
         ])
     };
 
@@ -601,7 +587,7 @@ fn a_sealed_line_creating_a_new_file_lands_at_the_umask_default() {
             path: target.clone(),
             line: Text::composed(vec![
                 Chunk::Lit("token=".into()),
-                Chunk::Hole(seal(SECRET_PLAINTEXT, FLEET_KEY)),
+                Chunk::Hole(sealed(SECRET_PLAINTEXT)),
             ]),
         }]))
         .unwrap();
@@ -643,14 +629,14 @@ fn nothing_golemd_persists_holds_the_plaintext() {
                     &target,
                     Text::composed(vec![
                         Chunk::Lit("password=".into()),
-                        Chunk::Hole(seal(plaintext, FLEET_KEY)),
+                        Chunk::Hole(sealed(plaintext)),
                     ]),
                 ),
                 Glyph::LineInFile {
                     path: line_target.clone(),
                     line: Text::composed(vec![
                         Chunk::Lit("token=".into()),
-                        Chunk::Hole(seal(plaintext, FLEET_KEY)),
+                        Chunk::Hole(sealed(plaintext)),
                     ]),
                 },
             ]))

@@ -10,6 +10,16 @@ use crate::journal::{AttemptPhase, GlyphOp, Inverse, Outcome, WalAction, WalStep
 use crate::planroom::{MemoryPlanRoom, PlanRoom};
 use crate::reconciler::{inverse_of, EnactError, EnactResult, Reconciler};
 use crate::report::{GlyphLine, ReconcileReport};
+use crate::secrets::Keyring;
+
+pub use scroll_format::testing::{sealed, FLEET_KEY};
+
+pub fn fleet_keyring() -> Keyring {
+    let key_dir = tempfile::tempdir().unwrap();
+    let key_file = key_dir.path().join("fleet.key");
+    std::fs::write(&key_file, FLEET_KEY).unwrap();
+    Keyring::from_key_file(&key_file).unwrap()
+}
 
 pub fn foreman_over<R: Reconciler + 'static>(room: Arc<MemoryPlanRoom>, reconciler: R) -> Foreman {
     Foreman::new("h1".into(), Box::new(room), Box::new(reconciler))

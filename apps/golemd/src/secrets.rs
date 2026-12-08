@@ -138,23 +138,12 @@ fn malformed_key(path: &Path, why: MalformedFleetKey) -> KeyFileError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const KEY: &str = "00112233445566778899aabbccddeeff\
-                       00112233445566778899aabbccddeeff\
-                       ffeeddccbbaa99887766554433221100\
-                       ffeeddccbbaa99887766554433221100";
+    use scroll_format::testing::{sealed, FLEET_KEY};
 
     fn key_file(dir: &tempfile::TempDir, hex: &str) -> std::path::PathBuf {
         let path = dir.path().join("fleet.key");
         std::fs::write(&path, hex).unwrap();
         path
-    }
-
-    fn sealed(plaintext: &str, key_hex: &str) -> Secret {
-        FleetKey::from_hex(key_hex)
-            .unwrap()
-            .seal(plaintext.as_bytes())
-            .unwrap()
     }
 
     fn message(result: EnactResult<Cow<'_, str>>) -> String {
@@ -174,10 +163,10 @@ mod tests {
     #[test]
     fn a_composed_value_joins_literals_and_opened_holes_in_order() {
         let dir = tempfile::tempdir().unwrap();
-        let keyring = Keyring::from_key_file(&key_file(&dir, KEY)).unwrap();
+        let keyring = Keyring::from_key_file(&key_file(&dir, FLEET_KEY)).unwrap();
         let text = Text::composed(vec![
             Chunk::Lit("password=".into()),
-            Chunk::Hole(sealed("hunter2", KEY)),
+            Chunk::Hole(sealed("hunter2")),
             Chunk::Lit("\n".into()),
         ]);
         assert_eq!(
@@ -189,7 +178,7 @@ mod tests {
     #[test]
     fn sealing_host_state_round_trips_and_never_holds_the_plaintext() {
         let dir = tempfile::tempdir().unwrap();
-        let keyring = Keyring::from_key_file(&key_file(&dir, KEY)).unwrap();
+        let keyring = Keyring::from_key_file(&key_file(&dir, FLEET_KEY)).unwrap();
         let sealed = keyring.seal("password=hunter2\n", "file:/etc/x").unwrap();
         assert!(matches!(sealed, Text::Composed(_)));
         assert!(!format!("{sealed:?}").contains("hunter2"));
@@ -202,7 +191,7 @@ mod tests {
     #[test]
     fn sealing_the_same_host_state_twice_gives_the_same_bytes() {
         let dir = tempfile::tempdir().unwrap();
-        let keyring = Keyring::from_key_file(&key_file(&dir, KEY)).unwrap();
+        let keyring = Keyring::from_key_file(&key_file(&dir, FLEET_KEY)).unwrap();
         assert_eq!(
             keyring.seal("same", "file:/etc/x").unwrap(),
             keyring.seal("same", "file:/etc/y").unwrap()
@@ -225,7 +214,7 @@ mod tests {
     #[test]
     fn a_known_key_seals_a_known_plaintext_to_known_bytes() {
         let dir = tempfile::tempdir().unwrap();
-        let keyring = Keyring::from_key_file(&key_file(&dir, KEY)).unwrap();
+        let keyring = Keyring::from_key_file(&key_file(&dir, FLEET_KEY)).unwrap();
         let sealed = keyring
             .seal("hunter2-correct-horse", "file:/etc/x")
             .unwrap();
@@ -245,15 +234,15 @@ mod tests {
     #[test]
     fn the_key_id_is_the_first_eight_bytes_of_the_keys_blake3() {
         let dir = tempfile::tempdir().unwrap();
-        let keyring = Keyring::from_key_file(&key_file(&dir, KEY)).unwrap();
-        let expected = hex::encode(&blake3::hash(&hex::decode(KEY).unwrap()).as_bytes()[..8]);
+        let keyring = Keyring::from_key_file(&key_file(&dir, FLEET_KEY)).unwrap();
+        let expected = hex::encode(&blake3::hash(&hex::decode(FLEET_KEY).unwrap()).as_bytes()[..8]);
         assert_eq!(keyring.key_id(), Some(expected.as_str()));
     }
 
     #[test]
     fn a_key_file_with_trailing_whitespace_still_loads() {
         let dir = tempfile::tempdir().unwrap();
-        let with_newline = key_file(&dir, &format!("{KEY}\n"));
+        let with_newline = key_file(&dir, &format!("{FLEET_KEY}\n"));
         assert!(Keyring::from_key_file(&with_newline).is_ok());
     }
 
@@ -276,7 +265,7 @@ mod tests {
 
     #[test]
     fn a_sealed_hole_with_no_key_names_both_ways_to_configure_one() {
-        let text = Text::composed(vec![Chunk::Hole(sealed("hunter2", KEY))]);
+        let text = Text::composed(vec![Chunk::Hole(sealed("hunter2"))]);
         let msg = message(Keyring::without_key().open(&text, "file:/etc/x"));
         assert!(msg.contains("--secrets-key-file"));
         assert!(msg.contains("[secrets] key_file"));
@@ -292,10 +281,10 @@ mod tests {
                      00112233445566778899aabbccddeeff\
                      00112233445566778899aabbccddeeff";
         let keyring = Keyring::from_key_file(&key_file(&dir, other)).unwrap();
-        let text = Text::composed(vec![Chunk::Hole(sealed("hunter2", KEY))]);
+        let text = Text::composed(vec![Chunk::Hole(sealed("hunter2"))]);
         let msg = message(keyring.open(&text, "file:/etc/x"));
         let manifest_key_id =
-            hex::encode(&blake3::hash(&hex::decode(KEY).unwrap()).as_bytes()[..8]);
+            hex::encode(&blake3::hash(&hex::decode(FLEET_KEY).unwrap()).as_bytes()[..8]);
         assert!(msg.contains(&manifest_key_id));
         assert!(msg.contains(keyring.key_id().unwrap()));
         assert!(!msg.contains("hunter2"));
@@ -304,7 +293,7 @@ mod tests {
     #[test]
     fn a_corrupt_ciphertext_is_refused_rather_than_written() {
         let dir = tempfile::tempdir().unwrap();
-        let keyring = Keyring::from_key_file(&key_file(&dir, KEY)).unwrap();
+        let keyring = Keyring::from_key_file(&key_file(&dir, FLEET_KEY)).unwrap();
         let text = Text::composed(vec![Chunk::Hole(Secret::Sealed {
             key_id: keyring.key_id().unwrap().to_string(),
             ciphertext: vec![0; 32],
@@ -315,7 +304,7 @@ mod tests {
     #[test]
     fn a_reference_names_its_provider_and_key_and_says_host_side_is_unbuilt() {
         let dir = tempfile::tempdir().unwrap();
-        let keyring = Keyring::from_key_file(&key_file(&dir, KEY)).unwrap();
+        let keyring = Keyring::from_key_file(&key_file(&dir, FLEET_KEY)).unwrap();
         let text = Text::composed(vec![Chunk::Hole(Secret::Reference {
             provider: "onepassword".into(),
             key: "DB_PASSWORD".into(),

@@ -12,6 +12,7 @@
 
 pub mod config;
 pub mod fake_reconciler;
+pub mod file_diff;
 pub mod foreman;
 pub mod host;
 pub mod http;

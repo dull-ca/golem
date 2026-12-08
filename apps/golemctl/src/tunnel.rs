@@ -370,30 +370,12 @@ fn free_loopback_port() -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::{fake_program, one_spawn_at_a_time};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     const PORT_LOTTERY_RETRIES: usize = 8;
-
-    // `GOLEMCTL_SSH` is not read here — each test passes its fake ssh
-    // explicitly — but the picked loopback port is a shared resource, so
-    // spawning one at a time keeps two tests from racing for the same one.
-    static ONE_SPAWN_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-    fn one_spawn_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-        ONE_SPAWN_AT_A_TIME
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn fake_ssh(dir: &Path, name: &str, body: &str) -> PathBuf {
-        let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
 
     // These tests assert on how a doomed ssh is *reported*, so they need the
     // failure, not the lottery: if the freshly-picked port is claimed by
@@ -415,7 +397,7 @@ mod tests {
         let _serial = one_spawn_at_a_time();
         let dir = tempfile::tempdir().unwrap();
         let argv = dir.path().join("argv");
-        let ssh = fake_ssh(
+        let ssh = fake_program(
             dir.path(),
             "record",
             &format!("printf '%s\\n' \"$@\" > {}\nexit 3", argv.display()),
@@ -453,7 +435,7 @@ mod tests {
     fn an_ssh_that_dies_before_the_forward_opens_carries_its_stderr() {
         let _serial = one_spawn_at_a_time();
         let dir = tempfile::tempdir().unwrap();
-        let ssh = fake_ssh(
+        let ssh = fake_program(
             dir.path(),
             "refuse",
             "echo 'ssh: connect to host scaly port 22: No route to host' >&2\nexit 255",
@@ -468,7 +450,7 @@ mod tests {
     fn an_ssh_that_never_opens_the_port_fails_when_the_budget_runs_out() {
         let _serial = one_spawn_at_a_time();
         let dir = tempfile::tempdir().unwrap();
-        let ssh = fake_ssh(dir.path(), "hang", "sleep 30");
+        let ssh = fake_program(dir.path(), "hang", "sleep 30");
         let err = failure_of(|| {
             Tunnel::open_within(
                 "golem@scaly",
@@ -526,7 +508,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let argv = dir.path().join("argv");
         let stand_down = dir.path().join("stand-down");
-        let ssh = fake_ssh(
+        let ssh = fake_program(
             dir.path(),
             "displaced",
             &format!(
@@ -595,7 +577,7 @@ mod tests {
             let argv = dir.join("argv");
             let bound = dir.join("bound");
             let cancelled = dir.join("cancelled");
-            let ssh = fake_ssh(
+            let ssh = fake_program(
                 dir,
                 "persisted",
                 &format!(
@@ -696,7 +678,7 @@ mod tests {
     fn a_dead_ssh_is_named_when_liveness_is_confirmed_before_the_first_request() {
         let _serial = one_spawn_at_a_time();
         let dir = tempfile::tempdir().unwrap();
-        let ssh = fake_ssh(dir.path(), "hang", "sleep 30");
+        let ssh = fake_program(dir.path(), "hang", "sleep 30");
         let mut tunnel = Tunnel {
             child: Command::new(ssh.to_str().unwrap())
                 .stdin(Stdio::null())

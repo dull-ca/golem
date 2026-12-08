@@ -127,6 +127,7 @@ a plan is safe to run while an apply is in flight.
 | --- | --- |
 | `--detail` | expand every group to one glyph per line with content ids |
 | `--against-host` | add a second block: the same glyphs checked against the live host — its filesystem, systemd, and dpkg, read right now — beside the journal-only diff |
+| `--diff` | show the contents of each changed `file` glyph as a diff, under its unit and its glyph line |
 | `--json` | emit golemd's response verbatim |
 
 `--against-host` costs more than the journal-only plan — it runs the same
@@ -163,6 +164,70 @@ command (exit `1`), unlike an ordinary `fleet plan`'s "always exits 0". A
 `409` on one host of a fleet mid-rollout is expected, not a sign anything is
 wrong; retry once that host's apply has settled.
 
+#### File diffs
+
+`--diff` adds one block after the plan steps. The block names each unit, then
+each changed `file` glyph in that unit, then the diff of that file. Each level
+has a larger indent, so each diff stays under the file it belongs to.
+
+```text
+  web/nginx
+    ~ replace /etc/nginx/site.conf
+        ! the file on the host differs from what golem last applied (contents, mode, or owner) — edited by hand
+        @@ -1,4 +1,4 @@
+         server {
+        -  listen 80;
+        +  listen 8080;
+           root /srv/www;
+         }
+```
+
+The old side is the contents that golem last applied, from the journal of
+`golemd`. The new side is the contents in the manifest. An `install` diffs
+against an empty file, even when a file that golem does not manage is
+already at that path. Use `--against-host` to find such a file. A `remove`
+diffs to an empty file. A `replace` that
+changes only the mode or the owner shows `the contents do not change`.
+
+The diff never shows the file that is on the host now. With `--diff`,
+`golemd` also compares the file on the host with what golem last applied. It
+sends back only the result of that comparison, not the contents. When the
+file differs or is missing, `golemctl` prints a `!` note under the file. That
+note tells you that a person or another tool changed the contents, the mode,
+or the owner of the file. The apply
+replaces or removes that change. A `?` note tells you that `golemd` could not
+do the comparison, for example because the file holds a secret that this host
+cannot open.
+
+A secret is never decrypted for the diff. Each secret shows as a placeholder,
+for example `‹secret: vault/db›`, or `‹secret: sealed under <key> #<hash>›`
+for a sealed value. The hash comes from the sealed bytes, so a changed secret
+still shows as a changed line.
+
+Control characters in the contents, such as the escape character, print as
+visible escapes like `\u{1b}`, so file contents cannot send commands to your
+terminal. A tab, a newline, and the carriage return of a CRLF line end print
+as they are.
+
+Binary contents, and contents larger than 64 KiB, are not diffed. `golemctl`
+prints one line with the size of each side instead.
+
+`golemctl` uses [difftastic](https://difftastic.wilfred.me.uk/) (`difft`) to
+draw the diff when `difft` is on your `PATH`. `difft` picks the language from
+the file name. When `difft` is not installed, `golemctl` draws a unified diff
+itself. When `difft` fails, `golemctl` prints `difft failed; showing the
+built-in diff` and draws its own diff. The `golem-tools` package ships `difft`,
+so `nix profile install .#golem-tools` puts it on your `PATH`. Without `difft`,
+`golemctl` uses its built-in diff.
+Both renderers follow the color rule of the plan: color only on a terminal,
+and never when `NO_COLOR` is set.
+
+A `--diff` plan reads the host, so the same `409` rule as `--against-host`
+applies to it. With `--json`, each changed file op carries a `diff` object
+with `last_applied`, `desired`, and `on_host`. A plan without `--diff` has no
+`diff` field. An older `golemd` ignores `--diff`. Then `golemctl` prints
+`golemd sent no file contents for --diff (an older golemd?)`.
+
 ### `golemctl fleet <apply|plan|status>`
 
 The same three readings, fanned out over every host in a TOML inventory,
@@ -171,8 +236,8 @@ manifest names no scroll for is **skipped untouched** — never POSTed to and
 not counted against the exit code. `fleet apply` exits 0 only if every host
 settled or was skipped.
 
-`fleet plan` takes `--against-host` the same way `plan` does, checked
-independently against each host's own live state.
+`fleet plan` takes `--against-host` and `--diff` the same way `plan` does,
+checked independently against each host's own journal and live state.
 
 ```bash
 golemctl fleet status
@@ -337,7 +402,7 @@ by name, every glyph that carries one. See
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `POST` | `/manifest` | Accept a binary manifest; select this host's scroll and start a reconcile. Answers `202 { reconcile_id }` — the reconcile runs detached. |
-| `POST` | `/plan` | Accept a binary manifest; answer what an apply would do. `?against_host=true` adds a second block checked against the live host. Writes nothing. |
+| `POST` | `/plan` | Accept a binary manifest; answer what an apply would do. `?against_host=true` adds a second block checked against the live host. `?diff=true` adds the last-applied and desired contents of each changed file, and a verdict on the live file. Writes nothing. |
 | `GET` | `/reconciles/latest?after=<seq>` | Progress for the newest attempt: its phase, and every event after `after`. |
 | `GET` | `/reconciles/:id?after=<seq>` | The same projection for one attempt by id. |
 | `GET` | `/state` | The current applied scroll and its content id. |

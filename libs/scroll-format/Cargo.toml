@@ -21,3 +21,6 @@ workspace-hack = { version = "0.1", path = "../workspace-hack" }
 [[test]]
 name = "fleet_key"
 required-features = ["secrets"]
+
+[dev-dependencies]
+scroll-format = { path = ".", features = ["testing"] }
