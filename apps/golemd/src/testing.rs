@@ -927,9 +927,6 @@ impl PlanRoom for HookedPlanRoom {
     ) -> anyhow::Result<()> {
         self.inner.record_push(hook, version, at)
     }
-    fn pushed_version(&self, hook: &str) -> anyhow::Result<Option<String>> {
-        self.inner.pushed_version(hook)
-    }
     fn recorded_push(&self, hook: &str) -> anyhow::Result<Option<crate::planroom::RecordedPush>> {
         self.inner.recorded_push(hook)
     }

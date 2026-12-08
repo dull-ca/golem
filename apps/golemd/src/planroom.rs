@@ -107,7 +107,6 @@ pub trait PlanRoom: Send + Sync {
     fn wal_steps_for(&self, reconcile_id: u64) -> Result<Vec<WalStep>>;
 
     fn record_push(&self, hook: &str, version: &str, at: DateTime<Utc>) -> Result<()>;
-    fn pushed_version(&self, hook: &str) -> Result<Option<String>>;
     fn recorded_push(&self, hook: &str) -> Result<Option<RecordedPush>>;
     fn mark_push_deployed(&self, hook: &str, image: &str, version: &str, tag: &str) -> Result<()>;
 }
@@ -186,9 +185,6 @@ impl<P: PlanRoom + ?Sized> PlanRoom for std::sync::Arc<P> {
     }
     fn record_push(&self, hook: &str, version: &str, at: DateTime<Utc>) -> Result<()> {
         (**self).record_push(hook, version, at)
-    }
-    fn pushed_version(&self, hook: &str) -> Result<Option<String>> {
-        (**self).pushed_version(hook)
     }
     fn recorded_push(&self, hook: &str) -> Result<Option<RecordedPush>> {
         (**self).recorded_push(hook)
@@ -467,17 +463,6 @@ impl PlanRoom for SqlitePlanRoom {
         )?;
         recording.commit()?;
         Ok(())
-    }
-
-    fn pushed_version(&self, hook: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT version FROM pushed_versions WHERE hook = ?1",
-            params![hook],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(Into::into)
     }
 
     fn recorded_push(&self, hook: &str) -> Result<Option<RecordedPush>> {
@@ -820,10 +805,6 @@ impl PlanRoom for MemoryPlanRoom {
             },
         );
         Ok(())
-    }
-
-    fn pushed_version(&self, hook: &str) -> Result<Option<String>> {
-        Ok(self.recorded_push(hook)?.map(|recorded| recorded.version))
     }
 
     fn recorded_push(&self, hook: &str) -> Result<Option<RecordedPush>> {
