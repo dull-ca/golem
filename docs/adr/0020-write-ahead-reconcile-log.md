@@ -26,6 +26,13 @@ golem wrote under unit directories, the restart is still a `Restart`-action WAL
 step outside the applied-set fold and outside rollback, and it is still
 idempotently re-driven on recovery.
 
+Amended by
+[ADR 0063](0063-a-declared-unit-restarts-inside-its-units-failure-domain.md)
+(2026-12-06): when the same leaf unit declares the unit, §5's restart is a step
+of that leaf, inside its failure domain and rollback. Recovery does not run an
+interrupted in-leaf restart again. It rolls back and restarts the unit on the
+restored file.
+
 ## Context
 
 golemd's write path today (`apps/golemd/src/foreman.rs::reconcile`) is:

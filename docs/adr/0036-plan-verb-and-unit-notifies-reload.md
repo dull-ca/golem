@@ -19,6 +19,12 @@ when it is latched. ADR 0057 argues why (`failed` means something already asked
 the unit to run) and records what that exposes. Everything else here, the absent
 `daemon-reload` included, is unchanged.
 
+Amended by
+[ADR 0063](0063-a-declared-unit-restarts-inside-its-units-failure-domain.md)
+(2026-12-06): when a leaf declares a unit and changes its file, the leaf
+restarts the unit, and a `notifies` of the same unit still reloads it at the
+end of the apply. "Restart wins" no longer holds for that unit.
+
 ## Context
 
 golemctl can apply a manifest and watch it enact, but cannot answer "what

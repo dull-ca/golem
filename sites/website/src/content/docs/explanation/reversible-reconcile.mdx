@@ -125,6 +125,11 @@ lets a kept failure resurface on the next reconcile instead of vanishing into
 "unchanged". Watch it happen in
 [A failing unit](/tutorials/a-failing-unit/).
 
+A leaf that changes a unit's file and declares that unit also restarts the
+unit as one of its own steps. If the unit does not start, the leaf fails, and
+`rollback` restores the file and restarts the unit on the old contents. See
+[`systemdService`](/reference/primitives/#systemdservice).
+
 ## Trying a change you are not sure of
 
 This is what makes an uncertain edit cheap. Say a host is settled on state X

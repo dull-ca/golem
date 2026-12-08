@@ -100,6 +100,7 @@ pub enum Action {
     Replace,
     Remove,
     Noop,
+    Restart,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -468,6 +469,7 @@ fn distinct_summary(ops: &[PlannedOp]) -> PlanSummary {
             Action::Replace => summary.replace += 1,
             Action::Remove => summary.remove += 1,
             Action::Noop => summary.noop += 1,
+            Action::Restart => {}
         }
     }
     summary
@@ -1002,6 +1004,7 @@ fn action_style(action: Action) -> (&'static str, &'static str, &'static str) {
         Action::Replace => ("~", "replace", YELLOW),
         Action::Remove => ("-", "remove", RED),
         Action::Noop => ("·", "noop", DIM),
+        Action::Restart => ("↻", "restart", CYAN),
     }
 }
 
@@ -1012,7 +1015,7 @@ fn action_style(action: Action) -> (&'static str, &'static str, &'static str) {
 fn kind_of(glyph_key: &str) -> GlyphKind {
     if glyph_key.starts_with("apt:") {
         GlyphKind::AptPackage
-    } else if glyph_key.starts_with("systemd:") {
+    } else if glyph_key.starts_with("systemd:") || glyph_key.starts_with("restart:") {
         GlyphKind::SystemdUnit
     } else if glyph_key.starts_with("fileline:") {
         GlyphKind::LineInFile
@@ -1071,7 +1074,10 @@ fn path_element(path: &str) -> Element {
 fn member_of(glyph_key: &str) -> String {
     match kind_of(glyph_key) {
         GlyphKind::AptPackage => glyph_key.trim_start_matches("apt:").to_string(),
-        GlyphKind::SystemdUnit => glyph_key.trim_start_matches("systemd:").to_string(),
+        GlyphKind::SystemdUnit => glyph_key
+            .trim_start_matches("systemd:")
+            .trim_start_matches("restart:")
+            .to_string(),
         GlyphKind::File => glyph_key.trim_start_matches("file:").to_string(),
         GlyphKind::LineInFile => {
             let rest = glyph_key.trim_start_matches("fileline:");
@@ -1316,6 +1322,26 @@ mod tests {
                 "  7 changes · 4 install, 2 replace, 1 remove · 1 unchanged",
             ]
             .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_restart_action_parses_and_renders_under_its_unit() {
+        let action: Action = serde_json::from_str("\"restart\"").unwrap();
+        let plan = install_only(vec![
+            op(
+                &["web"],
+                "file:/etc/containers/systemd/app.container",
+                Action::Replace,
+            ),
+            op(&["web"], "restart:app.service", action),
+        ]);
+
+        let rendered = render(&plan, &RenderOptions::default());
+
+        assert!(
+            rendered.contains("↻ restart 1 systemd unit  app.service (web)"),
+            "rendered was {rendered}"
         );
     }
 
