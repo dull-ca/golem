@@ -1090,7 +1090,6 @@ name = "golemctl"
 version = "0.5.0"
 dependencies = [
  "anyhow",
- "axum",
  "clap",
  "golemd",
  "iocraft",

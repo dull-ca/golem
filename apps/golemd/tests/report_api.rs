@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use golemd::config::{OnExhaustConfig, RetryConfig};
 use golemd::foreman::Foreman;
-use golemd::http;
 use golemd::journal::{GlyphOp, Outcome};
 use golemd::planroom::MemoryPlanRoom;
 use golemd::reconciler::{inverse_of, EnactError, EnactResult, Reconciler};
+use golemd::testing::serve;
 use scroll_format::testing::{self, apt, leaf};
 use scroll_format::{ContentId, Glyph};
 
@@ -36,19 +36,6 @@ fn manifest_bytes() -> Vec<u8> {
     testing::manifest_bytes(leaf("h1", vec![apt("bad")]))
 }
 
-async fn serve(foreman: Foreman) -> String {
-    let app = http::router(http::AppState {
-        foreman: Arc::new(foreman),
-        required_token: None,
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    format!("http://{addr}")
-}
-
 #[tokio::test]
 async fn a_failing_reconcile_settles_rolled_back_via_poll() {
     let foreman = Foreman::new(
@@ -64,7 +51,7 @@ async fn a_failing_reconcile_settles_rolled_back_via_poll() {
         on_exhaust: OnExhaustConfig::Rollback,
         ..Default::default()
     });
-    let base = serve(foreman).await;
+    let base = serve(Arc::new(foreman), None).await;
 
     let resp = reqwest::Client::new()
         .post(format!("{base}/manifest"))
@@ -102,7 +89,7 @@ async fn an_undecodable_manifest_is_a_structured_500() {
         Box::new(MemoryPlanRoom::new()),
         Box::new(FailOne { bad: "none".into() }),
     );
-    let base = serve(foreman).await;
+    let base = serve(Arc::new(foreman), None).await;
 
     let resp = reqwest::Client::new()
         .post(format!("{base}/manifest"))

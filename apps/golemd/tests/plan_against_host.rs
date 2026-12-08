@@ -3,12 +3,12 @@ use std::time::Duration;
 
 use golemd::fake_reconciler::FakeReconciler;
 use golemd::foreman::{Foreman, PlanScope};
-use golemd::http;
 use golemd::journal::{GlyphOp, Outcome};
 use golemd::plan_report::Observed;
 use golemd::planroom::MemoryPlanRoom;
 use golemd::reconciler::{inverse_of, EnactResult, Reconciler};
 use golemd::report::GlyphAction;
+use golemd::testing::{serve, serve_fresh};
 use scroll_format::testing::{apt, leaf, manifest_bytes, service};
 use scroll_format::{ContentId, Glyph};
 
@@ -65,39 +65,12 @@ async fn serve_gated() -> (
             release: std::sync::Mutex::new(release_rx),
         }),
     );
-    let app = http::router(http::AppState {
-        foreman: Arc::new(foreman),
-        required_token: None,
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    (format!("http://{addr}"), entered_rx, release_tx)
-}
-
-async fn serve(required_token: Option<&str>) -> String {
-    let foreman = Foreman::new(
-        "h1".into(),
-        Box::new(MemoryPlanRoom::new()),
-        Box::new(FakeReconciler::new()),
-    );
-    let app = http::router(http::AppState {
-        foreman: Arc::new(foreman),
-        required_token: required_token.map(|t| Arc::new(t.to_string())),
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    format!("http://{addr}")
+    (serve(Arc::new(foreman), None).await, entered_rx, release_tx)
 }
 
 #[tokio::test]
 async fn a_plan_with_no_query_string_is_journal_only() {
-    let base = serve(None).await;
+    let base = serve_fresh("h1", None).await;
 
     let resp = reqwest::Client::new()
         .post(format!("{base}/plan"))
@@ -116,7 +89,7 @@ async fn a_plan_with_no_query_string_is_journal_only() {
 
 #[tokio::test]
 async fn a_plan_with_against_host_true_reads_the_host() {
-    let base = serve(None).await;
+    let base = serve_fresh("h1", None).await;
 
     let resp = reqwest::Client::new()
         .post(format!("{base}/plan?against_host=true"))
@@ -134,7 +107,7 @@ async fn a_plan_with_against_host_true_reads_the_host() {
 
 #[tokio::test]
 async fn a_plan_with_against_host_false_is_journal_only() {
-    let base = serve(None).await;
+    let base = serve_fresh("h1", None).await;
 
     let resp = reqwest::Client::new()
         .post(format!("{base}/plan?against_host=false"))
@@ -156,7 +129,7 @@ async fn a_plan_with_against_host_false_is_journal_only() {
 /// does not assert what *should* happen.
 #[tokio::test]
 async fn a_malformed_against_host_value_is_recorded_not_assumed() {
-    let base = serve(None).await;
+    let base = serve_fresh("h1", None).await;
 
     let resp = reqwest::Client::new()
         .post(format!("{base}/plan?against_host=banana"))
@@ -171,7 +144,7 @@ async fn a_malformed_against_host_value_is_recorded_not_assumed() {
 
 #[tokio::test]
 async fn the_auth_gate_still_covers_the_host_plan() {
-    let base = serve(Some("secret")).await;
+    let base = serve_fresh("h1", Some("secret")).await;
 
     let no_token = reqwest::Client::new()
         .post(format!("{base}/plan?against_host=true"))

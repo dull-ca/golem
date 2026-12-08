@@ -32,6 +32,28 @@ pub fn fleet_keyring() -> Keyring {
     Keyring::from_key_file(&key_file).unwrap()
 }
 
+pub async fn serve(foreman: Arc<Foreman>, required_token: Option<&str>) -> String {
+    let app = crate::http::router(crate::http::AppState {
+        foreman,
+        required_token: required_token.map(|token| Arc::new(token.to_string())),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+pub async fn serve_fresh(host: &str, required_token: Option<&str>) -> String {
+    let foreman = Foreman::new(
+        host.to_string(),
+        Box::new(MemoryPlanRoom::new()),
+        Box::new(crate::fake_reconciler::FakeReconciler::new()),
+    );
+    serve(Arc::new(foreman), required_token).await
+}
+
 pub fn foreman_over<R: Reconciler + 'static>(room: Arc<MemoryPlanRoom>, reconciler: R) -> Foreman {
     Foreman::new("h1".into(), Box::new(room), Box::new(reconciler))
         .with_retry_config(rollback_on_exhaust(2))

@@ -360,7 +360,7 @@ fn unauthorized_error() -> anyhow::Error {
 mod tests {
     use super::*;
     use scroll_format::testing::{apt, leaf, manifest_bytes};
-    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::sync::{Mutex, MutexGuard};
 
     // The precedence tests set process-wide environment variables, so they hold
     // this for their whole body and restore what was there on the way out.
@@ -525,7 +525,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
         std::fs::write(&path, "secret\n").unwrap();
-        let base = serve_gated("h1", "secret").await;
+        let base = golemd::testing::serve_fresh("h1", Some("secret")).await;
         let target = Target {
             name: "h1".into(),
             endpoint: Endpoint::Http { url: base },
@@ -537,49 +537,13 @@ mod tests {
         assert_eq!(conn.get_json("status").await.unwrap()["host"], "h1");
     }
 
-    async fn serve_gated(name: &str, token: &str) -> String {
-        let foreman = golemd::foreman::Foreman::new(
-            name.to_string(),
-            Box::new(golemd::planroom::MemoryPlanRoom::new()),
-            Box::new(golemd::fake_reconciler::FakeReconciler::new()),
-        );
-        let app = golemd::http::router(golemd::http::AppState {
-            foreman: Arc::new(foreman),
-            required_token: Some(Arc::new(token.to_string())),
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        format!("http://{addr}")
-    }
-
-    async fn serve_ungated(name: &str) -> String {
-        let foreman = golemd::foreman::Foreman::new(
-            name.to_string(),
-            Box::new(golemd::planroom::MemoryPlanRoom::new()),
-            Box::new(golemd::fake_reconciler::FakeReconciler::new()),
-        );
-        let app = golemd::http::router(golemd::http::AppState {
-            foreman: Arc::new(foreman),
-            required_token: None,
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        format!("http://{addr}")
-    }
-
     fn plan_manifest_bytes() -> Vec<u8> {
         manifest_bytes(leaf("h1", vec![apt("ok")]))
     }
 
     #[tokio::test]
     async fn post_plan_without_against_host_sends_no_query_string() {
-        let base = serve_ungated("h1").await;
+        let base = golemd::testing::serve_fresh("h1", None).await;
         let target = http_target("h1", base);
         let conn = Conn::open(&target, &AuthSource::None).await.unwrap();
         let body = conn
@@ -593,7 +557,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_plan_with_against_host_sends_the_query_parameter() {
-        let base = serve_ungated("h1").await;
+        let base = golemd::testing::serve_fresh("h1", None).await;
         let target = http_target("h1", base);
         let conn = Conn::open(&target, &AuthSource::None).await.unwrap();
         let body = conn
@@ -607,7 +571,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_conn_carrying_the_right_token_reaches_a_gated_daemon() {
-        let base = serve_gated("h1", "secret").await;
+        let base = golemd::testing::serve_fresh("h1", Some("secret")).await;
         let target = http_target("h1", base);
         let conn = Conn::open(&target, &AuthSource::Token("secret".into()))
             .await
@@ -618,7 +582,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_401_error_names_the_env_vars_an_operator_can_set() {
-        let base = serve_gated("h1", "secret").await;
+        let base = golemd::testing::serve_fresh("h1", Some("secret")).await;
         let target = http_target("h1", base);
         let conn = Conn::open(&target, &AuthSource::None).await.unwrap();
         let err = conn.get_json("status").await.unwrap_err();

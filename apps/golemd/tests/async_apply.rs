@@ -5,14 +5,13 @@ use std::time::Duration;
 use golemd::config::RetryConfig;
 use golemd::foreman::Foreman;
 use golemd::host::CommandSink;
-use golemd::http;
 use golemd::journal::{GlyphOp, Outcome};
 use golemd::planroom::MemoryPlanRoom;
 use golemd::progress::{EventKind, EventLevel};
 use golemd::reconciler::{inverse_of, EnactError, EnactResult, Reconciler};
 use golemd::report::{FailClassReport, FailPhase};
 use golemd::testing::{
-    failed_units, foreman_over, keep_on_exhaust, rebuilt_latest_report, MemoryHost,
+    failed_units, foreman_over, keep_on_exhaust, rebuilt_latest_report, serve, MemoryHost,
 };
 use scroll_format::testing::{
     apt, file, leaf, manifest_bytes as manifest_bytes_of, quadlet_path, service,
@@ -146,19 +145,6 @@ fn manifest_bytes() -> Vec<u8> {
     manifest_bytes_of(leaf("h1", vec![apt("nginx")]))
 }
 
-async fn serve(foreman: Foreman) -> String {
-    let app = http::router(http::AppState {
-        foreman: Arc::new(foreman),
-        required_token: None,
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    format!("http://{addr}")
-}
-
 #[tokio::test]
 async fn apply_returns_202_then_polls_to_settled_with_report() {
     let foreman = Foreman::new("h1".into(), Box::new(MemoryPlanRoom::new()), Box::new(Ok1))
@@ -167,7 +153,7 @@ async fn apply_returns_202_then_polls_to_settled_with_report() {
             base_delay_ms: 0,
             ..Default::default()
         });
-    let base = serve(foreman).await;
+    let base = serve(Arc::new(foreman), None).await;
 
     let resp = reqwest::Client::new()
         .post(format!("{base}/manifest"))
@@ -220,7 +206,7 @@ async fn a_concurrent_post_while_run_reconcile_holds_the_write_lock_blocks_rathe
         base_delay_ms: 0,
         ..Default::default()
     });
-    let base = serve(foreman).await;
+    let base = serve(Arc::new(foreman), None).await;
 
     let first = reqwest::Client::new()
         .post(format!("{base}/manifest"))
@@ -271,16 +257,7 @@ async fn a_manifest_posted_against_an_unsettled_attempt_gets_a_real_http_409() {
     .await
     .unwrap();
 
-    let app = http::router(http::AppState {
-        foreman: foreman.clone(),
-        required_token: None,
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    let base = format!("http://{addr}");
+    let base = serve(foreman.clone(), None).await;
 
     let second = reqwest::Client::new()
         .post(format!("{base}/manifest"))
@@ -342,7 +319,7 @@ async fn latest_returns_the_most_recent_attempt() {
             base_delay_ms: 0,
             ..Default::default()
         });
-    let base = serve(foreman).await;
+    let base = serve(Arc::new(foreman), None).await;
     reqwest::Client::new()
         .post(format!("{base}/manifest"))
         .header("content-type", "application/octet-stream")

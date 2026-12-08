@@ -4,11 +4,11 @@ use std::time::{Duration, Instant};
 
 use golemd::foreman::Foreman;
 use golemd::planroom::{MemoryPlanRoom, PlanRoom, SqlitePlanRoom};
+use golemd::pushes::PushRejected;
 use golemd::testing::{
-    fleet_keyring, foreman_with_registry_over, h1_manifest, sealed, unit_path, FakeRegistry,
+    fleet_keyring, foreman_with_registry_over, h1_manifest, sealed, serve, unit_path, FakeRegistry,
     MemoryHost,
 };
-use golemd::{http, pushes::PushRejected};
 use scroll_format::testing::{
     apt, container_unit, container_unit_from, file, image_tag_from, leaf, pushed_by, quadlet_path,
     service,
@@ -87,17 +87,8 @@ impl Deref for Daemon {
 impl Daemon {
     async fn serving(units: Vec<Scroll>, fleet_token: Option<&str>) -> Daemon {
         let golemd = Golemd::running(units);
-        let app = http::router(http::AppState {
-            foreman: golemd.foreman.clone(),
-            required_token: fleet_token.map(|t| Arc::new(t.to_string())),
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
         Daemon {
-            base: format!("http://{addr}"),
+            base: serve(golemd.foreman.clone(), fleet_token).await,
             golemd,
         }
     }

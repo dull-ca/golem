@@ -16,17 +16,14 @@ use std::io::copy;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use golemctl::conn::{AuthSource, Conn};
 use golemctl::fleet;
 use golemctl::inventory::{self, Endpoint, Target};
 use golemctl::tunnel::{Tunnel, SSH_BIN_ENV};
-use golemd::fake_reconciler::FakeReconciler;
-use golemd::foreman::Foreman;
-use golemd::http;
-use golemd::planroom::MemoryPlanRoom;
+use golemd::testing::serve_fresh;
 
 const FORWARD_SPEC_ENV: &str = "GOLEMCTL_FAKE_SSH_FORWARD";
 const FORWARD_REMOTE_ENV: &str = "GOLEMCTL_FAKE_SSH_REMOTE";
@@ -167,21 +164,8 @@ const REFUSING_SSH: &str =
     "echo 'ssh: connect to host scaly port 22: No route to host' >&2\nexit 255";
 
 async fn serve_gated(host: &str, token: Option<&str>) -> u16 {
-    let foreman = Foreman::new(
-        host.to_string(),
-        Box::new(MemoryPlanRoom::new()),
-        Box::new(FakeReconciler::new()),
-    );
-    let app = http::router(http::AppState {
-        foreman: Arc::new(foreman),
-        required_token: token.map(|t| Arc::new(t.to_string())),
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    port
+    let base = serve_fresh(host, token).await;
+    reqwest::Url::parse(&base).unwrap().port().unwrap()
 }
 
 fn ssh_inventory(
