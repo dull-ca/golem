@@ -582,6 +582,23 @@ mod tests {
     }
 
     #[test]
+    fn a_journal_from_before_the_rollback_marker_rebuilds_a_reversed_unit_as_rolled_back() {
+        let steps = vec![
+            step(1, 0, "apt:nginx", WalStepState::Intended, &["h1"]),
+            step(2, 0, "apt:nginx", WalStepState::Done, &["h1"]),
+            step(3, 1, "apt:pg", WalStepState::Intended, &["h1"]),
+            step(4, 1, "apt:pg", WalStepState::Failed, &["h1"]),
+            step(5, 0, "apt:nginx", WalStepState::Reversed, &["h1"]),
+        ];
+
+        let report = rebuild_report(&attempt(AttemptPhase::Committed), &steps, revision());
+
+        let unit = &report.units[0];
+        assert_eq!(unit.outcome, UnitOutcome::RolledBack);
+        assert!(unit.failures[0].rolled_back);
+    }
+
+    #[test]
     fn repeated_intended_failed_brackets_count_rounds() {
         let steps = vec![
             step(1, 0, "apt:x", WalStepState::Intended, &["scaly"]),

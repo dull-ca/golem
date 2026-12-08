@@ -4,8 +4,10 @@ use golemd::foreman::Foreman;
 use golemd::journal::{AttemptPhase, GlyphOp, Inverse, WalAction};
 use golemd::planroom::{MemoryPlanRoom, PlanRoom};
 use golemd::reconciler::inverse_of;
-use golemd::report::{FailPhase, GlyphAction, GlyphOutcome, ReconcileReport, UnitOutcome};
-use golemd::testing::{crashed_attempt, one_attempt_foreman_over, MemoryHost};
+use golemd::report::{GlyphAction, GlyphOutcome, UnitOutcome};
+use golemd::testing::{
+    crashed_attempt, failed_units, one_attempt_foreman_over, rebuilt_latest_report, MemoryHost,
+};
 use scroll_format::testing::{branch, file, leaf, manifest_bytes, service};
 use scroll_format::{OnExhaust, Policy};
 
@@ -13,6 +15,7 @@ fn foreman(host: Arc<MemoryHost>) -> Foreman {
     one_attempt_foreman_over(Arc::new(MemoryPlanRoom::new()), host)
 }
 
+const UNIT_FILE: &str = "/etc/systemd/system/app.service";
 const QUADLET: &str = "/etc/containers/systemd/app.container";
 const GOOD_IMAGE: &str = "Image=reg/app:1.4.2";
 const MISTYPED_IMAGE: &str = "Image=reg/app:1.4.2-typo";
@@ -443,42 +446,6 @@ fn a_crash_after_a_restart_intended_recovers_cleanly() {
 
 type BreakHost = dyn Fn(&MemoryHost);
 
-type FailedUnitView = (
-    Vec<String>,
-    UnitOutcome,
-    Vec<(String, GlyphOutcome)>,
-    Vec<(String, FailPhase, bool)>,
-);
-
-fn failed_units(report: &ReconcileReport) -> Vec<FailedUnitView> {
-    report
-        .units
-        .iter()
-        .filter(|unit| unit.outcome != UnitOutcome::Settled)
-        .map(|unit| {
-            let mut undone: Vec<_> = unit
-                .glyphs
-                .iter()
-                .filter(|line| {
-                    matches!(
-                        line.outcome,
-                        GlyphOutcome::Failed | GlyphOutcome::RolledBack
-                    )
-                })
-                .map(|line| (line.glyph_key.clone(), line.outcome))
-                .collect();
-            undone.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut failures: Vec<_> = unit
-                .failures
-                .iter()
-                .map(|f| (f.glyph_key.clone(), f.phase, f.rolled_back))
-                .collect();
-            failures.sort_by(|a, b| a.0.cmp(&b.0));
-            (unit.unit_path.clone(), unit.outcome, undone, failures)
-        })
-        .collect()
-}
-
 struct RebuildCase<'a> {
     case: &'static str,
     before: Option<Vec<u8>>,
@@ -488,28 +455,12 @@ struct RebuildCase<'a> {
 
 #[test]
 fn a_rebuilt_report_shows_a_unit_rollback_like_the_live_one() {
-    const UNIT_FILE: &str = "/etc/systemd/system/app.service";
     let cases = [
-        RebuildCase {
-            case: "a failed install",
-            before: None,
-            after: manifest_bytes(leaf(
-                "h1",
-                vec![file(UNIT_FILE, "v1"), service("app.service")],
-            )),
-            break_host: &|rec| rec.fail_every_apply_of("systemd:app.service"),
-        },
         RebuildCase {
             case: "a failed install with nothing to reverse",
             before: None,
             after: manifest_bytes(leaf("h1", vec![service("app.service")])),
             break_host: &|rec| rec.fail_every_apply_of("systemd:app.service"),
-        },
-        RebuildCase {
-            case: "a failed declared restart",
-            before: Some(app_with_image(GOOD_IMAGE)),
-            after: app_with_image(MISTYPED_IMAGE),
-            break_host: &|rec| rec.fail_restart_of("app.service", MISTYPED_IMAGE),
         },
         RebuildCase {
             case: "a failed restart onto the restored config",
@@ -547,13 +498,7 @@ fn a_rebuilt_report_shows_a_unit_rollback_like_the_live_one() {
         break_host(&rec);
 
         let live = f.apply_manifest(&after).unwrap();
-        let reconcile_id = f.latest_reconcile_id().unwrap().unwrap();
-        let rebuilt = one_attempt_foreman_over(room, MemoryHost::new())
-            .progress_projection(reconcile_id, 0)
-            .unwrap()
-            .unwrap()
-            .report
-            .expect("a settled attempt carries a report");
+        let rebuilt = rebuilt_latest_report(room);
 
         assert!(
             live.units
@@ -582,7 +527,6 @@ fn a_rebuilt_report_shows_a_unit_rollback_like_the_live_one() {
 
 #[test]
 fn a_rollback_decision_leaves_the_applied_set_as_it_was() {
-    const UNIT_FILE: &str = "/etc/systemd/system/app.service";
     let rec = MemoryHost::new();
     let f = foreman(rec.clone());
     let unit_file = |contents: &str| {

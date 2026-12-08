@@ -9,7 +9,7 @@ use crate::foreman::Foreman;
 use crate::journal::{AttemptPhase, GlyphOp, Inverse, Outcome, WalAction, WalStepState};
 use crate::planroom::{MemoryPlanRoom, PlanRoom};
 use crate::reconciler::{inverse_of, EnactError, EnactResult, Reconciler};
-use crate::report::{GlyphLine, ReconcileReport};
+use crate::report::{FailPhase, GlyphLine, GlyphOutcome, ReconcileReport, UnitOutcome};
 use crate::secrets::Keyring;
 
 pub use scroll_format::testing::{sealed, FLEET_KEY};
@@ -61,6 +61,53 @@ pub fn line<'a>(report: &'a ReconcileReport, glyph_key: &str) -> &'a GlyphLine {
     lines(report, glyph_key)
         .next()
         .unwrap_or_else(|| panic!("no report line for {glyph_key}"))
+}
+
+pub fn rebuilt_latest_report(room: Arc<MemoryPlanRoom>) -> ReconcileReport {
+    let restarted = one_attempt_foreman_over(room, MemoryHost::new());
+    let reconcile_id = restarted.latest_reconcile_id().unwrap().unwrap();
+    restarted
+        .progress_projection(reconcile_id, 0)
+        .unwrap()
+        .unwrap()
+        .report
+        .expect("a settled attempt carries a report")
+}
+
+pub type FailedUnitView = (
+    Vec<String>,
+    UnitOutcome,
+    Vec<(String, GlyphOutcome)>,
+    Vec<(String, FailPhase, bool)>,
+);
+
+pub fn failed_units(report: &ReconcileReport) -> Vec<FailedUnitView> {
+    report
+        .units
+        .iter()
+        .filter(|unit| unit.outcome != UnitOutcome::Settled)
+        .map(|unit| {
+            let mut undone: Vec<_> = unit
+                .glyphs
+                .iter()
+                .filter(|line| {
+                    matches!(
+                        line.outcome,
+                        GlyphOutcome::Failed | GlyphOutcome::RolledBack
+                    )
+                })
+                .map(|line| (line.glyph_key.clone(), line.outcome))
+                .collect();
+            undone.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut failures: Vec<_> = unit
+                .failures
+                .iter()
+                .map(|f| (f.glyph_key.clone(), f.phase, f.rolled_back))
+                .collect();
+            failures.sort_by(|a, b| a.0.cmp(&b.0));
+            (unit.unit_path.clone(), unit.outcome, undone, failures)
+        })
+        .collect()
 }
 
 pub struct CrashedAttempt<'r> {
