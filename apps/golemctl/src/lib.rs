@@ -7,6 +7,8 @@ pub mod logsink;
 pub mod model;
 pub mod plan;
 pub mod poll;
+#[cfg(test)]
+mod test_support;
 pub mod tree;
 pub mod tunnel;
 pub mod view;

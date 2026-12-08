@@ -159,7 +159,12 @@ mod tests {
 
         let diff = file_diff(last_applied_file(&prior, &op), &op, None);
 
-        assert!(matches!(diff.last_applied, DiffSide::Text { .. }));
+        assert_eq!(
+            diff.last_applied,
+            DiffSide::Text {
+                text: "port=80\n".into()
+            }
+        );
         assert_eq!(diff.desired, DiffSide::Absent);
     }
 

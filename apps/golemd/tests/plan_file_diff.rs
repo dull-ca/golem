@@ -41,42 +41,49 @@ fn diff_after_applying(applied: Option<Glyph>, desired: Glyph, host: FakeReconci
 }
 
 #[test]
-fn a_replaced_file_diffs_what_golem_last_applied_against_the_desired_contents() {
+fn a_changed_file_diffs_its_last_applied_contents_and_says_what_the_host_holds() {
     let applied = file(APP_CONF, "port=80\n");
-    let host = keyed_fake().preexisting(&applied.key(), content_id_of_glyph(&applied));
-
-    let diff = diff_after_applying(Some(applied), file(APP_CONF, "port=8080\n"), host);
-
-    assert_eq!(diff.last_applied, text("port=80\n"));
-    assert_eq!(diff.desired, text("port=8080\n"));
-    assert_eq!(diff.on_host, Some(OnHost::Matches));
-}
-
-#[test]
-fn a_file_changed_on_the_host_since_the_last_apply_reports_the_hand_edit() {
-    let applied = file(APP_CONF, "port=80\n");
+    let as_applied = content_id_of_glyph(&applied);
     let edited_by_hand = content_id_of_glyph(&file(APP_CONF, "port=81\n"));
     let cases = [
         (
-            keyed_fake().preexisting(&applied.key(), edited_by_hand),
-            OnHost::Differs,
+            "unchanged since the apply",
+            Some(applied.clone()),
+            keyed_fake().preexisting(&applied.key(), as_applied),
+            text("port=80\n"),
+            Some(OnHost::Matches),
         ),
-        (keyed_fake(), OnHost::Missing),
+        (
+            "edited by hand",
+            Some(applied.clone()),
+            keyed_fake().preexisting(&applied.key(), edited_by_hand),
+            text("port=80\n"),
+            Some(OnHost::Differs),
+        ),
+        (
+            "removed by hand",
+            Some(applied.clone()),
+            keyed_fake(),
+            text("port=80\n"),
+            Some(OnHost::Missing),
+        ),
+        (
+            "never applied",
+            None,
+            keyed_fake().preexisting(&applied.key(), as_applied),
+            DiffSide::Absent,
+            None,
+        ),
     ];
 
-    for (host, expected) in cases {
-        let diff = diff_after_applying(Some(applied.clone()), file(APP_CONF, "port=8080\n"), host);
-        assert_eq!(diff.on_host, Some(expected));
+    for (case, applied, host, last_applied, on_host) in cases {
+        let diff = diff_after_applying(applied, file(APP_CONF, "port=8080\n"), host);
+        assert_eq!(
+            (diff.last_applied, diff.desired, diff.on_host),
+            (last_applied, text("port=8080\n"), on_host),
+            "{case}"
+        );
     }
-}
-
-#[test]
-fn an_installed_file_diffs_against_nothing_and_asks_the_host_nothing() {
-    let diff = diff_after_applying(None, file(APP_CONF, "port=80\n"), keyed_fake());
-
-    assert_eq!(diff.last_applied, DiffSide::Absent);
-    assert_eq!(diff.desired, text("port=80\n"));
-    assert_eq!(diff.on_host, None);
 }
 
 #[test]
@@ -90,14 +97,14 @@ fn a_sealed_file_shows_placeholders_and_never_its_plaintext() {
             ]),
         )
     };
-    let applied = sealed_file("old-hunter2");
-    let host = keyed_fake().preexisting(&applied.key(), content_id_of_glyph(&applied));
-
-    let diff = diff_after_applying(Some(applied), sealed_file("new-hunter2"), host);
+    let diff = diff_after_applying(
+        Some(sealed_file("old-hunter2")),
+        sealed_file("new-hunter2"),
+        keyed_fake(),
+    );
 
     let json = serde_json::to_string(&diff).unwrap();
     assert!(!json.contains("hunter2"), "{json}");
     assert!(json.contains("password=‹secret: sealed under"), "{json}");
     assert_ne!(diff.last_applied, diff.desired);
-    assert_eq!(diff.on_host, Some(OnHost::Matches));
 }

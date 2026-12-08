@@ -368,32 +368,14 @@ fn free_loopback_port() -> Result<u16> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::{fake_program, one_spawn_at_a_time};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     const PORT_LOTTERY_RETRIES: usize = 8;
-
-    // `GOLEMCTL_SSH` is not read here — each test passes its fake ssh
-    // explicitly — but the picked loopback port is a shared resource, so
-    // spawning one at a time keeps two tests from racing for the same one.
-    static ONE_SPAWN_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-    pub(crate) fn one_spawn_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-        ONE_SPAWN_AT_A_TIME
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub(crate) fn fake_program(dir: &Path, name: &str, body: &str) -> PathBuf {
-        let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
 
     // These tests assert on how a doomed ssh is *reported*, so they need the
     // failure, not the lottery: if the freshly-picked port is claimed by

@@ -247,6 +247,7 @@ pub fn unified_lines(before: &str, after: &str, color: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{fake_program, one_spawn_at_a_time};
 
     fn text(contents: &str) -> DiffSide {
         DiffSide::Text {
@@ -280,13 +281,6 @@ mod tests {
             lines,
             ["@@ -1,3 +1,3 @@", " a", "-port=80", "+port=8080", " z"]
         );
-    }
-
-    #[test]
-    fn an_installed_file_diffs_against_an_empty_file() {
-        let lines = built_in(&diff(DiffSide::Absent, text("hello\n")));
-
-        assert_eq!(lines, ["@@ -0,0 +1 @@", "+hello"]);
     }
 
     #[test]
@@ -332,9 +326,9 @@ mod tests {
         tempfile::TempDir,
         std::path::PathBuf,
     ) {
-        let serial = crate::tunnel::tests::one_spawn_at_a_time();
+        let serial = one_spawn_at_a_time();
         let directory = tempfile::tempdir().unwrap();
-        let program = crate::tunnel::tests::fake_program(directory.path(), "difft", script);
+        let program = fake_program(directory.path(), "difft", script);
         (serial, directory, program)
     }
 

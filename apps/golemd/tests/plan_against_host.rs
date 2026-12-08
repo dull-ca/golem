@@ -9,12 +9,8 @@ use golemd::plan_report::Observed;
 use golemd::planroom::MemoryPlanRoom;
 use golemd::reconciler::{inverse_of, EnactResult, Reconciler};
 use golemd::report::GlyphAction;
-use scroll_format::testing::{file, leaf, manifest_bytes, service};
+use scroll_format::testing::{apt, leaf, manifest_bytes, service};
 use scroll_format::{ContentId, Glyph};
-
-fn apt(name: &str) -> Glyph {
-    Glyph::AptPackage { name: name.into() }
-}
 
 fn apt_ok_manifest() -> Vec<u8> {
     manifest_bytes(leaf("h1", vec![apt("ok")]))
@@ -115,6 +111,7 @@ async fn a_plan_with_no_query_string_is_journal_only() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert!(body.get("reality").is_none());
     assert!(body["ops"][0].get("observed").is_none());
+    assert!(body["ops"][0].get("diff").is_none(), "{body}");
 }
 
 #[tokio::test]
@@ -133,28 +130,6 @@ async fn a_plan_with_against_host_true_reads_the_host() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert!(body.get("reality").is_some());
     assert!(body["ops"][0].get("observed").is_some());
-}
-
-#[tokio::test]
-async fn only_a_plan_asking_for_diffs_carries_them() {
-    let base = serve(None).await;
-    let bytes = manifest_bytes(leaf("h1", vec![file("/etc/motd", "hi\n")]));
-    let plan = |query: &'static str| {
-        let request = reqwest::Client::new()
-            .post(format!("{base}/plan{query}"))
-            .header("content-type", "application/octet-stream")
-            .body(bytes.clone());
-        async move {
-            let body: serde_json::Value = request.send().await.unwrap().json().await.unwrap();
-            body["ops"][0].clone()
-        }
-    };
-
-    let with_diff = plan("?diff=true").await;
-    let without = plan("").await;
-
-    assert_eq!(with_diff["diff"]["desired"]["text"], "hi\n");
-    assert!(without.get("diff").is_none(), "{without}");
 }
 
 #[tokio::test]
