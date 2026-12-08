@@ -36,6 +36,7 @@ use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
+use crate::account_ids::{AccountIds, IdAssignment, NoUsersd};
 use crate::config::{EnactConfig, OnExhaustConfig, RetryConfig};
 use crate::file_diff::{self, FileDiffs, OnHost};
 use crate::image_tags::{
@@ -66,6 +67,7 @@ use crate::report::{
 };
 use crate::secrets::Keyring;
 use crate::wal::applied_outcomes;
+use usersd_wire::DeclarationResult;
 
 /// The retryability of one failed enact call, tracked in memory across a unit's
 /// retry rounds. The WAL records the `Failed` bracket (crash-recovery truth) but
@@ -120,6 +122,45 @@ pub(crate) struct UnitFailure {
     pub message: String,
     pub rolled_back: bool,
     pub details: Option<String>,
+}
+
+struct DeclarationClaims {
+    results: std::collections::BTreeMap<String, DeclarationResult>,
+    written: Mutex<std::collections::BTreeMap<String, Inverse>>,
+}
+
+impl DeclarationClaims {
+    fn result_of<'o>(&self, op: &'o GlyphOp) -> Option<(&'o str, &DeclarationResult)> {
+        let (GlyphOp::Install { glyph, .. } | GlyphOp::Replace { glyph, .. }) = op else {
+            return None;
+        };
+        self.result_for(glyph)
+    }
+
+    fn unchanged_failure_of(&self, op: &GlyphOp) -> Option<&str> {
+        let GlyphOp::Noop { glyph, .. } = op else {
+            return None;
+        };
+        match self.result_for(glyph) {
+            Some((_, DeclarationResult::Failed { reason })) => Some(reason),
+            _ => None,
+        }
+    }
+
+    fn result_for<'g>(&self, glyph: &'g Glyph) -> Option<(&'g str, &DeclarationResult)> {
+        let Glyph::Filesystem {
+            path,
+            entry: Entry::File { .. },
+        } = glyph
+        else {
+            return None;
+        };
+        self.results.get(path).map(|result| (path.as_str(), result))
+    }
+
+    fn claim(&self, path: &str) -> Option<Inverse> {
+        self.written.lock().unwrap().remove(path)
+    }
 }
 
 /// A leaf unit's fate: the failures it could not settle, whether its
@@ -185,6 +226,7 @@ pub struct Foreman {
     progress: ProgressRegistry,
     reports: Mutex<std::collections::BTreeMap<u64, ReconcileReport>>,
     tags: Box<dyn TagLister>,
+    ids: Box<dyn AccountIds>,
     poll_clock: Mutex<PollClock>,
     keyring: Keyring,
     unusable_hook_warnings: UnusableHookWarnings,
@@ -270,6 +312,7 @@ impl Foreman {
             progress: ProgressRegistry::new(),
             reports: Mutex::new(std::collections::BTreeMap::new()),
             tags: Box::new(NoRegistry::because("no tag lister configured")),
+            ids: Box::new(NoUsersd::because("no golem-usersd configured")),
             poll_clock: Mutex::new(PollClock::default()),
             keyring: Keyring::without_key(),
             unusable_hook_warnings: UnusableHookWarnings::default(),
@@ -306,6 +349,11 @@ impl Foreman {
 
     pub fn with_tag_lister(mut self, tags: Box<dyn TagLister>) -> Self {
         self.tags = tags;
+        self
+    }
+
+    pub fn with_account_ids(mut self, ids: Box<dyn AccountIds>) -> Self {
+        self.ids = ids;
         self
     }
 
@@ -500,6 +548,8 @@ impl Foreman {
             &desired.scroll,
             self.tags.as_ref(),
             &PlanroomPushes::over(self.planroom.as_ref()),
+            self.ids.as_ref(),
+            IdAssignment::LookUpOnly,
         );
         let held = &resolved.failures;
         let units = resolved.scroll.leaf_units();
@@ -559,6 +609,7 @@ impl Foreman {
                 let planned_op = match &observations {
                     Some(observations) => planned_op
                         .observed_as(observations.get(&op.key()))
+                        .detailed_as(observations.detail(&op.key()))
                         .started_if_declared_service_is_down(op),
                     None => planned_op,
                 };
@@ -750,6 +801,8 @@ impl Foreman {
                     &desired.scroll,
                     self.tags.as_ref(),
                     &PlanroomPushes::over(self.planroom.as_ref()),
+                    self.ids.as_ref(),
+                    IdAssignment::AssignNew,
                 )
             }
             ReconcileScope::Units {
@@ -761,6 +814,8 @@ impl Foreman {
                 }),
                 self.tags.as_ref(),
                 &PlanroomPushes::over(self.planroom.as_ref()),
+                self.ids.as_ref(),
+                IdAssignment::AssignNew,
                 listed_by_the_poll,
             ),
         };
@@ -833,17 +888,22 @@ impl Foreman {
         // successful fallback is never discarded; the `Err` arm below is reached
         // only by a caught reconciler panic, for which the set starts empty and the
         // per-unit applies classify the failure as before.
-        let batch_installed = match self.reconciler.prepare(&enacting_ops) {
-            Ok(outcome) => outcome.batch_installed,
+        let prepared = match self.reconciler.prepare(&enacting_ops) {
+            Ok(outcome) => outcome,
             Err(e) => {
                 warn!(
                     error = %format!("{e:?}"),
                     "prepare pre-pass reported a failure; per-unit enact will classify"
                 );
-                std::collections::HashSet::new()
+                crate::reconciler::PrepareOutcome::default()
             }
         };
-        let batch_installed: Mutex<std::collections::HashSet<String>> = Mutex::new(batch_installed);
+        let batch_installed: Mutex<std::collections::HashSet<String>> =
+            Mutex::new(prepared.batch_installed);
+        let declarations = DeclarationClaims {
+            results: prepared.declarations,
+            written: Mutex::new(prepared.declarations_written),
+        };
         let succeeded: Mutex<std::collections::HashSet<(String, ContentId)>> =
             Mutex::new(std::collections::HashSet::new());
         let converge_claimed: Mutex<std::collections::HashSet<String>> =
@@ -883,6 +943,7 @@ impl Foreman {
                         &shared[idx],
                         &succeeded,
                         &batch_installed,
+                        &declarations,
                         &converge_claimed,
                         &prior,
                         &unit.path,
@@ -910,6 +971,12 @@ impl Foreman {
                 .map_err(ForemanError::Internal)?,
             ReconcileScope::Units { .. } => Vec::new(),
         };
+        let removed: Vec<Glyph> = enacting_ops
+            .iter()
+            .chain(vanished_removes.iter().flat_map(|group| group.ops.iter()))
+            .filter(|op| matches!(op, GlyphOp::Remove { .. }))
+            .map(|op| op.glyph().clone())
+            .collect();
         for group in vanished_removes {
             let effective = resolve_retry(&self.retry, &group.policy_chain);
             let shared = vec![false; group.ops.len()];
@@ -921,6 +988,7 @@ impl Foreman {
                     &shared,
                     &succeeded,
                     &batch_installed,
+                    &declarations,
                     &converge_claimed,
                     &prior,
                     &group.unit_path,
@@ -929,6 +997,9 @@ impl Foreman {
                 )
                 .map_err(ForemanError::Internal)?;
             unit_reports.push(unit_report_from(result));
+        }
+        if !removed.is_empty() {
+            self.reconciler.resync_user_declarations(&removed);
         }
 
         if let Some(reloads) = self
@@ -1199,6 +1270,8 @@ impl Foreman {
             &due_scroll,
             self.tags.as_ref(),
             &PlanroomPushes::over(self.planroom.as_ref()),
+            self.ids.as_ref(),
+            IdAssignment::LookUpOnly,
             &mut listings,
         );
         let held = &resolved.failures;
@@ -1213,25 +1286,29 @@ impl Foreman {
             .collect();
         let ops: Vec<GlyphOp> = placed.iter().map(|(_, op)| op.clone()).collect();
         let observations = self.observe_against_host(before, || self.reconciler.observe(&ops))?;
-        let has_work = placed.iter().any(|(unit_path, op)| {
-            let action = PlannedOp::of(unit_path, op)
-                .observed_as(observations.get(&op.key()))
-                .started_if_declared_service_is_down(op)
-                .action;
-            if held.contains_key(*unit_path) {
-                action == GlyphAction::Start
-            } else {
-                action != GlyphAction::Noop
-            }
-        });
+        let has_work = !resolved.awaiting_an_id.is_empty()
+            || placed.iter().any(|(unit_path, op)| {
+                let action = PlannedOp::of(unit_path, op)
+                    .observed_as(observations.get(&op.key()))
+                    .started_if_declared_service_is_down(op)
+                    .action;
+                if held.contains_key(*unit_path) {
+                    action == GlyphAction::Start
+                } else {
+                    action != GlyphAction::Noop
+                }
+            });
         let held_units = held
             .keys()
-            .filter(|unit_path| !resolved.awaiting_a_new_push.contains(*unit_path))
+            .filter(|unit_path| {
+                !resolved.awaiting_a_new_push.contains(*unit_path)
+                    && !resolved.awaiting_an_id.contains(*unit_path)
+            })
             .cloned()
             .collect();
         if !has_work {
             for (unit_path, reason) in held {
-                warn!(unit = ?unit_path, reason = %reason, "poll skipped a held unit; image tag unresolved");
+                warn!(unit = ?unit_path, reason = %reason, "poll skipped a held unit; host value unresolved");
             }
             return Ok(PollFinding {
                 work: None,
@@ -1412,6 +1489,7 @@ impl Foreman {
         shared: &[bool],
         succeeded: &Mutex<std::collections::HashSet<(String, ContentId)>>,
         batch_installed: &Mutex<std::collections::HashSet<String>>,
+        declarations: &DeclarationClaims,
         converge_claimed: &Mutex<std::collections::HashSet<String>>,
         prior: &[Outcome],
         unit_path: &[String],
@@ -1441,6 +1519,7 @@ impl Foreman {
                         shared[offset],
                         succeeded,
                         batch_installed,
+                        declarations,
                         converge_claimed,
                         prior,
                         unit_path,
@@ -1504,6 +1583,7 @@ impl Foreman {
                             shared[offset],
                             succeeded,
                             batch_installed,
+                            declarations,
                             converge_claimed,
                             prior,
                             unit_path,
@@ -1801,6 +1881,7 @@ impl Foreman {
         shared: bool,
         succeeded: &Mutex<std::collections::HashSet<(String, ContentId)>>,
         batch_installed: &Mutex<std::collections::HashSet<String>>,
+        declarations: &DeclarationClaims,
         converge_claimed: &Mutex<std::collections::HashSet<String>>,
         prior: &[Outcome],
         unit_path: &[String],
@@ -1817,6 +1898,17 @@ impl Foreman {
                 debug!(key = %op.key(), "noop; another unit converges this service");
                 return Ok(StepClass::Ok);
             }
+        }
+        if let Some(reason) = declarations.unchanged_failure_of(op) {
+            return self.fail_declaration(
+                reconcile_id,
+                ord,
+                op,
+                Inverse::Nothing,
+                reason,
+                unit_path,
+                round,
+            );
         }
         if matches!(op, GlyphOp::Noop { .. }) {
             return self.enact_one(reconcile_id, ord, op, prior, unit_path, round);
@@ -1838,12 +1930,35 @@ impl Foreman {
         } = op
         {
             if batch_installed.lock().unwrap().remove(name) {
-                let class = self.enact_claimed(reconcile_id, ord, op, glyph, unit_path)?;
+                let inverse = crate::reconciler::inverse_of(glyph);
+                let class = self.enact_claimed(reconcile_id, ord, op, &inverse, unit_path)?;
                 if shared && matches!(class, StepClass::Ok) {
                     succeeded.lock().unwrap().insert(pair);
                 }
                 return Ok(class);
             }
+        }
+        if let Some((path, result)) = declarations.result_of(op) {
+            let claimed = declarations.claim(path);
+            let class = match (result, claimed) {
+                (DeclarationResult::Failed { reason }, claimed) => self.fail_declaration(
+                    reconcile_id,
+                    ord,
+                    op,
+                    claimed.unwrap_or(Inverse::Nothing),
+                    reason,
+                    unit_path,
+                    round,
+                )?,
+                (_, Some(inverse)) => {
+                    self.enact_claimed(reconcile_id, ord, op, &inverse, unit_path)?
+                }
+                (_, None) => self.enact_one(reconcile_id, ord, op, prior, unit_path, round)?,
+            };
+            if shared && matches!(class, StepClass::Ok) {
+                succeeded.lock().unwrap().insert(pair);
+            }
+            return Ok(class);
         }
         let class = self.enact_one(reconcile_id, ord, op, prior, unit_path, round)?;
         if shared && matches!(class, StepClass::Ok) {
@@ -1915,10 +2030,9 @@ impl Foreman {
         reconcile_id: u64,
         ord: u64,
         op: &GlyphOp,
-        glyph: &Glyph,
+        inverse: &Inverse,
         unit_path: &[String],
     ) -> Result<StepClass> {
-        let inverse = crate::reconciler::inverse_of(glyph);
         self.planroom.append_wal_step(
             reconcile_id,
             ord,
@@ -1926,7 +2040,7 @@ impl Foreman {
             WalAction::Apply,
             WalStepState::Intended,
             op,
-            Some(&inverse),
+            Some(inverse),
             None,
             unit_path,
         )?;
@@ -1937,11 +2051,69 @@ impl Foreman {
             WalAction::Apply,
             WalStepState::Done,
             op,
-            Some(&inverse),
+            Some(inverse),
             Some(true),
             unit_path,
         )?;
         Ok(StepClass::Ok)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fail_declaration(
+        &self,
+        reconcile_id: u64,
+        ord: u64,
+        op: &GlyphOp,
+        written: Inverse,
+        reason: &str,
+        unit_path: &[String],
+        round: u32,
+    ) -> Result<StepClass> {
+        self.planroom.append_wal_step(
+            reconcile_id,
+            ord,
+            &op.key(),
+            WalAction::Apply,
+            WalStepState::Intended,
+            op,
+            Some(&written),
+            None,
+            unit_path,
+        )?;
+        let unwritten = Outcome {
+            op: op.clone(),
+            cid: enacted_cid_of(op),
+            inverse: written.clone(),
+            changed: true,
+        };
+        let reason = match self.reconciler.reverse(&unwritten) {
+            Ok(()) => reason.to_string(),
+            Err(e) => format!(
+                "{reason}; golemd also could not take the declaration back: {}",
+                e.reason()
+            ),
+        };
+        let refused = EnactError::Fatal(reason);
+        self.planroom.append_wal_step_with_failure(
+            reconcile_id,
+            ord,
+            &op.key(),
+            WalAction::Apply,
+            WalStepState::Failed,
+            op,
+            None,
+            None,
+            unit_path,
+            Some(&step_failure(&refused, round)),
+        )?;
+        if written != Inverse::Nothing {
+            self.reconciler
+                .resync_user_declarations(std::slice::from_ref(op.glyph()));
+        }
+        let class = classify(refused);
+        log_step_failure(&op.key(), round, &class);
+        self.record_failure(reconcile_id, unit_path, &op.key(), &class);
+        Ok(class)
     }
 
     /// Enact one op once and return its classified [`StepClass`]. `Noop` touches
@@ -2280,7 +2452,7 @@ impl Foreman {
                     failure,
                 )?;
             }
-            warn!(glyph_key = %key, reason = %reason, "unit held; image tag unresolved");
+            warn!(glyph_key = %key, reason = %reason, "unit held; host value unresolved");
             self.progress
                 .record(reconcile_id, EventLevel::Warn, &unit.path, &key, reason);
             if let GlyphOp::Noop {
@@ -2624,13 +2796,16 @@ impl Foreman {
     fn rollback_attempt(&self, reconcile_id: u64) -> Result<()> {
         self.planroom
             .set_attempt_phase(reconcile_id, AttemptPhase::RollingBack)?;
+        let mut reversed = Vec::new();
         loop {
             let steps = self.planroom.wal_steps_for(reconcile_id)?;
             let Some(target) = next_reversible(&steps) else {
                 break;
             };
             self.reverse_target(reconcile_id, target)?;
+            reversed.push(target.op.glyph().clone());
         }
+        self.resync_after_rollback(&reversed);
         Ok(())
     }
 
@@ -2706,6 +2881,7 @@ impl Foreman {
     /// Scoping the search to this unit's path is what keeps a rolling-back unit from
     /// reversing a sibling's still-committing steps.
     fn rollback_unit(&self, reconcile_id: u64, unit_path: &[String]) -> Result<()> {
+        let mut reversed = Vec::new();
         loop {
             let steps = self.planroom.wal_steps_for(reconcile_id)?;
             let scoped: Vec<WalStep> = steps
@@ -2716,8 +2892,16 @@ impl Foreman {
                 break;
             };
             self.reverse_target(reconcile_id, &target)?;
+            reversed.push(target.op.glyph().clone());
         }
+        self.resync_after_rollback(&reversed);
         Ok(())
+    }
+
+    fn resync_after_rollback(&self, reversed: &[Glyph]) {
+        if !reversed.is_empty() {
+            self.reconciler.resync_user_declarations(reversed);
+        }
     }
 
     /// Settle any interrupted attempt, under the write lock. Called once at
@@ -2814,7 +2998,12 @@ impl Foreman {
                     let (inverse, changed) = match step.action {
                         WalAction::Apply => {
                             let o = outcome.expect("apply returns an outcome");
-                            (o.inverse, o.changed)
+                            match &step.inverse {
+                                Some(claimed) if !o.changed && *claimed != Inverse::Nothing => {
+                                    (claimed.clone(), true)
+                                }
+                                _ => (o.inverse, o.changed),
+                            }
                         }
                         WalAction::Reverse => {
                             (step.inverse.clone().unwrap_or(Inverse::Nothing), true)
@@ -6604,7 +6793,10 @@ mod tests {
                     }
                 }
             }
-            Ok(crate::reconciler::PrepareOutcome { batch_installed })
+            Ok(crate::reconciler::PrepareOutcome {
+                batch_installed,
+                ..Default::default()
+            })
         }
         fn apply(&self, glyph: &Glyph, cid: ContentId) -> EnactResult<Outcome> {
             let key = glyph.key();
@@ -6792,7 +6984,10 @@ mod tests {
                         }
                     }
                 }
-                Ok(crate::reconciler::PrepareOutcome { batch_installed })
+                Ok(crate::reconciler::PrepareOutcome {
+                    batch_installed,
+                    ..Default::default()
+                })
             }
             fn apply(&self, glyph: &Glyph, cid: ContentId) -> EnactResult<Outcome> {
                 let key = glyph.key();
@@ -6902,7 +7097,10 @@ mod tests {
                 installed.insert("podman".into());
                 let mut batch_installed = std::collections::HashSet::new();
                 batch_installed.insert("podman".to_string());
-                Ok(crate::reconciler::PrepareOutcome { batch_installed })
+                Ok(crate::reconciler::PrepareOutcome {
+                    batch_installed,
+                    ..Default::default()
+                })
             }
             fn apply(&self, glyph: &Glyph, cid: ContentId) -> EnactResult<Outcome> {
                 if let Glyph::SystemdService { unit } = glyph {

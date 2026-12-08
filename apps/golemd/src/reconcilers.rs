@@ -54,6 +54,8 @@ use crate::journal::{GlyphOp, Inverse, Outcome};
 use crate::observe::{Observation, Observations, Unknowable};
 use crate::reconciler::{EnactError, EnactResult, PrepareOutcome, Reconciler};
 use crate::secrets::Keyring;
+use crate::user_declarations::UserDeclarations;
+use usersd_wire::{DeclarationResult, UsersdClient};
 
 /// Enacts the four glyph kinds on a real host, driving apt and systemd through a
 /// [`CommandRunner`] `R` (the `system()` constructor uses the real one; tests
@@ -88,6 +90,7 @@ pub struct HostReconciler<R: CommandRunner> {
     daemon_reload: std::sync::Mutex<()>,
     line_locks:
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
+    declarations: Option<UserDeclarations>,
 }
 
 impl HostReconciler<SystemCommandRunner> {
@@ -104,12 +107,97 @@ impl<R: CommandRunner> HostReconciler<R> {
             apt: std::sync::Mutex::new(()),
             daemon_reload: std::sync::Mutex::new(()),
             line_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
+            declarations: None,
         }
     }
 
     pub fn with_keyring(mut self, keyring: Keyring) -> Self {
         self.keyring = keyring;
         self
+    }
+
+    pub fn with_usersd(
+        mut self,
+        client: std::sync::Arc<dyn UsersdClient>,
+        declaration_dir: impl Into<PathBuf>,
+    ) -> Self {
+        self.declarations = Some(UserDeclarations::new(client, declaration_dir));
+        self
+    }
+
+    fn prepare_apt_batch(&self, ops: &[GlyphOp]) -> std::collections::HashSet<String> {
+        let names = apt_install_names(ops);
+        if names.is_empty() {
+            return std::collections::HashSet::new();
+        }
+        let absent_before: Vec<String> = names
+            .iter()
+            .filter(|n| !self.apt_installed(n).unwrap_or(false))
+            .cloned()
+            .collect();
+        if let Err(e) = self.batch_install(&names) {
+            warn!(
+                error = %format!("{e:?}"),
+                "batch install (and its per-glyph fallback) reported a failure; \
+                 per-unit enact will classify the still-unresolved packages"
+            );
+        }
+        let mut batch_installed = std::collections::HashSet::new();
+        for name in absent_before {
+            if self.apt_installed(&name).unwrap_or(false) {
+                batch_installed.insert(name);
+            }
+        }
+        batch_installed
+    }
+
+    fn prepare_declarations(
+        &self,
+        ops: &[GlyphOp],
+    ) -> (
+        std::collections::BTreeMap<String, Inverse>,
+        std::collections::BTreeMap<String, DeclarationResult>,
+    ) {
+        let mut written = std::collections::BTreeMap::new();
+        let Some(declarations) = &self.declarations else {
+            return (written, std::collections::BTreeMap::new());
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut paths: Vec<String> = Vec::new();
+        for op in ops {
+            let Some(path) = declarations.declared_path(op.glyph()) else {
+                continue;
+            };
+            if !seen.insert(path.to_string()) {
+                continue;
+            }
+            match op {
+                GlyphOp::Noop { .. } => paths.push(path.to_string()),
+                GlyphOp::Install { cid, glyph }
+                | GlyphOp::Replace {
+                    new_cid: cid,
+                    glyph,
+                    ..
+                } => match self.apply(glyph, *cid) {
+                    Ok(outcome) => {
+                        paths.push(path.to_string());
+                        if outcome.changed {
+                            written.insert(path.to_string(), outcome.inverse);
+                        }
+                    }
+                    Err(e) => warn!(
+                        %path,
+                        error = %e.reason(),
+                        "writing a user declaration failed; its unit will classify the failure"
+                    ),
+                },
+                GlyphOp::Remove { .. } => {}
+            }
+        }
+        if paths.is_empty() {
+            return (written, std::collections::BTreeMap::new());
+        }
+        (written, declarations.sync(&paths))
     }
 
     /// Install `names` in one `apt-get install` invocation, falling back to a
@@ -582,6 +670,24 @@ impl<R: CommandRunner> HostReconciler<R> {
         }
     }
 
+    fn declaration_verdict(
+        &self,
+        op: &GlyphOp,
+        file_verdict: Observation,
+        checked: &mut Option<crate::user_declarations::CheckedDeclarations>,
+    ) -> Option<(Observation, Option<String>)> {
+        let declarations = self.declarations.as_ref()?;
+        let path = declarations.declared_path(op.glyph())?;
+        if matches!(op, GlyphOp::Remove { .. }) || file_verdict != Observation::Realized {
+            return None;
+        }
+        Some(
+            checked
+                .get_or_insert_with(|| declarations.check())
+                .observe(path),
+        )
+    }
+
     fn observe_systemd(&self, unit: &str, presence_only: bool) -> Observation {
         match self.observe_systemd_verdict(unit, presence_only) {
             Ok(observation) => observation,
@@ -673,29 +779,13 @@ impl<R: CommandRunner> Reconciler for HostReconciler<R> {
     /// the set, and its later per-unit `apply_apt` classifies the failure and
     /// retries the ordinary way.
     fn prepare(&self, ops: &[GlyphOp]) -> EnactResult<PrepareOutcome> {
-        let names = apt_install_names(ops);
-        if names.is_empty() {
-            return Ok(PrepareOutcome::default());
-        }
-        let absent_before: Vec<String> = names
-            .iter()
-            .filter(|n| !self.apt_installed(n).unwrap_or(false))
-            .cloned()
-            .collect();
-        if let Err(e) = self.batch_install(&names) {
-            warn!(
-                error = %format!("{e:?}"),
-                "batch install (and its per-glyph fallback) reported a failure; \
-                 per-unit enact will classify the still-unresolved packages"
-            );
-        }
-        let mut batch_installed = std::collections::HashSet::new();
-        for name in absent_before {
-            if self.apt_installed(&name).unwrap_or(false) {
-                batch_installed.insert(name);
-            }
-        }
-        Ok(PrepareOutcome { batch_installed })
+        let batch_installed = self.prepare_apt_batch(ops);
+        let (declarations_written, declarations) = self.prepare_declarations(ops);
+        Ok(PrepareOutcome {
+            batch_installed,
+            declarations,
+            declarations_written,
+        })
     }
 
     /// One pass over `ops`: the apt batch runs once up front
@@ -713,13 +803,20 @@ impl<R: CommandRunner> Reconciler for HostReconciler<R> {
         let mut line_cache: std::collections::BTreeMap<String, Result<Option<String>, ()>> =
             std::collections::BTreeMap::new();
         let apt_probe = self.observe_apt_batch(ops);
+        let mut checked = None;
         for op in ops {
             let key = op.key();
             if !seen.insert(key.clone()) {
                 continue;
             }
             let observation = self.observe_op(op, &mut line_cache, &apt_probe);
-            observations.record(key, observation);
+            match self.declaration_verdict(op, observation, &mut checked) {
+                Some((observation, Some(detail))) => {
+                    observations.record_with_detail(key, observation, detail)
+                }
+                Some((observation, None)) => observations.record(key, observation),
+                None => observations.record(key, observation),
+            }
         }
         observations
     }
@@ -755,6 +852,18 @@ impl<R: CommandRunner> Reconciler for HostReconciler<R> {
 
     fn restart_unit(&self, unit: &str) -> EnactResult<()> {
         self.try_restart(unit)
+    }
+
+    fn resync_user_declarations(&self, changed: &[Glyph]) {
+        let Some(declarations) = &self.declarations else {
+            return;
+        };
+        if changed
+            .iter()
+            .any(|glyph| declarations.declared_path(glyph).is_some())
+        {
+            declarations.resync();
+        }
     }
 
     fn converge_service(&self, unit: &str, sink: &mut CommandSink<'_>) -> EnactResult<bool> {
@@ -1019,8 +1128,7 @@ fn apply_symlink(path: &str, target: &str, cid: ContentId, glyph: &Glyph) -> Ena
         ))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let parent = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
-            fs::create_dir_all(parent)
-                .map_err(|e| EnactError::Retryable(format!("mkdir {}: {e}", parent.display())))?;
+            create_missing_components(&parent.to_string_lossy())?;
             std::os::unix::fs::symlink(target, path)
                 .map_err(|e| EnactError::Retryable(format!("symlink {path} -> {target}: {e}")))?;
             Ok(outcome(
@@ -1061,14 +1169,8 @@ fn observe_perms(path: &str) -> EnactResult<Perms> {
         fs::metadata(path).map_err(|e| EnactError::Retryable(format!("stat {path}: {e}")))?;
     Ok(Perms {
         mode: (meta.permissions().mode() & 0o7777) as u16,
-        owner: User::from_uid(Uid::from_raw(meta.uid()))
-            .ok()
-            .flatten()
-            .map(|u| u.name),
-        group: Group::from_gid(Gid::from_raw(meta.gid()))
-            .ok()
-            .flatten()
-            .map(|g| g.name),
+        owner: Some(owner_label(meta.uid())),
+        group: Some(group_label(meta.gid())),
     })
 }
 
@@ -1246,16 +1348,65 @@ fn apply_perms(path: &str, perms: &Perms) -> EnactResult<()> {
         .map_err(|e| EnactError::Retryable(format!("chmod {path}: {e}")))
 }
 
+fn ownership_of(path: &Path) -> EnactResult<(Uid, Gid)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path)
+        .map_err(|e| EnactError::Retryable(format!("stat {}: {e}", path.display())))?;
+    Ok((Uid::from_raw(meta.uid()), Gid::from_raw(meta.gid())))
+}
+
+fn existing_ownership(path: &Path) -> EnactResult<Option<(Uid, Gid)>> {
+    match fs::metadata(path) {
+        Ok(_) => ownership_of(path).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(EnactError::Retryable(format!(
+            "stat {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+fn chown_when_different(path: &Path, uid: Uid, gid: Gid) -> EnactResult<()> {
+    if ownership_of(path)? == (uid, gid) {
+        return Ok(());
+    }
+    chown(path, Some(uid), Some(gid))
+        .map_err(|e| EnactError::Retryable(format!("chown {}: {e}", path.display())))
+}
+
+fn unset_ownership_axes_from(existing: (Uid, Gid), perms: &Perms) -> (Option<Uid>, Option<Gid>) {
+    (
+        perms.owner.is_none().then_some(existing.0),
+        perms.group.is_none().then_some(existing.1),
+    )
+}
+
+fn owner_label(raw: u32) -> String {
+    User::from_uid(Uid::from_raw(raw))
+        .ok()
+        .flatten()
+        .map_or_else(|| raw.to_string(), |u| u.name)
+}
+
+fn group_label(raw: u32) -> String {
+    Group::from_gid(Gid::from_raw(raw))
+        .ok()
+        .flatten()
+        .map_or_else(|| raw.to_string(), |g| g.name)
+}
+
 fn resolve_uid(name: &str) -> EnactResult<Option<u32>> {
-    Ok(User::from_name(name)
+    let named = User::from_name(name)
         .map_err(|e| EnactError::Retryable(format!("resolve owner `{name}`: {e}")))?
-        .map(|u| u.uid.as_raw()))
+        .map(|u| u.uid.as_raw());
+    Ok(named.or_else(|| name.parse().ok()))
 }
 
 fn resolve_gid(name: &str) -> EnactResult<Option<u32>> {
-    Ok(Group::from_name(name)
+    let named = Group::from_name(name)
         .map_err(|e| EnactError::Retryable(format!("resolve group `{name}`: {e}")))?
-        .map(|g| g.gid.as_raw()))
+        .map(|g| g.gid.as_raw());
+    Ok(named.or_else(|| name.parse().ok()))
 }
 
 /// The path's missing ancestor components, created deepest-first: walk up to the
@@ -1274,9 +1425,16 @@ fn create_missing_components(path: &str) -> EnactResult<Vec<String>> {
         cursor = component.parent();
     }
     let mut created = Vec::with_capacity(missing.len());
+    let inherited = match missing.last().and_then(|outermost| outermost.parent()) {
+        Some(ancestor) if !ancestor.as_os_str().is_empty() => Some(ownership_of(ancestor)?),
+        _ => None,
+    };
     for component in missing.iter().rev() {
         fs::create_dir(component)
             .map_err(|e| EnactError::Retryable(format!("mkdir {}: {e}", component.display())))?;
+        if let Some((uid, gid)) = inherited {
+            chown_when_different(component, uid, gid)?;
+        }
     }
     for component in missing {
         created.push(component.to_string_lossy().into_owned());
@@ -1290,8 +1448,7 @@ fn create_missing_components(path: &str) -> EnactResult<Vec<String>> {
 fn write_file_atomic(path: &str, contents: &str, perms: &Perms) -> EnactResult<()> {
     let target = Path::new(path);
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(dir)
-        .map_err(|e| EnactError::Retryable(format!("mkdir {}: {e}", dir.display())))?;
+    create_missing_components(&dir.to_string_lossy())?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)
         .map_err(|e| EnactError::Retryable(format!("temp in {}: {e}", dir.display())))?;
     temp.write_all(contents.as_bytes())
@@ -1303,6 +1460,13 @@ fn write_file_atomic(path: &str, contents: &str, perms: &Perms) -> EnactResult<(
         .to_str()
         .ok_or_else(|| EnactError::Fatal(format!("non-utf8 temp path for {path}")))?
         .to_string();
+    if let Some(existing) = existing_ownership(target)? {
+        let (uid, gid) = unset_ownership_axes_from(existing, perms);
+        if uid.is_some() || gid.is_some() {
+            chown(Path::new(&temp_path), uid, gid)
+                .map_err(|e| EnactError::Retryable(format!("chown {temp_path}: {e}")))?;
+        }
+    }
     apply_perms(&temp_path, perms)?;
     temp.persist(target)
         .map_err(|e| EnactError::Retryable(format!("persist {path}: {e}")))?;
@@ -1389,8 +1553,7 @@ fn contains_line(contents: &str, line: &str) -> bool {
 fn append_line(path: &str, line: &str) -> EnactResult<()> {
     let target = Path::new(path);
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(dir)
-        .map_err(|e| EnactError::Retryable(format!("mkdir {}: {e}", dir.display())))?;
+    create_missing_components(&dir.to_string_lossy())?;
     let mut existing = fs::read_to_string(path).unwrap_or_default();
     if !existing.is_empty() && !existing.ends_with('\n') {
         existing.push('\n');
@@ -1436,6 +1599,7 @@ mod tests {
     use crate::host::fake::{FakeCommandRunner, RefusedReset, ScriptedStreamingRunner};
     use crate::progress::EventLevel;
     use crate::reconcile::glyph_content_id;
+    use crate::testing::{install_op, remove_op};
 
     #[test]
     fn apt_apply_streams_scripted_command_lines_to_the_sink() {
@@ -1611,13 +1775,6 @@ mod tests {
         let cid = glyph_content_id(&glyph);
         assert!(rec.apply(&glyph, cid).unwrap().changed);
         assert!(!rec.apply(&glyph, cid).unwrap().changed);
-    }
-
-    fn install_op(glyph: &Glyph) -> GlyphOp {
-        GlyphOp::Install {
-            cid: glyph_content_id(glyph),
-            glyph: glyph.clone(),
-        }
     }
 
     #[test]
@@ -2347,6 +2504,173 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o7777
     }
 
+    fn gid_of(path: &str) -> u32 {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).unwrap().gid()
+    }
+
+    fn supplementary_gid_other_than_primary() -> Option<Gid> {
+        let primary = nix::unistd::getegid();
+        nix::unistd::getgroups()
+            .ok()?
+            .into_iter()
+            .find(|gid| *gid != primary)
+    }
+
+    #[test]
+    fn only_the_ownership_axes_left_unset_take_the_existing_ids() {
+        let existing = (Uid::from_raw(7), Gid::from_raw(9));
+        let perms_with = |owner: Option<&str>, group: Option<&str>| Perms {
+            mode: 0o644,
+            owner: owner.map(str::to_string),
+            group: group.map(str::to_string),
+        };
+        for (perms, kept) in [
+            (
+                perms_with(None, None),
+                (Some(Uid::from_raw(7)), Some(Gid::from_raw(9))),
+            ),
+            (
+                perms_with(Some("root"), None),
+                (None, Some(Gid::from_raw(9))),
+            ),
+            (
+                perms_with(None, Some("root")),
+                (Some(Uid::from_raw(7)), None),
+            ),
+        ] {
+            assert_eq!(
+                unset_ownership_axes_from(existing, &perms),
+                kept,
+                "{perms:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_id_with_no_name_is_labelled_and_resolved_by_its_number() {
+        assert_eq!(
+            resolve_uid(&owner_label(4_000_000_001)).unwrap(),
+            Some(4_000_000_001)
+        );
+        assert_eq!(
+            resolve_gid(&group_label(4_000_000_002)).unwrap(),
+            Some(4_000_000_002)
+        );
+        assert_eq!(resolve_gid("no-such-group-here").unwrap(), None);
+    }
+
+    fn environment_allows_mode(mode: u16) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join("probe");
+        fs::write(&probe, "").unwrap();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(mode as u32)).is_ok()
+            && mode_of(probe.to_str().unwrap()) == mode as u32
+    }
+
+    #[test]
+    fn a_rewrite_keeps_setuid_and_setgid_bits() {
+        for mode in [0o4755u16, 0o2755] {
+            if !environment_allows_mode(mode) {
+                eprintln!("skipped mode {mode:o}: this environment cannot set it");
+                continue;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("special");
+            fs::write(&target, "old").unwrap();
+            let path = target.to_str().unwrap();
+            let rec = HostReconciler::with_runner(FakeCommandRunner::new());
+            let glyph = file_glyph(path, "new", mode);
+            let cid = glyph_content_id(&glyph);
+
+            rec.apply(&glyph, cid).unwrap();
+
+            assert_eq!(fs::read_to_string(path).unwrap(), "new");
+            assert_eq!(mode_of(path), mode as u32);
+        }
+    }
+
+    #[test]
+    fn a_rewrite_with_no_owner_keeps_the_existing_owner_and_group() {
+        let Some(other) = supplementary_gid_other_than_primary() else {
+            eprintln!("skipped: this user has no supplementary group");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("kept.conf");
+        fs::write(&target, "old").unwrap();
+        chown(&target, None, Some(other)).unwrap();
+        let path = target.to_str().unwrap();
+        let rec = HostReconciler::with_runner(FakeCommandRunner::new());
+        let glyph = file_glyph(path, "new", 0o644);
+        let cid = glyph_content_id(&glyph);
+
+        rec.apply(&glyph, cid).unwrap();
+
+        assert_eq!(fs::read_to_string(path).unwrap(), "new");
+        assert_eq!(gid_of(path), other.as_raw());
+    }
+
+    #[test]
+    fn a_rewrite_inverse_restores_the_prior_owner() {
+        let Some(other) = supplementary_gid_other_than_primary() else {
+            eprintln!("skipped: this user has no supplementary group");
+            return;
+        };
+        let primary = nix::unistd::getegid();
+        let Some(primary_name) = Group::from_gid(primary).ok().flatten().map(|g| g.name) else {
+            eprintln!("skipped: the primary group has no name");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("restored.conf");
+        fs::write(&target, "old").unwrap();
+        chown(&target, None, Some(other)).unwrap();
+        let path = target.to_str().unwrap();
+        let rec = HostReconciler::with_runner(FakeCommandRunner::new());
+        let glyph = Glyph::Filesystem {
+            path: path.into(),
+            entry: Entry::File {
+                contents: "new".into(),
+                perms: Perms {
+                    mode: 0o644,
+                    owner: None,
+                    group: Some(primary_name),
+                },
+            },
+        };
+        let cid = glyph_content_id(&glyph);
+
+        let outcome = rec.apply(&glyph, cid).unwrap();
+        assert_eq!(gid_of(path), primary.as_raw());
+        rec.reverse(&outcome).unwrap();
+
+        assert_eq!(fs::read_to_string(path).unwrap(), "old");
+        assert_eq!(gid_of(path), other.as_raw());
+    }
+
+    #[test]
+    fn a_missing_parent_takes_the_owner_of_its_nearest_existing_ancestor() {
+        let Some(other) = supplementary_gid_other_than_primary() else {
+            eprintln!("skipped: this user has no supplementary group");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        chown(dir.path(), None, Some(other)).unwrap();
+        let target = dir.path().join("a/b");
+        let path = target.to_str().unwrap();
+
+        let created = create_missing_components(path).unwrap();
+
+        assert_eq!(created.len(), 2);
+        assert_eq!(gid_of(path), other.as_raw());
+        assert_eq!(
+            gid_of(dir.path().join("a").to_str().unwrap()),
+            other.as_raw()
+        );
+    }
+
     #[test]
     fn line_isometry_when_absent_removes_on_reverse() {
         let dir = tempfile::tempdir().unwrap();
@@ -2569,13 +2893,6 @@ mod tests {
             other => panic!("expected a Fatal refusal, got {other:?}"),
         }
         assert!(target.is_file());
-    }
-
-    fn remove_op(glyph: &Glyph) -> GlyphOp {
-        GlyphOp::Remove {
-            cid: glyph_content_id(glyph),
-            glyph: glyph.clone(),
-        }
     }
 
     fn sealed_file_glyph(path: &str, mode: u16) -> Glyph {

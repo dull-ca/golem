@@ -103,6 +103,20 @@ pub fn h1_manifest(units: Vec<Scroll>) -> Vec<u8> {
     manifest_bytes(branch("h1", units))
 }
 
+pub fn install_op(glyph: &Glyph) -> GlyphOp {
+    GlyphOp::Install {
+        cid: crate::reconcile::glyph_content_id(glyph),
+        glyph: glyph.clone(),
+    }
+}
+
+pub fn remove_op(glyph: &Glyph) -> GlyphOp {
+    GlyphOp::Remove {
+        cid: crate::reconcile::glyph_content_id(glyph),
+        glyph: glyph.clone(),
+    }
+}
+
 pub fn unit_path(name: &str) -> Vec<String> {
     vec!["h1".to_string(), name.to_string()]
 }

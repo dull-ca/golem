@@ -5,7 +5,9 @@
 //! `fake_reconciler.rs`.
 
 use scroll_format::{ContentId, Entry, Glyph};
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use usersd_wire::DeclarationResult;
 
 use crate::host::CommandSink;
 use crate::journal::{GlyphOp, Inverse, Outcome};
@@ -42,6 +44,8 @@ pub type EnactResult<T> = Result<T, EnactError>;
 #[derive(Debug, Default)]
 pub struct PrepareOutcome {
     pub batch_installed: std::collections::HashSet<String>,
+    pub declarations: BTreeMap<String, DeclarationResult>,
+    pub declarations_written: BTreeMap<String, Inverse>,
 }
 
 /// Enact one glyph and record how to reverse it. `apply` brings the host to
@@ -143,6 +147,7 @@ pub trait Reconciler: Send + Sync {
     fn converge_service(&self, _unit: &str, _sink: &mut CommandSink<'_>) -> EnactResult<bool> {
         Ok(false)
     }
+    fn resync_user_declarations(&self, _changed: &[Glyph]) {}
 }
 
 impl<R: Reconciler + ?Sized> Reconciler for Arc<R> {
@@ -177,6 +182,9 @@ impl<R: Reconciler + ?Sized> Reconciler for Arc<R> {
     }
     fn converge_service(&self, unit: &str, sink: &mut CommandSink<'_>) -> EnactResult<bool> {
         (**self).converge_service(unit, sink)
+    }
+    fn resync_user_declarations(&self, changed: &[Glyph]) {
+        (**self).resync_user_declarations(changed)
     }
 }
 
@@ -217,6 +225,9 @@ impl<R: Reconciler + ?Sized> Reconciler for Box<R> {
     }
     fn converge_service(&self, unit: &str, sink: &mut CommandSink<'_>) -> EnactResult<bool> {
         (**self).converge_service(unit, sink)
+    }
+    fn resync_user_declarations(&self, changed: &[Glyph]) {
+        (**self).resync_user_declarations(changed)
     }
 }
 
@@ -304,6 +315,16 @@ impl<R: Reconciler> Reconciler for PanicCatching<R> {
             self.inner.converge_service(unit, sink)
         }))
         .unwrap_or_else(|payload| Err(EnactError::Fatal(panic_message(payload))))
+    }
+    fn resync_user_declarations(&self, changed: &[Glyph]) {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.inner.resync_user_declarations(changed)
+        })) {
+            tracing::warn!(
+                reason = %panic_message(payload),
+                "the user declaration resync panicked"
+            );
+        }
     }
 }
 

@@ -138,6 +138,10 @@ fn unresolved(value: &HostValue, glyph_key: &str) -> EnactError {
             "{glyph_key}: the image tag of `{image}` in range `{range}` reached enact \
              unresolved; it should have been resolved before enact"
         )),
+        HostValue::UserId { name } | HostValue::GroupId { name } => EnactError::Fatal(format!(
+            "{glyph_key}: the id of `{name}` reached enact unresolved; it should have been \
+             resolved before enact"
+        )),
     }
 }
 

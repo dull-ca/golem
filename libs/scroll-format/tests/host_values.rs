@@ -1,5 +1,5 @@
 use proptest::prelude::*;
-use scroll_format::testing::{image_tag, pin_line, pushed_image_tag};
+use scroll_format::testing::{group_id, image_tag, pin_line, pushed_image_tag, user_id};
 use scroll_format::{Chunk, HostValue, Secret, Text};
 
 fn app_tag() -> Chunk {
@@ -112,4 +112,10 @@ fn a_pushed_tag_displays_without_its_token() {
     let shown = pushed.to_string();
     assert!(!shown.contains("fleet-2026"), "{shown}");
     assert!(!shown.contains("[1, 2, 3]"), "{shown}");
+}
+
+#[test]
+fn user_and_group_ids_have_distinct_key_fragments() {
+    let line = Text::composed(vec![user_id("a"), group_id("a")]);
+    assert_eq!(line.key_fragment(), "<uid:a><gid:a>");
 }

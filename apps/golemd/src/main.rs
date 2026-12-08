@@ -3,6 +3,7 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
+use golemd::account_ids::{AccountIds, NoUsersd, UsersdIds};
 use golemd::fake_reconciler::FakeReconciler;
 use golemd::foreman::{Foreman, POLL_TICK};
 use golemd::host::SystemCommandRunner;
@@ -19,6 +20,7 @@ use std::time::Instant;
 use tokio::net::TcpListener;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
+use usersd_wire::{SocketClient, DECLARATION_DIR, SOCKET_PATH};
 
 /// Which reconciler enacts glyphs. `Fake` is the default: it records intent
 /// without touching the host, so golemd is safe to run anywhere by default;
@@ -124,16 +126,26 @@ async fn main() -> Result<()> {
     let key_file = cli.secrets_key_file.or(config.secrets.key_file.clone());
     let keyring = load_keyring(key_file.clone())?;
     let push_keyring = load_keyring(key_file)?;
-    let (reconciler, tags): (Box<dyn Reconciler>, Box<dyn TagLister>) = match cli.reconciler {
-        ReconcilerKind::Host => (
-            Box::new(HostReconciler::system().with_keyring(keyring)),
-            Box::new(SkopeoTags::new(SystemCommandRunner)),
-        ),
-        ReconcilerKind::Fake => (
-            Box::new(FakeReconciler::new().with_keyring(keyring)),
-            Box::new(NoRegistry::because("no registry in fake mode")),
-        ),
-    };
+    let (reconciler, tags, ids): (Box<dyn Reconciler>, Box<dyn TagLister>, Box<dyn AccountIds>) =
+        match cli.reconciler {
+            ReconcilerKind::Host => {
+                let usersd = Arc::new(SocketClient::new(SOCKET_PATH));
+                (
+                    Box::new(
+                        HostReconciler::system()
+                            .with_keyring(keyring)
+                            .with_usersd(usersd.clone(), DECLARATION_DIR),
+                    ),
+                    Box::new(SkopeoTags::new(SystemCommandRunner)),
+                    Box::new(UsersdIds::new(usersd)),
+                )
+            }
+            ReconcilerKind::Fake => (
+                Box::new(FakeReconciler::new().with_keyring(keyring)),
+                Box::new(NoRegistry::because("no registry in fake mode")),
+                Box::new(NoUsersd::because("no golem-usersd in fake mode")),
+            ),
+        };
     // Contain a host-adapter panic at the port so it never unwinds across the
     // foreman's write lock and wedges the daemon (ADR 0033, panic-guard). Tests
     // that simulate a *process crash* build the foreman without this wrap, so an
@@ -145,6 +157,7 @@ async fn main() -> Result<()> {
             .with_retry_config(config.retry)
             .with_enact_config(config.enact)
             .with_tag_lister(tags)
+            .with_account_ids(ids)
             .with_keyring(push_keyring),
     );
 

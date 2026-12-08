@@ -679,6 +679,18 @@ fn registry_pushed_tag(_: Vec<Value>) -> Value {
     unreachable!("Registry.pushedTag is resolved by run_builtin, never by its table entry")
 }
 
+fn users_uid_of(_: Vec<Value>) -> Value {
+    unreachable!("Users.uidOf is resolved by run_builtin, never by its table entry")
+}
+
+fn users_checked_name(_: Vec<Value>) -> Value {
+    unreachable!("Users.checkedName is resolved by run_builtin, never by its table entry")
+}
+
+fn users_gid_of(_: Vec<Value>) -> Value {
+    unreachable!("Users.gidOf is resolved by run_builtin, never by its table entry")
+}
+
 const COMPOSES_SECRETS: [&str; 4] = ["append", "String.append", "String.concat", "String.join"];
 
 pub fn run_builtin(name: &str, args: Vec<Value>, run: BuiltinFn) -> Result<Value, EvalError> {
@@ -690,6 +702,15 @@ pub fn run_builtin(name: &str, args: Vec<Value>, run: BuiltinFn) -> Result<Value
     }
     if name == secrets::PUSHED_TAG {
         return pushed_tag(args);
+    }
+    if name == secrets::UID_OF {
+        return uid_of(args);
+    }
+    if name == secrets::GID_OF {
+        return gid_of(args);
+    }
+    if name == secrets::CHECKED_NAME {
+        return checked_name(args);
     }
     if !args.iter().any(|a| matches!(a, Value::SecretStr(_)))
         || name == secrets::IS_SECRET
@@ -726,6 +747,28 @@ fn latest_tag(args: Vec<Value>) -> Result<Value, EvalError> {
         range,
         TagSource::Registry,
     ))
+}
+
+fn checked_name(args: Vec<Value>) -> Result<Value, EvalError> {
+    let name = plain_argument(secrets::CHECKED_NAME, "name", &args[0])?;
+    secrets::account_name(secrets::CHECKED_NAME, name).map_err(secret_error)?;
+    Ok(Value::Str(name.to_string()))
+}
+
+fn uid_of(args: Vec<Value>) -> Result<Value, EvalError> {
+    let name = plain_argument(secrets::UID_OF, "name", &args[0])?;
+    secrets::account_name(secrets::UID_OF, name).map_err(secret_error)?;
+    host_value_text(Ok(HostValue::UserId {
+        name: name.to_string(),
+    }))
+}
+
+fn gid_of(args: Vec<Value>) -> Result<Value, EvalError> {
+    let name = plain_argument(secrets::GID_OF, "name", &args[0])?;
+    secrets::account_name(secrets::GID_OF, name).map_err(secret_error)?;
+    host_value_text(Ok(HostValue::GroupId {
+        name: name.to_string(),
+    }))
 }
 
 fn pushed_tag(args: Vec<Value>) -> Result<Value, EvalError> {
@@ -1656,6 +1699,24 @@ fn builtins() -> Vec<Builtin> {
                 ),
             ),
             run: registry_pushed_tag,
+        },
+        Builtin {
+            name: secrets::UID_OF,
+            arity: 1,
+            scheme: scheme(&[], fun(string(), string())),
+            run: users_uid_of,
+        },
+        Builtin {
+            name: secrets::GID_OF,
+            arity: 1,
+            scheme: scheme(&[], fun(string(), string())),
+            run: users_gid_of,
+        },
+        Builtin {
+            name: secrets::CHECKED_NAME,
+            arity: 1,
+            scheme: scheme(&[], fun(string(), string())),
+            run: users_checked_name,
         },
         Builtin {
             name: "String.length",

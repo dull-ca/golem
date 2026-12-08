@@ -377,39 +377,18 @@ standalone project.
   removing only the empty components it created (deepest-first, stopping at any
   non-empty or pre-existing one) and refusing to clobber a pre-existing entry.
   Unblocks host bind-mount source directories (the registry dogfood). A
-  `format_version` bump 1→2. **Delivered on the wire and in golemd, but only
-  half on the surface** — `owner`/`group` cannot be authored; see the next
-  entry.
+  `format_version` bump 1→2. `owner`/`group` reached the surface later; see
+  the next entry.
 
-- **`owner`/`group` cannot be written in Emet — KNOWN GAP (ADR 0019, status
-  amendment 2026-08-09).** ADR 0019 §2 decided owner/group would be optional
-  record fields on the filesystem constructors and §Consequences promised them
-  "for *all* filesystem entries, including plain files". That clause never
-  shipped. `parser::build_constructor` (`apps/emet/src/parser.rs`) accepts
-  `path`/`contents`/`mode` for `file`, `path`/`mode` for `directory`, and
-  `path`/`target` for `symlink` — an `owner =` or `group =` field is an unknown-
-  field error — and `eval::perms_from_mode` (`apps/emet/src/eval.rs`) returns
-  `Perms { mode, owner: None, group: None }` unconditionally, as its own doc
-  comment says.
-
-  The visible cost is in the secret rule. `readable_beyond_owner` treats a
-  group-read bit as loose *unless a group is named* (`eval.rs`), and no program
-  can name one, so **`mode = "0600"` is the only mode that admits a secret** —
-  `0640`, `0644`, `0444` are all refused. The compiler's own message offers
-  `0640` "once the entry also names the group allowed to read it", a repair the
-  language has no syntax for. Nothing pins the gap either: the tests around it
-  (`eval.rs`, `an_other_read_bit_is_loose_even_when_a_group_is_named` and
-  `a_group_read_bit_is_loose_until_the_group_is_named`) build `Perms` with a
-  group directly, bypassing `perms_from_mode`, so no test exercises a path a
-  program could reach.
-
-  Only the surface is missing. golemd has been ready the whole time:
-  `reconcilers::apply_perms` resolves each name to a uid/gid and `chown`s (an
-  unset name means leave as-is), `perms_match` diffs both axes, and
-  `Inverse::RestoreFile`/`RestoreDirMeta` carry the prior ownership for reverse.
-  Closing it is two surface fields, an `eval` lowering that reads them, and a
-  wire-compatible change — `Perms` already has the slots, so no
-  `format_version` bump.
+- **`owner`/`group` in Emet — DONE (ADR 0019, status amendment 2026-12-07;
+  ADR 0065).** `file` and `directory` take optional `owner` and `group`
+  fields, and `eval::perms_from_mode` puts them into `Perms`. `symlink` takes
+  neither, because `Entry::Symlink` has no `Perms`. A secret file that names a
+  group may use mode 0640, and program-level tests cover 0640 with and without
+  a group. A rewrite with no declared owner keeps the owner and group of the
+  replaced file. A new parent directory takes the owner and group of its
+  nearest existing ancestor. The users that an owner names come from
+  golem-usersd (ADR 0065).
 
 - **Emet supersedes Nickel as the authoring language — DONE (ADR 0016).** Emet
   gained a minimal Elm-shaped module system (`module … exposing`, `import`), the
@@ -550,6 +529,26 @@ standalone project.
   ring per ADR 0033 §2, plus a report note) and/or reject it at compile time in
   `emetc` (a cross-unit conflict check the analyze-time model does not have
   today).
+
+- **R4: `daemon-reload` after a changed `.timer`, `.socket`, `.path` or
+  `.mount` — OPEN.** From `docs/design/older-django-sites-requirements.md`.
+  golem reports success, but systemd keeps running the old unit. Each older
+  Django site moves its cron jobs to timers, so a timer change must take
+  effect. The golem-usersd branch left R4 out. It gets its own branch.
+
+- **A declaration or apt package written by the pre-pass can have no journal
+  entry — KNOWN GAP (ADR 0034 §2, ADR 0065).** The batch pre-pass writes a
+  user declaration file, or installs an apt package, before the unit phase.
+  The unit journals its claim on that change later. A crash between the two
+  leaves a change on the host that no WAL row records, so no rollback
+  reverses it. The apt batch had this gap first; declarations share it.
+
+- **The golem-usersd unit hardening needs one run on a real Debian host —
+  OPEN.** `packaging/golem-usersd.service` sets `ProtectSystem=strict` with
+  `ReadWritePaths=` for `/etc`, `/run`, the lastlog and faillog files and the
+  mail spools. Tests run usersd's host commands through a fake. Nothing has
+  yet run `useradd`, `usermod`, `userdel` and `groupdel` under this unit on a
+  real host to show that the sandbox allows them.
 
 - **Publishing.** The release-publishing mechanism is an open question — see
   §C and ADR 0035 §5 (ADR 0028's Forgejo/Codeberg channel died with the move to

@@ -1,0 +1,34 @@
+[Unit]
+Description=Golem user and group account agent
+Documentation=https://github.com/dull-ca/golem
+Before=golemd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/golem-usersd
+Restart=on-failure
+RestartSec=5s
+
+User=root
+StateDirectory=golem-usersd
+StateDirectoryMode=0700
+ConfigurationDirectory=golem/users.d
+ProtectSystem=strict
+ReadWritePaths=/etc /run -/var/log/lastlog -/var/log/faillog -/var/mail -/var/spool/mail
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=yes
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ProtectKernelLogs=true
+ProtectClock=true
+RestrictNamespaces=true
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

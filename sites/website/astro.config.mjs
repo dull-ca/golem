@@ -71,6 +71,7 @@ export default defineConfig({
             { label: "An app behind Traefik", link: "/guides/front-door/" },
             { label: "A maintenance page", link: "/guides/maintenance-page/" },
             { label: "Deploying by push", link: "/guides/deploy-by-push/" },
+            { label: "Users and groups", link: "/guides/users-and-groups/" },
             { label: "A tour of the lichess fleet", link: "/guides/litour/" },
           ],
         },

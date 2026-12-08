@@ -286,9 +286,13 @@ pub enum EntryExpr {
     File {
         contents: Box<Spanned<Expr>>,
         mode: Box<Spanned<Expr>>,
+        owner: Option<Box<Spanned<Expr>>>,
+        group: Option<Box<Spanned<Expr>>>,
     },
     Directory {
         mode: Box<Spanned<Expr>>,
+        owner: Option<Box<Spanned<Expr>>>,
+        group: Option<Box<Spanned<Expr>>>,
     },
     Symlink {
         target: Box<Spanned<Expr>>,

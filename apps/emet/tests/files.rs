@@ -135,16 +135,34 @@ fn file_unknown_field_is_a_parse_error() {
 }
 
 #[test]
-fn symlink_with_a_mode_is_a_parse_error() {
-    let e = err(
-        r#"main = [ scroll { name = "test", glyphs = [ symlink { path = "/x", target = "/y", mode = "0644" } ] } ]"#,
-    );
-    assert_eq!(e.phase, Phase::Parse);
-    assert!(
-        e.msg.contains("unknown symlink field `mode`"),
-        "got: {}",
-        e.msg
-    );
+fn symlink_with_a_mode_owner_or_group_is_a_parse_error() {
+    for field in ["mode = \"0644\"", "owner = \"root\"", "group = \"root\""] {
+        let e = err(&format!(
+            r#"main = [ scroll {{ name = "test", glyphs = [ symlink {{ path = "/x", target = "/y", {field} }} ] }} ]"#
+        ));
+        let name = field.split(' ').next().unwrap();
+        assert_eq!(e.phase, Phase::Parse, "{field}");
+        assert!(
+            e.msg.contains(&format!("unknown symlink field `{name}`")),
+            "got: {}",
+            e.msg
+        );
+    }
+}
+
+#[test]
+fn a_non_string_owner_or_group_is_a_type_error() {
+    for glyph in [
+        r#"file { path = "/x", contents = "c", mode = "0644", owner = 5 }"#,
+        r#"file { path = "/x", contents = "c", mode = "0644", group = 5 }"#,
+        r#"directory { path = "/x", mode = "0755", owner = 5 }"#,
+        r#"directory { path = "/x", mode = "0755", group = 5 }"#,
+    ] {
+        let e = err(&format!(
+            r#"main = [ scroll {{ name = "test", glyphs = [ {glyph} ] }} ]"#
+        ));
+        assert_eq!(e.phase, Phase::Type, "{glyph}: {}", e.msg);
+    }
 }
 
 #[test]
@@ -301,4 +319,38 @@ main =
     let e = err(src);
     assert_eq!(e.phase, Phase::Analyze);
     assert!(e.msg.contains("file:/srv/x"), "got: {}", e.msg);
+}
+
+#[test]
+fn a_file_and_a_directory_with_owner_and_group_lower_both_names() {
+    let rs = glyphs(
+        r#"[ file { path = "/srv/a", contents = "x", mode = "0640", owner = "inwardtravel", group = "www-data" }
+           , directory { path = "/home/inwardtravel", mode = "0750", owner = "inwardtravel", group = "staff" } ]"#,
+    );
+    assert_eq!(
+        rs,
+        vec![
+            Glyph::Filesystem {
+                path: "/srv/a".into(),
+                entry: Entry::File {
+                    contents: "x".into(),
+                    perms: Perms {
+                        mode: 0o640,
+                        owner: Some("inwardtravel".into()),
+                        group: Some("www-data".into()),
+                    },
+                },
+            },
+            Glyph::Filesystem {
+                path: "/home/inwardtravel".into(),
+                entry: Entry::Directory {
+                    perms: Perms {
+                        mode: 0o750,
+                        owner: Some("inwardtravel".into()),
+                        group: Some("staff".into()),
+                    },
+                },
+            },
+        ]
+    );
 }

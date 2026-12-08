@@ -94,6 +94,8 @@ pub struct PlannedOp {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unobservable: Option<Unobservable>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub diff: Option<FileDiff>,
 }
 
@@ -168,6 +170,7 @@ impl PlannedOp {
             describe: op.glyph().describe(),
             observed: None,
             unobservable: None,
+            detail: None,
             diff: None,
         }
     }
@@ -185,6 +188,7 @@ impl PlannedOp {
             describe: glyph.describe(),
             observed: None,
             unobservable: None,
+            detail: None,
             diff: None,
         }
     }
@@ -200,6 +204,11 @@ impl PlannedOp {
 
     pub fn diffed_as(mut self, diff: FileDiff) -> Self {
         self.diff = Some(diff);
+        self
+    }
+
+    pub fn detailed_as(mut self, detail: Option<&str>) -> Self {
+        self.detail = detail.map(str::to_string);
         self
     }
 

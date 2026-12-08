@@ -12,6 +12,15 @@ pub const GET: &str = "Secretspec.get";
 pub const IS_SECRET: &str = "String.isSecret";
 pub const LATEST_TAG: &str = "Registry.latestTag";
 pub const PUSHED_TAG: &str = "Registry.pushedTag";
+pub const UID_OF: &str = "Users.uidOf";
+pub const GID_OF: &str = "Users.gidOf";
+pub const CHECKED_NAME: &str = "Users.checkedName";
+
+pub fn account_name(builtin: &str, name: &str) -> Result<(), String> {
+    usersd_wire::validate_account_name(name).map_err(|rule| {
+        format!("`{builtin}` needs a valid account name, but {name:?} is not one: {rule}")
+    })
+}
 
 const MANIFEST_FILE: &str = "secretspec.toml";
 

@@ -138,6 +138,12 @@
           cargoExtraArgs = "--locked -p golem-hookd";
         });
 
+        golem-usersd = craneLibStatic.buildPackage (staticArgs // {
+          pname = "golem-usersd";
+          inherit cargoArtifacts;
+          cargoExtraArgs = "--locked -p golem-usersd";
+        });
+
         emetc = craneLibStatic.buildPackage (staticArgs // {
           pname = "emet";
           inherit cargoArtifacts;
@@ -158,10 +164,10 @@
         # the checkout directory and `nix profile remove golem-tools` misses.
         golem-tools = pkgs.symlinkJoin {
           name = "golem-tools-${commonArgs.version}";
-          paths = [ emetc emet-lsp golemd golemctl golem-hookd pkgs.difftastic ];
+          paths = [ emetc emet-lsp golemd golemctl golem-hookd golem-usersd pkgs.difftastic ];
           meta = {
             description =
-              "Every golem binary in one output: emetc, emet-lsp, golemd, golemctl, golem-hookd, plus difft for golemctl plan --diff";
+              "Every golem binary in one output: emetc, emet-lsp, golemd, golemctl, golem-hookd, golem-usersd, plus difft for golemctl plan --diff";
             # A joined output has no binary of its own, so `nix run .` must be
             # told which one it means; emetc is what it ran before the join.
             mainProgram = "emetc";
@@ -403,7 +409,7 @@
       in
       {
         packages = {
-          inherit golemd golemctl golem-hookd emetc emet-lsp golem-tools;
+          inherit golemd golemctl golem-hookd golem-usersd emetc emet-lsp golem-tools;
           # Aliases, not builds: every output is static now. devenv's
           # `build-static` and apps/fleet/deploy.py still name these.
           golemd-static = golemd;
@@ -420,7 +426,7 @@
         # `website-serves` already force the built site and the static nginx
         # into the closure, leaving the image itself about a second of tar.
         checks = {
-          inherit golemd golemctl golem-hookd emetc emet-lsp golem-tools;
+          inherit golemd golemctl golem-hookd golem-usersd emetc emet-lsp golem-tools;
           # Assertions, not artifacts, so they are here and not in `packages`.
           inherit clippy fmt hakari;
           inherit workspace-tests fleet-tests;

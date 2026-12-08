@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["apps/golemd", "apps/golemctl", "apps/golem-hookd", "apps/emet", "apps/emet-lsp", "libs/scroll-format", "libs/workspace-hack"]
+members = ["apps/golemd", "apps/golemctl", "apps/golem-hookd", "apps/golem-usersd", "apps/emet", "apps/emet-lsp", "libs/scroll-format", "libs/usersd-wire", "libs/workspace-hack"]
 
 [workspace.package]
 version     = "0.5.0"
@@ -10,6 +10,7 @@ license     = "AGPL-3.0-only"
 [workspace.dependencies]
 # shared core
 scroll-format = { path = "libs/scroll-format" }
+usersd-wire = { path = "libs/usersd-wire" }
 
 # ecosystem
 serde        = { version = "1", features = ["derive"] }

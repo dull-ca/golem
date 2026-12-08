@@ -207,6 +207,7 @@ impl Reconciler for FakeReconciler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{install_op, remove_op};
     use scroll_format::{Chunk, Perms, Secret, Text};
 
     fn perms() -> Perms {
@@ -237,20 +238,6 @@ mod tests {
                 })]),
                 perms: perms(),
             },
-        }
-    }
-
-    fn install_op(glyph: &Glyph) -> GlyphOp {
-        GlyphOp::Install {
-            cid: crate::reconcile::glyph_content_id(glyph),
-            glyph: glyph.clone(),
-        }
-    }
-
-    fn remove_op(glyph: &Glyph) -> GlyphOp {
-        GlyphOp::Remove {
-            cid: crate::reconcile::glyph_content_id(glyph),
-            glyph: glyph.clone(),
         }
     }
 

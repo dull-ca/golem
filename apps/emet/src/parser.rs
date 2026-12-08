@@ -1363,12 +1363,16 @@ fn build_constructor(
             entry: EntryExpr::File {
                 contents: Box::new(take_field(ctor, fields, "contents", span)?),
                 mode: Box::new(take_field(ctor, fields, "mode", span)?),
+                owner: fields.remove("owner").map(Box::new),
+                group: fields.remove("group").map(Box::new),
             },
         },
         "directory" => Expr::Filesystem {
             path: Box::new(take_field(ctor, fields, "path", span)?),
             entry: EntryExpr::Directory {
                 mode: Box::new(take_field(ctor, fields, "mode", span)?),
+                owner: fields.remove("owner").map(Box::new),
+                group: fields.remove("group").map(Box::new),
             },
         },
         "symlink" => Expr::Filesystem {

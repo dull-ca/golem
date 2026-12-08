@@ -70,12 +70,23 @@ fn free_vars_expr(
         Expr::Filesystem { path, entry } => {
             free_vars_expr(path, bound, names, refs);
             match entry {
-                EntryExpr::File { contents, mode } => {
+                EntryExpr::File {
+                    contents,
+                    mode,
+                    owner,
+                    group,
+                } => {
                     free_vars_expr(contents, bound, names, refs);
                     free_vars_expr(mode, bound, names, refs);
+                    for ownership in [owner, group].into_iter().flatten() {
+                        free_vars_expr(ownership, bound, names, refs);
+                    }
                 }
-                EntryExpr::Directory { mode } => {
+                EntryExpr::Directory { mode, owner, group } => {
                     free_vars_expr(mode, bound, names, refs);
+                    for ownership in [owner, group].into_iter().flatten() {
+                        free_vars_expr(ownership, bound, names, refs);
+                    }
                 }
                 EntryExpr::Symlink { target } => {
                     free_vars_expr(target, bound, names, refs);

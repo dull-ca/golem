@@ -1,0 +1,30 @@
+module Users exposing (user, group)
+
+declarationPath : String -> String -> String
+declarationPath kind name =
+  "/etc/golem/users.d/${kind}-${Users.checkedName name}.toml"
+
+quoted : String -> String
+quoted name =
+  "\"${Users.checkedName name}\""
+
+user : { name : String, groups : List String } -> Filesystem
+user spec =
+  file
+    { path = declarationPath "user" spec.name
+    , contents =
+        "kind = \"user\"\nname = ${quoted spec.name}\ngroups = [${String.join ", " (List.map quoted spec.groups)}]\n"
+    , mode = "0644"
+    , owner = "root"
+    , group = "root"
+    }
+
+group : { name : String } -> Filesystem
+group spec =
+  file
+    { path = declarationPath "group" spec.name
+    , contents = "kind = \"group\"\nname = ${quoted spec.name}\n"
+    , mode = "0644"
+    , owner = "root"
+    , group = "root"
+    }

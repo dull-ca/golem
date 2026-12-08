@@ -5,8 +5,8 @@ use scroll_format::testing::FLEET_KEY;
 use scroll_format::FleetKey;
 
 mod common;
-use common::err;
 use common::project::Project;
+use common::{err, line_program, only_line};
 
 const MIXED_TEXT: &str =
     r#""Image=" ++ Registry.latestTag "reg.example/app" "^1" ++ Secretspec.get "TOKEN""#;
@@ -26,21 +26,6 @@ main =
     )
 }
 
-fn line_program(line: &str) -> String {
-    format!(
-        r#"main : List Scroll
-main =
-  [ scroll
-      {{ name = "app"
-      , glyphs =
-          [ lineInFile {{ path = "/etc/app.env", line = {line} }}
-          ]
-      }}
-  ]
-"#
-    )
-}
-
 fn only_file_contents(scrolls: &[Scroll]) -> &Text {
     match scrolls {
         [Scroll {
@@ -52,19 +37,6 @@ fn only_file_contents(scrolls: &[Scroll]) -> &Text {
                 ..
             } => contents,
             other => panic!("expected a file glyph, got {other:?}"),
-        },
-        other => panic!("expected one leaf scroll, got {other:?}"),
-    }
-}
-
-fn only_line(scrolls: &[Scroll]) -> &Text {
-    match scrolls {
-        [Scroll {
-            contents: Contents::Glyphs(glyphs),
-            ..
-        }] => match &glyphs[0] {
-            Glyph::LineInFile { line, .. } => line,
-            other => panic!("expected a lineInFile glyph, got {other:?}"),
         },
         other => panic!("expected one leaf scroll, got {other:?}"),
     }

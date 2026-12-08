@@ -1,0 +1,208 @@
+---
+title: Users and groups
+description: Declare local users and groups with the Users library, and let golem-usersd create them before any unit runs.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+A program declares a local user or group with the `Users` library. golem
+writes each declaration as a file in `/etc/golem/users.d/`. The daemon
+`golem-usersd` reads those files and creates, changes, and deletes the
+accounts.
+
+A declaration holds three things only: a user name, a group name, and the
+groups that a user is a member of. golem-usersd decides everything else.
+
+## Run golem-usersd
+
+golem-usersd runs as root on each host, beside golemd. `golemd.service` wants
+`golem-usersd.service` and starts after it.
+
+```sh
+nix build   # golem-usersd is in ./result/bin
+install -m 0755 result/bin/golem-usersd /usr/local/bin/
+install -m 0644 packaging/golem-usersd.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now golem-usersd
+```
+
+golem-usersd listens on `/run/golem-usersd.sock`, mode 0600, owned by root.
+It keeps its id records in `/var/lib/golem-usersd/`. It creates
+`/etc/golem/users.d/` at start when the directory is missing.
+
+<Aside type="caution" title="golemd needs golem-usersd">
+  With `--reconciler host`, golemd asks golem-usersd to apply each
+  declaration. When golem-usersd does not answer, each unit that holds a
+  declaration fails with a reason that names golem-usersd. Units without a
+  declaration run as normal. With `--reconciler fake`, golemd never calls
+  golem-usersd, so a unit that uses `Users.uidOf` or `Users.gidOf` fails.
+</Aside>
+
+## Declare a site user
+
+This program gives the site user `inwardtravel` a home, an SSH key, and a
+container that runs as its uid:
+
+```emet
+module Main exposing (..)
+
+import Users
+
+siteUser : String
+siteUser = "inwardtravel"
+
+main : List Scroll
+main =
+  [ scroll
+      { name = "web"
+      , groups =
+          [ scroll
+              { name = "accounts"
+              , glyphs =
+                  [ Users.user { name = siteUser, groups = [ "www-data" ] }
+                  , Users.group { name = "deploy" }
+                  ]
+              }
+          , scroll
+              { name = "home"
+              , glyphs =
+                  [ directory { path = "/home/${siteUser}", mode = "0750", owner = siteUser, group = siteUser }
+                  , directory { path = "/home/${siteUser}/.ssh", mode = "0700", owner = siteUser, group = siteUser }
+                  , file
+                      { path = "/home/${siteUser}/.ssh/authorized_keys"
+                      , contents = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample deploy@laptop\n"
+                      , mode = "0600"
+                      , owner = siteUser
+                      , group = siteUser
+                      }
+                  ]
+              }
+          , scroll
+              { name = "nginx"
+              , glyphs =
+                  [ file
+                      { path = "/etc/containers/systemd/site-nginx.container"
+                      , contents = "[Container]\nImage=docker.io/library/nginx:1.27\nUser=${Users.uidOf siteUser}\nGroup=${Users.gidOf siteUser}\n"
+                      , mode = "0644"
+                      }
+                  , systemdService { unit = "site-nginx.service" }
+                  ]
+              }
+          ]
+      }
+  ]
+```
+
+`Users.user { name, groups }` returns a `file` glyph at
+`/etc/golem/users.d/user-<name>.toml`. `Users.group { name }` returns one at
+`/etc/golem/users.d/group-<name>.toml`. Put each one in a leaf like any other
+glyph. The user declaration above writes this file:
+
+```toml
+kind = "user"
+name = "inwardtravel"
+groups = ["www-data"]
+```
+
+A user declaration also makes a group with the same name as the user. Declare
+a separate group only for a group that several users share.
+
+`emetc` checks every name at compile time: each user name, group name, entry
+in `groups`, and argument to `Users.uidOf` or `Users.gidOf`. A name starts
+with a lowercase letter or `_`. The other characters are lowercase letters,
+digits, `_`, or `-`. A name is at most 32 bytes.
+
+## Add the user to an existing group
+
+`groups` is the full list of the user's supplementary groups. It is not a
+list of additions. golem-usersd removes the user from each group that is not
+in the list.
+
+A group in the list can be a group that golem-usersd made, or a group that was
+on the host before, such as `www-data`. The membership change applies to the
+user only. golem-usersd changes no other field of `www-data`. A group in the
+list must exist, or the declaration fails.
+
+## Give the user a home
+
+golem-usersd sets the home to `/home/<name>`, but it does not create the
+directory. Declare it as a `directory` glyph with `owner` and `group`, as in
+the program above. Put the user's `authorized_keys` file in the same way. Login
+is by SSH key: golem-usersd sets no password, and the shell is `/bin/bash`.
+
+The home and the key can be in a different leaf from the declaration. golemd
+creates every declared user and group before any leaf runs. See
+[`owner` and `group`](/reference/primitives/#owner-and-group) for the rules
+on ownership.
+
+## Use the uid in a container
+
+`Users.uidOf "inwardtravel"` and `Users.gidOf "inwardtravel"` give the user's
+uid and the gid of its own group as text. `emetc` does not know the number.
+golemd asks golem-usersd for it when it applies the unit. The Quadlet unit
+above gets lines such as `User=2000` and `Group=2000`.
+
+golem-usersd gives one of two answers:
+
+- The name is an account on the host that golem-usersd did not create, such
+  as `www-data`. The answer is the host's id for that account, for example
+  `33`. golem-usersd records nothing for the name.
+- The name is any other name. The answer is the id that golem-usersd keeps
+  for the name. At apply, golem-usersd assigns an id when the name has none.
+
+golem-usersd assigns ids from 2000 to 59999. A user's uid and the gid of its
+own group are the same number. golem-usersd never gives an id to a different
+name. When you remove a user and declare it again, it gets its old id back and
+owns its old files again.
+
+`golemctl plan` does not assign an id. When an id is not assigned yet, the
+plan shows the unit that uses it as held. The next apply assigns the id.
+
+## What happens at apply
+
+1. golemd writes each declaration file that the apply adds or changes.
+2. When the apply holds at least one declaration, golemd asks golem-usersd to
+   sync and waits for the answer. golemd does this also when no declaration
+   file changed.
+3. The leaves run.
+
+golem-usersd answers for each declaration. When one declaration fails, only
+the unit that holds it fails. The failure shows golem-usersd's reason. When
+golemd wrote the file of the failed declaration in this apply, golemd removes
+the file, also when the unit's policy is `on_exhaust = keep`. When the file did
+not change, golemd keeps it. The next apply tries the declaration again. A leaf that
+names an owner that does not exist fails at its own `chown`, so golem never
+leaves a file owned by root in place of a missing user.
+
+golem-usersd also watches `/etc/golem/users.d/`. It syncs after a change to
+the directory, and once at start.
+
+## Remove a user
+
+Delete the `Users.user` glyph from the program and apply. golemd removes the
+declaration file, and golem-usersd deletes the account with `userdel`. The
+user's files stay on the host, and its id stays reserved for the same name.
+
+## Check for drift
+
+`golemctl plan --against-host` asks golem-usersd to compare each declaration
+with the host. The plan shows a declaration as drifted when a user's uid,
+primary group, home, shell, or groups do not match, and as missing when the
+account is not on the host. A sync puts a drifted or missing account back.
+Each apply that holds a declaration syncs, so the next apply repairs the
+account with no change to the program.
+
+## What golem-usersd never does
+
+- It never changes or deletes an account that it did not create. A
+  declaration that names such an account fails. The one exception is
+  membership: a declared user can be a member of an existing group.
+- It never lets a declaration choose an id. A `uid` or `gid` key in a
+  declaration is an error.
+- It never manages a field other than names and membership. Home, shell,
+  password, and ids are fixed.
+- It never runs `userdel -r` and never creates or deletes a home directory.
+- It never reads a declaration file that is not owned by root, or that other
+  users can write. It reports the file as an error.
+- It never deletes an account when it cannot read `/etc/golem/users.d/`. It
+  changes nothing and reports an error.

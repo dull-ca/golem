@@ -28,11 +28,23 @@ pub enum Unknowable {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct Observations(std::collections::BTreeMap<String, Observation>);
+pub struct Observations {
+    verdicts: std::collections::BTreeMap<String, Observation>,
+    details: std::collections::BTreeMap<String, String>,
+}
 
 impl Observations {
     pub fn record(&mut self, key: String, observation: Observation) {
-        self.0.insert(key, observation);
+        self.verdicts.insert(key, observation);
+    }
+
+    pub fn record_with_detail(&mut self, key: String, observation: Observation, detail: String) {
+        self.details.insert(key.clone(), detail);
+        self.record(key, observation);
+    }
+
+    pub fn detail(&self, key: &str) -> Option<&str> {
+        self.details.get(key).map(String::as_str)
     }
 
     /// Total: a key nothing ever probed reads `Unknown(NotModelled)`, never
@@ -40,20 +52,23 @@ impl Observations {
     /// skipped — degrades to stated ignorance for that one row rather than a
     /// missing entry callers must special-case, or a panic.
     pub fn get(&self, key: &str) -> Observation {
-        self.0
+        self.verdicts
             .get(key)
             .copied()
             .unwrap_or(Observation::Unknown(Unknowable::NotModelled))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.verdicts.is_empty()
     }
 }
 
 impl FromIterator<(String, Observation)> for Observations {
     fn from_iter<T: IntoIterator<Item = (String, Observation)>>(iter: T) -> Self {
-        Self(std::collections::BTreeMap::from_iter(iter))
+        Self {
+            verdicts: std::collections::BTreeMap::from_iter(iter),
+            details: std::collections::BTreeMap::new(),
+        }
     }
 }
 

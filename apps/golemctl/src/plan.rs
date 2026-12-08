@@ -65,6 +65,8 @@ pub struct PlannedOp {
     #[serde(default)]
     pub unobservable: Option<Unobservable>,
     #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
     pub diff: Option<FileDiff>,
 }
 
@@ -633,8 +635,13 @@ fn footer_block(plan: &PlanResponse, options: &RenderOptions) -> Vec<String> {
                 ));
             } else if let Some(summary) = host_summary_text(reality) {
                 lines.push(footer_line(&summary, options));
+                lines.extend(drift_lines(plan, options));
                 let unknown = unknown_ops(plan);
-                let visible = unknown.len().min(VISIBLE_MEMBER_CAP);
+                let visible = if options.detail {
+                    unknown.len()
+                } else {
+                    unknown.len().min(VISIBLE_MEMBER_CAP)
+                };
                 for op in &unknown[..visible] {
                     lines.push(footer_line(&unobservable_reason(op), options));
                 }
@@ -726,8 +733,24 @@ fn unknown_ops(plan: &PlanResponse) -> Vec<&PlannedOp> {
     result
 }
 
+fn drift_lines(plan: &PlanResponse, options: &RenderOptions) -> Vec<String> {
+    let mut seen = HashSet::new();
+    plan.ops
+        .iter()
+        .filter(|op| op.observed == Some(Observed::Divergent))
+        .filter_map(|op| Some((op, op.detail.as_deref()?)))
+        .filter(|(op, _)| seen.insert(op.glyph_key.as_str()))
+        .map(|(op, detail)| {
+            footer_line(&format!("{}: {detail}", member_of(&op.glyph_key)), options)
+        })
+        .collect()
+}
+
 fn unobservable_reason(op: &PlannedOp) -> String {
     let member = member_of(&op.glyph_key);
+    if let Some(detail) = &op.detail {
+        return format!("{member}: {detail}");
+    }
     match op.unobservable {
         Some(Unobservable::Sealed) => format!("{member} is sealed and this host has no fleet key"),
         Some(Unobservable::Unreadable) => format!("{member} could not be read on this host"),
@@ -1301,6 +1324,7 @@ mod tests {
             describe: format!("describe {key}"),
             observed: None,
             unobservable: None,
+            detail: None,
             diff: None,
         }
     }
@@ -2387,24 +2411,8 @@ mod tests {
         // A keyless host with thirty sealed files must not print thirty
         // footer lines — same cap-and-elide `cap_members` already applies to
         // an overlong member list.
-        let ops: Vec<PlannedOp> = (0..30)
-            .map(|n| {
-                observed_op(
-                    &["web"],
-                    &format!("file:/etc/app/secret-{n:02}.conf"),
-                    Action::Install,
-                    Observed::Unknown,
-                    Some(Unobservable::Sealed),
-                )
-            })
-            .collect();
-        let plan = PlanResponse {
-            against_revision: Some(5),
-            reality: Some(reality(0, 0, 0, 30, 0, 0, false)),
-            ..plan_of(ops)
-        };
         let rendered = render(
-            &plan,
+            &thirty_sealed_files_plan(),
             &RenderOptions {
                 against_host: true,
                 ..RenderOptions::default()
@@ -2416,6 +2424,116 @@ mod tests {
             .count();
         assert_eq!(reason_lines, VISIBLE_MEMBER_CAP, "{rendered}");
         assert!(rendered.contains("… and 22 more"), "{rendered}");
+    }
+
+    fn thirty_sealed_files_plan() -> PlanResponse {
+        let ops: Vec<PlannedOp> = (0..30)
+            .map(|n| {
+                observed_op(
+                    &["web"],
+                    &format!("file:/etc/app/secret-{n:02}.conf"),
+                    Action::Install,
+                    Observed::Unknown,
+                    Some(Unobservable::Sealed),
+                )
+            })
+            .collect();
+        PlanResponse {
+            against_revision: Some(5),
+            reality: Some(reality(0, 0, 0, 30, 0, 0, false)),
+            ..plan_of(ops)
+        }
+    }
+
+    #[test]
+    fn detail_lists_every_unknown_entry_without_eliding() {
+        let rendered = render(
+            &thirty_sealed_files_plan(),
+            &RenderOptions {
+                against_host: true,
+                detail: true,
+                ..RenderOptions::default()
+            },
+        );
+        let reason_lines = rendered
+            .lines()
+            .filter(|line| line.contains("is sealed and this host has no fleet key"))
+            .count();
+        assert_eq!(reason_lines, 30, "{rendered}");
+        assert!(!rendered.contains("more"), "{rendered}");
+    }
+
+    fn declaration_plan(
+        observed: Observed,
+        unobservable: Option<Unobservable>,
+        detail: &str,
+    ) -> PlanResponse {
+        let declaration = PlannedOp {
+            detail: Some(detail.to_string()),
+            ..observed_op(
+                &["web"],
+                "file:/etc/golem/users.d/user-alice.toml",
+                Action::Noop,
+                observed,
+                unobservable,
+            )
+        };
+        let unknown = observed == Observed::Unknown;
+        PlanResponse {
+            host: "web-01".into(),
+            scroll_content_id: "3f9c1adeadbeef".into(),
+            against_revision: Some(5),
+            ops: vec![declaration],
+            reloads: vec![],
+            summary: PlanSummary {
+                install: 0,
+                replace: 0,
+                remove: 0,
+                noop: 1,
+            },
+            reality: Some(reality(
+                0,
+                usize::from(observed == Observed::Divergent),
+                0,
+                usize::from(unknown),
+                0,
+                0,
+                false,
+            )),
+            picks: vec![],
+            unresolved: vec![],
+        }
+    }
+
+    #[test]
+    fn a_drifted_declaration_shows_what_drifted() {
+        let rendered = render(
+            &declaration_plan(Observed::Divergent, None, "group wheel is missing"),
+            &RenderOptions {
+                against_host: true,
+                ..RenderOptions::default()
+            },
+        );
+        assert!(
+            rendered.contains("/etc/golem/users.d/user-alice.toml: group wheel is missing"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_declaration_shows_the_reason_golem_usersd_gave() {
+        let rendered = render(
+            &declaration_plan(
+                Observed::Unknown,
+                Some(Unobservable::Unreadable),
+                "cannot ask golem-usersd to check the declarations: connection refused",
+            ),
+            &RenderOptions {
+                against_host: true,
+                ..RenderOptions::default()
+            },
+        );
+        assert!(rendered.contains("connection refused"), "{rendered}");
     }
 
     fn tri_kind_matched_plan() -> PlanResponse {

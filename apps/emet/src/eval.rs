@@ -243,19 +243,27 @@ fn eval(env: &Env, e: &Spanned<Expr>, depth: &mut u64) -> Result<Value, EvalErro
         Expr::Filesystem { path, entry } => {
             let path = as_identifier(eval(env, path, depth)?, "path", &path.1)?;
             let entry = match entry {
-                EntryExpr::File { contents, mode } => {
+                EntryExpr::File {
+                    contents,
+                    mode,
+                    owner,
+                    group,
+                } => {
                     let contents = as_text(eval(env, contents, depth)?, &contents.1)?;
-                    let perms =
-                        perms_from_mode(as_identifier(eval(env, mode, depth)?, "mode", &mode.1)?)?;
+                    let perms = perms_from_mode(
+                        as_identifier(eval(env, mode, depth)?, "mode", &mode.1)?,
+                        eval_ownership_name(env, owner, "owner", depth)?,
+                        eval_ownership_name(env, group, "group", depth)?,
+                    )?;
                     reject_secret_at_loose_mode(&path, &contents, &perms, &mode.1)?;
                     Entry::File { contents, perms }
                 }
-                EntryExpr::Directory { mode } => Entry::Directory {
-                    perms: perms_from_mode(as_identifier(
-                        eval(env, mode, depth)?,
-                        "mode",
-                        &mode.1,
-                    )?)?,
+                EntryExpr::Directory { mode, owner, group } => Entry::Directory {
+                    perms: perms_from_mode(
+                        as_identifier(eval(env, mode, depth)?, "mode", &mode.1)?,
+                        eval_ownership_name(env, owner, "owner", depth)?,
+                        eval_ownership_name(env, group, "group", depth)?,
+                    )?,
                 },
                 EntryExpr::Symlink { target } => Entry::Symlink {
                     target: as_identifier(eval(env, target, depth)?, "target", &target.1)?,
@@ -829,6 +837,18 @@ fn as_text(v: Value, span: &Span) -> Result<Text, EvalError> {
     }
 }
 
+fn eval_ownership_name(
+    env: &Env,
+    field: &Option<Box<Spanned<Expr>>>,
+    name: &str,
+    depth: &mut u64,
+) -> Result<Option<String>, EvalError> {
+    field
+        .as_ref()
+        .map(|expr| as_identifier(eval(env, expr, depth)?, name, &expr.1))
+        .transpose()
+}
+
 /// Lower a surface `mode` string to typed [`Perms`]. Accepts an optional `0o`
 /// prefix and parses the rest as octal into the 12 permission bits; a
 /// non-octal or out-of-range (`> 0o7777`) mode is an eval error — this is where
@@ -836,7 +856,11 @@ fn as_text(v: Value, span: &Span) -> Result<Text, EvalError> {
 /// one (ADR 0019 §1). `owner`/`group` default to `None`; the surface
 /// constructors do not expose them yet, so every authored entry leaves ownership
 /// unmanaged.
-fn perms_from_mode(mode: String) -> Result<Perms, EvalError> {
+fn perms_from_mode(
+    mode: String,
+    owner: Option<String>,
+    group: Option<String>,
+) -> Result<Perms, EvalError> {
     let digits = mode.strip_prefix("0o").unwrap_or(&mode);
     let bits = u16::from_str_radix(digits, 8).map_err(|e| EvalError {
         msg: format!("invalid mode `{mode}`: {e}"),
@@ -850,8 +874,8 @@ fn perms_from_mode(mode: String) -> Result<Perms, EvalError> {
     }
     Ok(Perms {
         mode: bits,
-        owner: None,
-        group: None,
+        owner,
+        group,
     })
 }
 
