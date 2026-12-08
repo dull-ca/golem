@@ -125,6 +125,7 @@ impl PollClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use scroll_format::Glyph;
 
     fn unit(name: &str, poll_secs: Option<u64>) -> LeafUnit<'static> {
@@ -194,29 +195,49 @@ mod tests {
     }
 
     #[test]
-    fn held_retries_never_wait_longer_than_fifteen_minutes() {
-        let mut clock = PollClock::default();
-        let app = unit("app", None);
-        clock.request(vec![app.path.clone()]);
+    fn held_retry_gaps_in_ticks_with_no_poll_interval_and_with_a_two_minute_one() {
+        for (poll_secs, first_gaps) in [
+            (None, &[1, 2, 4, 8, 16, 30][..]),
+            (Some(120), &[1, 2, 4, 4]),
+        ] {
+            let mut clock = PollClock::default();
+            let app = unit("app", poll_secs);
+            clock.request(vec![app.path.clone()]);
 
-        let due_ticks = ticks_due_while_held(&mut clock, &app, 200);
+            let due_ticks = ticks_due_while_held(&mut clock, &app, 64);
 
-        let gaps: Vec<u64> = due_ticks.windows(2).map(|pair| pair[1] - pair[0]).collect();
-        assert_eq!(gaps[..6], [1, 2, 4, 8, 16, 30]);
-        assert!(gaps[5..].iter().all(|gap| *gap == 30), "{gaps:?}");
+            let gaps: Vec<u64> = due_ticks.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            assert_eq!(gaps[..first_gaps.len()], *first_gaps, "{poll_secs:?}");
+        }
     }
 
-    #[test]
-    fn held_retries_never_wait_longer_than_the_units_poll_interval() {
-        let mut clock = PollClock::default();
-        let app = unit("app", Some(120));
-        clock.request(vec![app.path.clone()]);
+    proptest! {
+        #[test]
+        fn held_retries_double_from_one_tick_up_to_fifteen_minutes_or_the_units_poll_interval(
+            poll_secs in proptest::option::of(30u64..=7200),
+        ) {
+            let mut clock = PollClock::default();
+            let app = unit("app", poll_secs);
+            clock.request(vec![app.path.clone()]);
 
-        let due_ticks = ticks_due_while_held(&mut clock, &app, 20);
+            let due_ticks = ticks_due_while_held(&mut clock, &app, 200);
 
-        let gaps: Vec<u64> = due_ticks.windows(2).map(|pair| pair[1] - pair[0]).collect();
-        assert_eq!(gaps[..4], [1, 2, 4, 4]);
-        assert!(gaps[2..].iter().all(|gap| *gap == 4), "{gaps:?}");
+            let fifteen_minutes = Duration::from_secs(15 * 60);
+            let longest_wait = poll_secs.map_or(fifteen_minutes, |secs| {
+                Duration::from_secs(secs).min(fifteen_minutes)
+            });
+            let longest_gap = (1u32..)
+                .take_while(|ticks| POLL_TICK * *ticks <= longest_wait)
+                .last()
+                .map_or(1, u64::from);
+            let gaps: Vec<u64> = due_ticks.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            let mut expected_gap = 1;
+            for gap in &gaps {
+                prop_assert_eq!(*gap, expected_gap, "{:?}", gaps);
+                expected_gap = (expected_gap * 2).min(longest_gap);
+            }
+            prop_assert!(due_ticks.last().unwrap() + longest_gap >= 200, "{:?}", due_ticks);
+        }
     }
 
     #[test]
