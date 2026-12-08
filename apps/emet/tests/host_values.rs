@@ -3,6 +3,7 @@ use emet::compile_file_all_with;
 use emet::ir::{Chunk, Contents, Entry, Glyph, HostValue, Scroll, TagSource, Text};
 
 mod common;
+use common::err;
 use common::project::Project;
 
 const MIXED_TEXT: &str =
@@ -75,13 +76,6 @@ fn compile_error_in(project: &Project, src: &str) -> String {
     }
 }
 
-fn compile_error(src: &str) -> String {
-    match compile(src) {
-        Ok(compiled) => panic!("expected a compile error, got {:?}", compiled.scrolls),
-        Err(e) => e.msg,
-    }
-}
-
 #[test]
 fn latest_tag_lowers_to_a_resolve_chunk() {
     let compiled = compile(&file_program(
@@ -106,9 +100,10 @@ fn latest_tag_lowers_to_a_resolve_chunk() {
 
 #[test]
 fn an_invalid_range_is_a_compile_error() {
-    let msg = compile_error(&line_program(
+    let msg = err(&line_program(
         r#"Registry.latestTag "reg.example/app" "^1.x.y""#,
-    ));
+    ))
+    .msg;
 
     assert!(msg.contains("`^1.x.y`"), "{msg}");
     assert!(msg.contains("range"), "{msg}");
@@ -145,9 +140,10 @@ fn an_image_naming_a_tag_or_digest_or_nothing_is_refused_but_a_registry_port_is_
 
 #[test]
 fn a_host_value_cannot_be_transformed() {
-    let msg = compile_error(&line_program(
+    let msg = err(&line_program(
         r#"String.toUpper (Registry.latestTag "reg.example/app" "^1")"#,
-    ));
+    ))
+    .msg;
 
     assert!(msg.contains("`String.toUpper` cannot inspect"), "{msg}");
 }
@@ -191,9 +187,10 @@ fn a_host_value_beside_a_secret_in_a_world_readable_file_or_a_line_in_file_is_re
 
 #[test]
 fn a_host_value_as_the_range_is_refused_naming_the_argument() {
-    let msg = compile_error(&line_program(
+    let msg = err(&line_program(
         r#"Registry.latestTag "reg.example/app" (Registry.latestTag "reg.example/base" "^1")"#,
-    ));
+    ))
+    .msg;
 
     assert!(
         msg.contains("`Registry.latestTag` needs a plain range"),

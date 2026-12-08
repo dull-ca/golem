@@ -4,12 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use emet::secrets::SecretOptions;
+use scroll_format::testing::FLEET_KEY;
 use tempfile::TempDir;
-
-const FLEET_KEY: &str = "00112233445566778899aabbccddeeff\
-                         00112233445566778899aabbccddeeff\
-                         ffeeddccbbaa99887766554433221100\
-                         ffeeddccbbaa99887766554433221100";
 
 pub struct Project {
     root: TempDir,
