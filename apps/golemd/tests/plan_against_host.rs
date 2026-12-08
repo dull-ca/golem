@@ -9,21 +9,15 @@ use golemd::plan_report::Observed;
 use golemd::planroom::MemoryPlanRoom;
 use golemd::reconciler::{inverse_of, EnactResult, Reconciler};
 use golemd::report::GlyphAction;
-use scroll_format::testing;
-use scroll_format::{ContentId, Contents, Glyph, Manifest, Scroll};
+use scroll_format::testing::{leaf, manifest_bytes, service};
+use scroll_format::{ContentId, Glyph};
 
 fn apt(name: &str) -> Glyph {
     Glyph::AptPackage { name: name.into() }
 }
 
-fn manifest_bytes() -> Vec<u8> {
-    let host = Scroll {
-        name: "h1".into(),
-        policy: None,
-        notifies: vec![],
-        contents: Contents::Glyphs(vec![apt("ok")]),
-    };
-    scroll_format::to_bytes(&Manifest::from_scrolls(vec![host], "test"))
+fn apt_ok_manifest() -> Vec<u8> {
+    manifest_bytes(leaf("h1", vec![apt("ok")]))
 }
 
 /// A reconciler whose `apply` parks until released (the same shape as
@@ -112,7 +106,7 @@ async fn a_plan_with_no_query_string_is_journal_only() {
     let resp = reqwest::Client::new()
         .post(format!("{base}/plan"))
         .header("content-type", "application/octet-stream")
-        .body(manifest_bytes())
+        .body(apt_ok_manifest())
         .send()
         .await
         .unwrap();
@@ -130,7 +124,7 @@ async fn a_plan_with_against_host_true_reads_the_host() {
     let resp = reqwest::Client::new()
         .post(format!("{base}/plan?against_host=true"))
         .header("content-type", "application/octet-stream")
-        .body(manifest_bytes())
+        .body(apt_ok_manifest())
         .send()
         .await
         .unwrap();
@@ -148,7 +142,7 @@ async fn a_plan_with_against_host_false_is_journal_only() {
     let resp = reqwest::Client::new()
         .post(format!("{base}/plan?against_host=false"))
         .header("content-type", "application/octet-stream")
-        .body(manifest_bytes())
+        .body(apt_ok_manifest())
         .send()
         .await
         .unwrap();
@@ -170,7 +164,7 @@ async fn a_malformed_against_host_value_is_recorded_not_assumed() {
     let resp = reqwest::Client::new()
         .post(format!("{base}/plan?against_host=banana"))
         .header("content-type", "application/octet-stream")
-        .body(manifest_bytes())
+        .body(apt_ok_manifest())
         .send()
         .await
         .unwrap();
@@ -185,7 +179,7 @@ async fn the_auth_gate_still_covers_the_host_plan() {
     let no_token = reqwest::Client::new()
         .post(format!("{base}/plan?against_host=true"))
         .header("content-type", "application/octet-stream")
-        .body(manifest_bytes())
+        .body(apt_ok_manifest())
         .send()
         .await
         .unwrap();
@@ -195,7 +189,7 @@ async fn the_auth_gate_still_covers_the_host_plan() {
         .post(format!("{base}/plan?against_host=true"))
         .header("Authorization", "Bearer secret")
         .header("content-type", "application/octet-stream")
-        .body(manifest_bytes())
+        .body(apt_ok_manifest())
         .send()
         .await
         .unwrap();
@@ -209,7 +203,7 @@ async fn a_journal_only_plan_over_http_still_returns_200_during_an_apply() {
     let apply_resp = reqwest::Client::new()
         .post(format!("{base}/manifest"))
         .header("content-type", "application/octet-stream")
-        .body(manifest_bytes())
+        .body(apt_ok_manifest())
         .send()
         .await
         .unwrap();
@@ -229,7 +223,7 @@ async fn a_journal_only_plan_over_http_still_returns_200_during_an_apply() {
         reqwest::Client::new()
             .post(format!("{base}/plan"))
             .header("content-type", "application/octet-stream")
-            .body(manifest_bytes())
+            .body(apt_ok_manifest())
             .send(),
     )
     .await
@@ -251,7 +245,7 @@ async fn a_host_plan_over_http_409s_while_an_apply_holds_the_write_lock() {
     let apply_resp = reqwest::Client::new()
         .post(format!("{base}/manifest"))
         .header("content-type", "application/octet-stream")
-        .body(manifest_bytes())
+        .body(apt_ok_manifest())
         .send()
         .await
         .unwrap();
@@ -273,7 +267,7 @@ async fn a_host_plan_over_http_409s_while_an_apply_holds_the_write_lock() {
         reqwest::Client::new()
             .post(format!("{base}/plan?against_host=true"))
             .header("content-type", "application/octet-stream")
-            .body(manifest_bytes())
+            .body(apt_ok_manifest())
             .send(),
     )
     .await
@@ -294,22 +288,25 @@ fn against_host_plan_starts_only_declared_services_the_host_has_down() {
         Box::new(MemoryPlanRoom::new()),
         Box::new(fake.clone()),
     );
-    let bytes = testing::manifest_bytes(testing::leaf(
-        "h1",
-        vec![
-            testing::service("stopped.service"),
-            testing::service("gone.service"),
-            testing::service("running.service"),
-            apt("gone-pkg"),
-        ],
-    ));
-    foreman.apply_manifest(&bytes).unwrap();
+    let applied = vec![
+        service("stopped.service"),
+        service("gone.service"),
+        service("running.service"),
+        apt("gone-pkg"),
+    ];
+    foreman
+        .apply_manifest(&manifest_bytes(leaf("h1", applied.clone())))
+        .unwrap();
     fake.stop_unit("stopped.service");
     fake.vanish("systemd:gone.service");
     fake.vanish("apt:gone-pkg");
+    let planned_glyphs = [applied, vec![service("new.service")]].concat();
 
     let report = foreman
-        .plan_manifest_scoped(&bytes, PlanScope::JournalAndHost)
+        .plan_manifest_scoped(
+            &manifest_bytes(leaf("h1", planned_glyphs)),
+            PlanScope::JournalAndHost,
+        )
         .unwrap();
 
     let planned = |key: &str| {
@@ -331,6 +328,10 @@ fn against_host_plan_starts_only_declared_services_the_host_has_down() {
     assert_eq!(
         planned("apt:gone-pkg"),
         (Some(Observed::Absent), GlyphAction::Noop)
+    );
+    assert_eq!(
+        planned("systemd:new.service"),
+        (Some(Observed::Absent), GlyphAction::Install)
     );
     assert_eq!(report.summary.noop, 2);
 }

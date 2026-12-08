@@ -6,7 +6,8 @@ use golemd::journal::{AttemptPhase, GlyphOp, Inverse, Outcome, WalAction, WalSte
 use golemd::planroom::{MemoryPlanRoom, PlanRoom};
 use golemd::reconciler::{inverse_of, EnactError, EnactResult, Reconciler};
 use golemd::report::{GlyphAction, GlyphOutcome, UnitOutcome};
-use scroll_format::{ContentId, Contents, Entry, Glyph, Manifest, Perms, Policy, Scroll};
+use scroll_format::testing::{branch, leaf, manifest_bytes, service};
+use scroll_format::{ContentId, Entry, Glyph, Perms, Policy, Scroll};
 
 /// A host model that applies files and services, remembers what is present so a
 /// re-apply reads back its real inverse, records every restart, and captures the
@@ -191,10 +192,6 @@ fn file_path_of(op: &GlyphOp) -> String {
     }
 }
 
-fn service(unit: &str) -> Glyph {
-    Glyph::SystemdService { unit: unit.into() }
-}
-
 fn service_file(path: &str, contents: &str) -> Glyph {
     Glyph::Filesystem {
         path: path.into(),
@@ -211,27 +208,12 @@ fn service_file(path: &str, contents: &str) -> Glyph {
 
 fn keep_leaf(name: &str, glyphs: Vec<Glyph>) -> Scroll {
     Scroll {
-        name: name.into(),
         policy: Some(Policy {
             on_exhaust: Some(scroll_format::OnExhaust::Keep),
             ..Policy::default()
         }),
-        notifies: vec![],
-        contents: Contents::Glyphs(glyphs),
+        ..leaf(name, glyphs)
     }
-}
-
-fn leaf(name: &str, glyphs: Vec<Glyph>) -> Scroll {
-    Scroll {
-        name: name.into(),
-        policy: None,
-        notifies: vec![],
-        contents: Contents::Glyphs(glyphs),
-    }
-}
-
-fn manifest(scroll: Scroll) -> Vec<u8> {
-    scroll_format::to_bytes(&Manifest::from_scrolls(vec![scroll], "test"))
 }
 
 fn foreman(rec: Arc<RestartHost>) -> Foreman {
@@ -252,7 +234,7 @@ const GOOD_IMAGE: &str = "Image=reg/app:1.4.2";
 const MISTYPED_IMAGE: &str = "Image=reg/app:1.4.2-typo";
 
 fn app_with_image(image: &str) -> Vec<u8> {
-    manifest(leaf(
+    manifest_bytes(leaf(
         "h1",
         vec![service_file(QUADLET, image), service("app.service")],
     ))
@@ -340,7 +322,7 @@ struct RollbackCase {
 #[test]
 fn a_rollback_restarts_the_unit_on_the_restored_files_only_when_the_unit_still_exists() {
     const DROP_IN: &str = "/etc/systemd/system/app.service.d/override.conf";
-    let with_drop_in = manifest(leaf(
+    let with_drop_in = manifest_bytes(leaf(
         "h1",
         vec![
             service_file(QUADLET, GOOD_IMAGE),
@@ -400,15 +382,13 @@ fn a_rollback_restarts_the_unit_on_the_restored_files_only_when_the_unit_still_e
 #[test]
 fn a_unit_file_in_one_leaf_and_its_service_in_another_restarts_at_the_end_of_the_apply() {
     let split = |image: &str| {
-        manifest(Scroll {
-            name: "h1".into(),
-            policy: None,
-            notifies: vec![],
-            contents: Contents::Groups(vec![
+        manifest_bytes(branch(
+            "h1",
+            vec![
                 leaf("config", vec![service_file(QUADLET, image)]),
                 leaf("app", vec![service("app.service")]),
-            ]),
-        })
+            ],
+        ))
     };
     let rec = RestartHost::new();
     let f = foreman(rec.clone());
@@ -439,7 +419,7 @@ fn a_new_image_that_starts_settles_with_one_restart_inside_its_leaf_whichever_gl
             if service_first {
                 glyphs.reverse();
             }
-            manifest(leaf("h1", glyphs))
+            manifest_bytes(leaf("h1", glyphs))
         };
         let rec = RestartHost::new();
         let f = foreman(rec.clone());
@@ -527,19 +507,17 @@ fn a_crash_during_a_declared_restart_recovers_by_restarting_the_old_image() {
 fn a_failed_service_is_not_masked_by_its_config_restart_bracket() {
     let rec = RestartHost::new().fail_service_always("systemd:app.service");
     let f = foreman(rec.clone());
-    let scroll = Scroll {
-        name: "h1".into(),
-        policy: None,
-        notifies: vec![],
-        contents: Contents::Groups(vec![keep_leaf(
+    let scroll = branch(
+        "h1",
+        vec![keep_leaf(
             "app",
             vec![
                 service_file("/etc/systemd/system/app.service", "v1"),
                 service("app.service"),
             ],
-        )]),
-    };
-    let bytes = manifest(scroll);
+        )],
+    );
+    let bytes = manifest_bytes(scroll);
 
     let first = f.apply_manifest(&bytes).unwrap();
     assert_eq!(first.units[0].outcome, UnitOutcome::Partial);
@@ -578,7 +556,7 @@ fn dropping_a_restarted_service_reverses_with_the_real_inverse() {
     let rec = RestartHost::new();
     let f = foreman(rec.clone());
 
-    f.apply_manifest(&manifest(leaf(
+    f.apply_manifest(&manifest_bytes(leaf(
         "h1",
         vec![
             service_file("/etc/systemd/system/app.service", "v1"),
@@ -588,7 +566,7 @@ fn dropping_a_restarted_service_reverses_with_the_real_inverse() {
     .unwrap();
 
     rec.restarts.lock().unwrap().clear();
-    f.apply_manifest(&manifest(leaf(
+    f.apply_manifest(&manifest_bytes(leaf(
         "h1",
         vec![
             service_file("/etc/systemd/system/app.service", "v2"),
@@ -602,7 +580,7 @@ fn dropping_a_restarted_service_reverses_with_the_real_inverse() {
         "the config-only change restarts the mapped service"
     );
 
-    f.apply_manifest(&manifest(leaf(
+    f.apply_manifest(&manifest_bytes(leaf(
         "h1",
         vec![service_file("/etc/systemd/system/app.service", "v2")],
     )))
