@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use scroll_format::testing::{branch, manifest_bytes};
@@ -8,7 +9,10 @@ use crate::config::{OnExhaustConfig, RetryConfig};
 use crate::foreman::Foreman;
 use crate::host::CommandSink;
 use crate::image_tags::{TagError, TagLister};
-use crate::journal::{AttemptPhase, GlyphOp, Inverse, Outcome, WalAction, WalStepState};
+use crate::journal::{
+    AppliedState, AttemptPhase, GlyphOp, Inverse, Outcome, ReconcileAttempt, Revision, StepFailure,
+    WalAction, WalStep, WalStepState,
+};
 use crate::observe::{Observation, Observations, Unknowable};
 use crate::planroom::{MemoryPlanRoom, PlanRoom};
 use crate::reconciler::{inverse_of, EnactError, EnactResult, Reconciler};
@@ -607,5 +611,162 @@ impl Reconciler for MemoryHost {
             return Err(EnactError::Retryable(format!("{unit} failed to start")));
         }
         Ok(self.stopped.lock().unwrap().remove(unit))
+    }
+}
+
+#[derive(Clone)]
+pub struct Tripwire(Arc<AtomicBool>);
+
+impl Tripwire {
+    pub fn armed() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    pub fn disarmed() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn arm(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn trip(&self) -> bool {
+        self.0.swap(false, Ordering::SeqCst)
+    }
+}
+
+type RoomHook = Box<dyn Fn(&MemoryPlanRoom) + Send + Sync>;
+type WalAppendHook = Box<dyn Fn(&WalStep) + Send + Sync>;
+
+pub struct HookedPlanRoom {
+    inner: MemoryPlanRoom,
+    before_latest_revision_id: Option<RoomHook>,
+    before_latest_attempt: Option<RoomHook>,
+    before_wal_steps: Option<RoomHook>,
+    after_wal_append: Option<WalAppendHook>,
+}
+
+impl HookedPlanRoom {
+    pub fn new() -> Self {
+        Self {
+            inner: MemoryPlanRoom::new(),
+            before_latest_revision_id: None,
+            before_latest_attempt: None,
+            before_wal_steps: None,
+            after_wal_append: None,
+        }
+    }
+
+    pub fn before_latest_revision_id(
+        mut self,
+        hook: impl Fn(&MemoryPlanRoom) + Send + Sync + 'static,
+    ) -> Self {
+        self.before_latest_revision_id = Some(Box::new(hook));
+        self
+    }
+
+    pub fn before_latest_attempt(
+        mut self,
+        hook: impl Fn(&MemoryPlanRoom) + Send + Sync + 'static,
+    ) -> Self {
+        self.before_latest_attempt = Some(Box::new(hook));
+        self
+    }
+
+    pub fn before_wal_steps(
+        mut self,
+        hook: impl Fn(&MemoryPlanRoom) + Send + Sync + 'static,
+    ) -> Self {
+        self.before_wal_steps = Some(Box::new(hook));
+        self
+    }
+
+    pub fn after_wal_append(mut self, hook: impl Fn(&WalStep) + Send + Sync + 'static) -> Self {
+        self.after_wal_append = Some(Box::new(hook));
+        self
+    }
+
+    fn run(&self, hook: &Option<RoomHook>) {
+        if let Some(hook) = hook {
+            hook(&self.inner);
+        }
+    }
+}
+
+impl Default for HookedPlanRoom {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlanRoom for HookedPlanRoom {
+    fn applied_state(&self) -> anyhow::Result<Option<AppliedState>> {
+        self.inner.applied_state()
+    }
+    fn put_applied_state(&self, state: &AppliedState) -> anyhow::Result<()> {
+        self.inner.put_applied_state(state)
+    }
+    fn revisions(&self) -> anyhow::Result<Vec<Revision>> {
+        self.inner.revisions()
+    }
+    fn revision(&self, id: u64) -> anyhow::Result<Option<Revision>> {
+        self.inner.revision(id)
+    }
+    fn latest_revision_id(&self) -> anyhow::Result<Option<u64>> {
+        self.run(&self.before_latest_revision_id);
+        self.inner.latest_revision_id()
+    }
+    fn open_attempt(
+        &self,
+        scroll_content_id: Option<ContentId>,
+    ) -> anyhow::Result<ReconcileAttempt> {
+        self.inner.open_attempt(scroll_content_id)
+    }
+    fn set_attempt_phase(&self, reconcile_id: u64, phase: AttemptPhase) -> anyhow::Result<()> {
+        self.inner.set_attempt_phase(reconcile_id, phase)
+    }
+    fn latest_attempt(&self) -> anyhow::Result<Option<ReconcileAttempt>> {
+        self.run(&self.before_latest_attempt);
+        self.inner.latest_attempt()
+    }
+    fn attempts(&self) -> anyhow::Result<Vec<ReconcileAttempt>> {
+        self.inner.attempts()
+    }
+    fn append_wal_step_with_failure(
+        &self,
+        reconcile_id: u64,
+        step_ord: u64,
+        glyph_key: &str,
+        action: WalAction,
+        state: WalStepState,
+        op: &GlyphOp,
+        inverse: Option<&Inverse>,
+        changed: Option<bool>,
+        unit_path: &[String],
+        failure: Option<&StepFailure>,
+    ) -> anyhow::Result<WalStep> {
+        let step = self.inner.append_wal_step_with_failure(
+            reconcile_id,
+            step_ord,
+            glyph_key,
+            action,
+            state,
+            op,
+            inverse,
+            changed,
+            unit_path,
+            failure,
+        )?;
+        if let Some(hook) = &self.after_wal_append {
+            hook(&step);
+        }
+        Ok(step)
+    }
+    fn wal_steps(&self) -> anyhow::Result<Vec<WalStep>> {
+        self.run(&self.before_wal_steps);
+        self.inner.wal_steps()
+    }
+    fn wal_steps_for(&self, reconcile_id: u64) -> anyhow::Result<Vec<WalStep>> {
+        self.inner.wal_steps_for(reconcile_id)
     }
 }
