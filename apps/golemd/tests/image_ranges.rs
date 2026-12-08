@@ -12,8 +12,8 @@ use golemd::testing::{
     rebuilt_latest_report, unit_path, unit_report, FakeRegistry, MemoryHost,
 };
 use scroll_format::testing::{
-    apt, branch, container_unit, image_tag, leaf, manifest_bytes, pin_line,
-    pushed_with_placeholder_token, quadlet, quadlet_from, quadlet_path, service,
+    apt, branch, container_unit, container_unit_from, image_tag, leaf, manifest_bytes, pin_line,
+    pushed_with_placeholder_token, quadlet, quadlet_path, service,
 };
 use scroll_format::{Glyph, Scroll};
 
@@ -396,14 +396,11 @@ fn resolution_runs_under_the_write_lock() {
 }
 
 fn pushed_app_unit() -> Scroll {
-    leaf(
+    container_unit_from(
         "app",
-        vec![quadlet_from(
-            &quadlet_path("app"),
-            "reg/app",
-            "^1.3",
-            pushed_with_placeholder_token("app-release"),
-        )],
+        "reg/app",
+        "^1.3",
+        pushed_with_placeholder_token("app-release"),
     )
 }
 

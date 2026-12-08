@@ -4,43 +4,23 @@ use std::time::Instant;
 use golemd::fake_reconciler::FakeReconciler;
 use golemd::foreman::{Foreman, POLL_TICK};
 use golemd::planroom::{MemoryPlanRoom, PlanRoom};
-use golemd::testing::{foreman_over, FakeRegistry};
-use scroll_format::testing::{
-    branch, leaf, manifest_bytes, pushed_with_placeholder_token, quadlet_from, service,
-};
+use golemd::testing::{foreman_with_registry_over, h1_manifest, unit_path, FakeRegistry};
+use scroll_format::testing::{container_unit_from, pushed_with_placeholder_token};
 use scroll_format::Scroll;
 
 const IMAGES: [&str; 4] = ["reg/app", "reg/api", "reg/db", "reg/old"];
 
 fn pushed_unit(name: &str, image: &str, range: &str, hook: &str) -> Scroll {
-    leaf(
-        name,
-        vec![
-            quadlet_from(
-                &format!("/etc/containers/systemd/{name}.container"),
-                image,
-                range,
-                pushed_with_placeholder_token(hook),
-            ),
-            service(&format!("{name}.service")),
-        ],
-    )
+    container_unit_from(name, image, range, pushed_with_placeholder_token(hook))
 }
 
 fn fleet() -> Vec<u8> {
-    manifest_bytes(branch(
-        "h1",
-        vec![
-            pushed_unit("app", "reg/app", "^1.4", "app-release"),
-            pushed_unit("api", "reg/api", "^2", "api-release"),
-            pushed_unit("db", "reg/db", "^1", "db-release"),
-            pushed_unit("old", "reg/old", "^1", "old-release"),
-        ],
-    ))
-}
-
-fn unit_path(name: &str) -> Vec<String> {
-    vec!["h1".to_string(), name.to_string()]
+    h1_manifest(vec![
+        pushed_unit("app", "reg/app", "^1.4", "app-release"),
+        pushed_unit("api", "reg/api", "^2", "api-release"),
+        pushed_unit("db", "reg/db", "^1", "db-release"),
+        pushed_unit("old", "reg/old", "^1", "old-release"),
+    ])
 }
 
 fn daemon(
@@ -48,7 +28,7 @@ fn daemon(
     host: &Arc<FakeReconciler>,
     registry: &FakeRegistry,
 ) -> Foreman {
-    foreman_over(room.clone(), host.clone()).with_tag_lister(Box::new(registry.clone()))
+    foreman_with_registry_over(room.clone(), host.clone(), registry.clone())
 }
 
 fn take_listed_sorted(registry: &FakeRegistry) -> Vec<String> {

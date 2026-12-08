@@ -114,10 +114,14 @@ pub fn quadlet_path(name: &str) -> String {
 }
 
 pub fn container_unit(name: &str, image: &str, range: &str) -> Scroll {
+    container_unit_from(name, image, range, TagSource::Registry)
+}
+
+pub fn container_unit_from(name: &str, image: &str, range: &str, source: TagSource) -> Scroll {
     leaf(
         name,
         vec![
-            quadlet(&quadlet_path(name), image, range),
+            quadlet_from(&quadlet_path(name), image, range, source),
             service(&format!("{name}.service")),
         ],
     )

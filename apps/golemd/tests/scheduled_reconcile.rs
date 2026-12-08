@@ -6,10 +6,11 @@ use golemd::foreman::{Foreman, ForemanError};
 use golemd::planroom::{MemoryPlanRoom, PlanRoom};
 use golemd::report::UnitOutcome;
 use golemd::testing::{
-    foreman_over, foreman_with_registry, h1_manifest, unit_path, FakeRegistry, MemoryHost, Restart,
+    foreman_with_registry, foreman_with_registry_over, h1_manifest, unit_path, FakeRegistry,
+    MemoryHost, Restart,
 };
 use scroll_format::testing::{
-    container_unit, leaf, pushed_with_placeholder_token, quadlet_from, quadlet_path, service,
+    container_unit, container_unit_from, leaf, pushed_with_placeholder_token, quadlet_path, service,
 };
 use scroll_format::Scroll;
 
@@ -362,17 +363,11 @@ fn a_held_unit_with_a_stopped_service_still_opens_a_poll_attempt() {
 }
 
 fn pushed_app_unit() -> Scroll {
-    leaf(
+    container_unit_from(
         "app",
-        vec![
-            quadlet_from(
-                &quadlet_path("app"),
-                "reg/app",
-                "^1.4",
-                pushed_with_placeholder_token("app-release"),
-            ),
-            service("app.service"),
-        ],
+        "reg/app",
+        "^1.4",
+        pushed_with_placeholder_token("app-release"),
     )
 }
 
@@ -382,7 +377,7 @@ fn a_pushed_tag_that_fails_to_start_rolls_back_and_is_retried_next_poll() {
     let registry = FakeRegistry::new();
     registry.publish("reg/app", &["v1.4.2"]);
     let room = Arc::new(MemoryPlanRoom::new());
-    let f = foreman_over(room.clone(), rec.clone()).with_tag_lister(Box::new(registry.clone()));
+    let f = foreman_with_registry_over(room.clone(), rec.clone(), registry.clone());
     f.apply_manifest(&h1_manifest(vec![pushed_app_unit().with_poll(60)]))
         .unwrap();
     let t0 = Instant::now();

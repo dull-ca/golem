@@ -4,54 +4,30 @@ use std::time::{Duration, Instant};
 
 use golemd::foreman::Foreman;
 use golemd::planroom::{MemoryPlanRoom, PlanRoom, SqlitePlanRoom};
-use golemd::testing::{fleet_keyring, foreman_over, sealed, FakeRegistry, MemoryHost};
+use golemd::testing::{
+    fleet_keyring, foreman_with_registry_over, h1_manifest, sealed, unit_path, FakeRegistry,
+    MemoryHost,
+};
 use golemd::{http, pushes::PushRejected};
 use scroll_format::testing::{
-    apt, branch, file, image_tag_from, leaf, manifest_bytes, pushed_by, quadlet, quadlet_from,
+    apt, container_unit, container_unit_from, file, image_tag_from, leaf, pushed_by, quadlet_path,
+    service,
 };
 use scroll_format::{Chunk, Scroll, Secret, Text};
 
 const HOOK: &str = "app-release";
 const HOOK_TOKEN: &str = "hook-secret-7f3a";
 const FLEET_TOKEN: &str = "fleet-secret-91bc";
-const APP_QUADLET: &str = "/etc/containers/systemd/app.container";
-const API_QUADLET: &str = "/etc/containers/systemd/api.container";
-const WEB_QUADLET: &str = "/etc/containers/systemd/web.container";
-
 fn app_unit(token: Secret) -> Scroll {
-    leaf(
-        "app",
-        vec![quadlet_from(
-            APP_QUADLET,
-            "reg/app",
-            "^1.4",
-            pushed_by(HOOK, token),
-        )],
-    )
+    container_unit_from("app", "reg/app", "^1.4", pushed_by(HOOK, token))
 }
 
 fn api_unit(range: &str, token: Secret) -> Scroll {
-    leaf(
-        "api",
-        vec![quadlet_from(
-            API_QUADLET,
-            "reg/api",
-            range,
-            pushed_by(HOOK, token),
-        )],
-    )
+    container_unit_from("api", "reg/api", range, pushed_by(HOOK, token))
 }
 
 fn web_unit() -> Scroll {
-    leaf("web", vec![quadlet(WEB_QUADLET, "reg/web", "^3")])
-}
-
-fn fleet(units: Vec<Scroll>) -> Vec<u8> {
-    manifest_bytes(branch("h1", units))
-}
-
-fn unit_path(name: &str) -> Vec<String> {
-    vec!["h1".to_string(), name.to_string()]
+    container_unit("web", "reg/web", "^3")
 }
 
 struct Golemd {
@@ -70,11 +46,10 @@ impl Golemd {
         let room = Arc::new(MemoryPlanRoom::new());
         let host = MemoryHost::new();
         let foreman = Arc::new(
-            foreman_over(room.clone(), host.clone())
-                .with_tag_lister(Box::new(registry.clone()))
+            foreman_with_registry_over(room.clone(), host.clone(), registry.clone())
                 .with_keyring(fleet_keyring()),
         );
-        foreman.apply_manifest(&fleet(units)).unwrap();
+        foreman.apply_manifest(&h1_manifest(units)).unwrap();
         Golemd {
             foreman,
             room,
@@ -88,12 +63,11 @@ impl Golemd {
     }
 
     fn restarted(&self) -> Foreman {
-        foreman_over(self.room.clone(), self.host.clone())
-            .with_tag_lister(Box::new(self.registry.clone()))
+        foreman_with_registry_over(self.room.clone(), self.host.clone(), self.registry.clone())
     }
 
     fn app_file(&self) -> Option<String> {
-        self.host.file(APP_QUADLET)
+        self.host.file(&quadlet_path("app"))
     }
 }
 
@@ -283,7 +257,7 @@ fn a_restart_requests_only_the_units_whose_image_has_not_deployed_the_push() {
     assert!(restarted.poll_tick(&Instant::now).unwrap().is_some());
     assert_eq!(golemd.registry.listed(), ["reg/api"]);
     assert_eq!(
-        golemd.host.file(API_QUADLET).as_deref(),
+        golemd.host.file(&quadlet_path("api")).as_deref(),
         Some("Image=reg/api:v1.4.1")
     );
     assert_eq!(golemd.app_file().as_deref(), Some("Image=reg/app:v1.4.2"));
@@ -292,13 +266,16 @@ fn a_restart_requests_only_the_units_whose_image_has_not_deployed_the_push() {
 fn app_unit_with_environment(environment: &str) -> Scroll {
     leaf(
         "app",
-        vec![file(
-            APP_QUADLET,
-            Text::composed(vec![
-                Chunk::Lit(format!("Environment={environment}\nImage=reg/app:")),
-                image_tag_from("reg/app", "^1.4", pushed_by(HOOK, sealed(HOOK_TOKEN))),
-            ]),
-        )],
+        vec![
+            file(
+                &quadlet_path("app"),
+                Text::composed(vec![
+                    Chunk::Lit(format!("Environment={environment}\nImage=reg/app:")),
+                    image_tag_from("reg/app", "^1.4", pushed_by(HOOK, sealed(HOOK_TOKEN))),
+                ]),
+            ),
+            service("app.service"),
+        ],
     )
 }
 
@@ -321,7 +298,7 @@ async fn each_image_keeps_its_own_spelling_of_a_deployed_push() {
 
     let report = daemon
         .foreman
-        .apply_manifest(&fleet(vec![
+        .apply_manifest(&h1_manifest(vec![
             app_unit_with_environment("MODE=quiet"),
             api_unit("^1.4", sealed(HOOK_TOKEN)),
         ]))
@@ -336,21 +313,18 @@ async fn each_image_keeps_its_own_spelling_of_a_deployed_push() {
         Some("Environment=MODE=quiet\nImage=reg/app:v1.4.3")
     );
     assert_eq!(
-        daemon.host.file(API_QUADLET).as_deref(),
+        daemon.host.file(&quadlet_path("api")).as_deref(),
         Some("Image=reg/api:1.4.3")
     );
 }
 
 #[test]
 fn a_push_lists_each_image_once_however_many_holes_use_it() {
-    let canary = leaf(
+    let canary = container_unit_from(
         "app-canary",
-        vec![quadlet_from(
-            "/etc/containers/systemd/app-canary.container",
-            "reg/app",
-            "^1.4",
-            pushed_by(HOOK, sealed(HOOK_TOKEN)),
-        )],
+        "reg/app",
+        "^1.4",
+        pushed_by(HOOK, sealed(HOOK_TOKEN)),
     );
     let golemd = Golemd::running(vec![app_unit(sealed(HOOK_TOKEN)), canary]);
     golemd.registry.forget_listings();
@@ -372,7 +346,7 @@ async fn an_apply_resets_the_held_retry_backoff() {
     assert_eq!(daemon.tick(), None);
     daemon
         .foreman
-        .apply_manifest(&fleet(vec![app_unit(sealed(HOOK_TOKEN)), web_unit()]))
+        .apply_manifest(&h1_manifest(vec![app_unit(sealed(HOOK_TOKEN)), web_unit()]))
         .unwrap();
     daemon.registry.forget_listings();
 
@@ -458,7 +432,7 @@ async fn a_push_during_a_reconcile_is_deployed_after_it() {
     let (entered, release) = daemon.host.hold_the_next_package();
     let reconciling = {
         let foreman = daemon.foreman.clone();
-        let next = fleet(vec![
+        let next = h1_manifest(vec![
             app_unit(sealed(HOOK_TOKEN)),
             web_unit(),
             leaf("tools", vec![apt("jq")]),
@@ -601,7 +575,7 @@ fn a_hook_whose_token_is_a_host_side_reference_refuses_every_push_and_warns_once
 
     golemd
         .foreman
-        .apply_manifest(&fleet(vec![app_unit(reference), web_unit()]))
+        .apply_manifest(&h1_manifest(vec![app_unit(reference), web_unit()]))
         .unwrap();
     log.during(|| {
         assert_eq!(
@@ -649,7 +623,8 @@ fn a_deployed_push_that_cannot_be_marked_still_settles_and_warns() {
         .with_keyring(fleet_keyring());
     let log = CapturedLog::default();
 
-    let applied = log.during(|| foreman.apply_manifest(&fleet(vec![app_unit(sealed(HOOK_TOKEN))])));
+    let applied =
+        log.during(|| foreman.apply_manifest(&h1_manifest(vec![app_unit(sealed(HOOK_TOKEN))])));
 
     let report = applied.unwrap();
     assert!(
@@ -657,7 +632,7 @@ fn a_deployed_push_that_cannot_be_marked_still_settles_and_warns() {
         "{report:?}"
     );
     assert_eq!(
-        host.file(APP_QUADLET).as_deref(),
+        host.file(&quadlet_path("app")).as_deref(),
         Some("Image=reg/app:v1.4.1")
     );
     let warnings = log.warnings();
