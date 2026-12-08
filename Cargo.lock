@@ -3279,6 +3279,7 @@ dependencies = [
 name = "usersd-wire"
 version = "0.5.0"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
