@@ -254,10 +254,16 @@ impl SqlitePlanRoom {
                 version   TEXT NOT NULL,
                 pushed_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS deployed_pushes (
+                hook    TEXT NOT NULL,
+                image   TEXT NOT NULL,
+                version TEXT NOT NULL,
+                tag     TEXT NOT NULL,
+                PRIMARY KEY (hook, image)
+            );
             "#,
         )?;
         add_wal_step_failure_column(&mut conn)?;
-        key_deployed_pushes_by_image(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -520,29 +526,6 @@ fn add_wal_step_failure_column(conn: &mut Connection) -> Result<()> {
     if !has_failure_column {
         migration.execute_batch("ALTER TABLE wal_step ADD COLUMN failure TEXT")?;
     }
-    migration.commit()?;
-    Ok(())
-}
-
-fn key_deployed_pushes_by_image(conn: &mut Connection) -> Result<()> {
-    let migration = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let has_unkeyed_deployed_tag_column: bool = migration.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pushed_versions') WHERE name = 'deployed_tag')",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_unkeyed_deployed_tag_column {
-        migration.execute_batch("ALTER TABLE pushed_versions DROP COLUMN deployed_tag")?;
-    }
-    migration.execute_batch(
-        "CREATE TABLE IF NOT EXISTS deployed_pushes (
-             hook    TEXT NOT NULL,
-             image   TEXT NOT NULL,
-             version TEXT NOT NULL,
-             tag     TEXT NOT NULL,
-             PRIMARY KEY (hook, image)
-         )",
-    )?;
     migration.commit()?;
     Ok(())
 }
