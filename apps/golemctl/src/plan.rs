@@ -2411,24 +2411,8 @@ mod tests {
         // A keyless host with thirty sealed files must not print thirty
         // footer lines — same cap-and-elide `cap_members` already applies to
         // an overlong member list.
-        let ops: Vec<PlannedOp> = (0..30)
-            .map(|n| {
-                observed_op(
-                    &["web"],
-                    &format!("file:/etc/app/secret-{n:02}.conf"),
-                    Action::Install,
-                    Observed::Unknown,
-                    Some(Unobservable::Sealed),
-                )
-            })
-            .collect();
-        let plan = PlanResponse {
-            against_revision: Some(5),
-            reality: Some(reality(0, 0, 0, 30, 0, 0, false)),
-            ..plan_of(ops)
-        };
         let rendered = render(
-            &plan,
+            &thirty_sealed_files_plan(),
             &RenderOptions {
                 against_host: true,
                 ..RenderOptions::default()
@@ -2455,20 +2439,9 @@ mod tests {
             })
             .collect();
         PlanResponse {
-            host: "web-01".into(),
-            scroll_content_id: "3f9c1adeadbeef".into(),
             against_revision: Some(5),
-            ops,
-            reloads: vec![],
-            summary: PlanSummary {
-                install: 30,
-                replace: 0,
-                remove: 0,
-                noop: 0,
-            },
             reality: Some(reality(0, 0, 0, 30, 0, 0, false)),
-            picks: vec![],
-            unresolved: vec![],
+            ..plan_of(ops)
         }
     }
 

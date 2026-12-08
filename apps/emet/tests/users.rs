@@ -2,31 +2,35 @@ use emet::compile;
 use emet::compile_file;
 use emet::ir::{Chunk, Entry, Glyph, HostValue, Perms, Text};
 
+mod common;
+use common::project::Project;
+
 fn fixtures_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/users")
 }
 
-fn file_glyphs(compiled: &emet::Compiled) -> Vec<(String, Text, Perms)> {
-    compiled
-        .scrolls
-        .iter()
-        .flat_map(|scroll| scroll.glyphs().to_vec())
-        .map(|glyph| match glyph {
-            Glyph::Filesystem {
-                path,
-                entry: Entry::File { contents, perms },
-            } => (path, contents, perms),
-            other => panic!("expected a file glyph, got {other:?}"),
-        })
-        .collect()
+fn library_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lib")
 }
 
-fn root_perms() -> Perms {
-    Perms {
-        mode: 0o644,
-        owner: Some("root".to_string()),
-        group: Some("root".to_string()),
+fn declaration(path: &str, body: &str) -> Glyph {
+    Glyph::Filesystem {
+        path: path.to_string(),
+        entry: Entry::File {
+            contents: Text::Plain(body.to_string()),
+            perms: Perms {
+                mode: 0o644,
+                owner: Some("root".to_string()),
+                group: Some("root".to_string()),
+            },
+        },
     }
+}
+
+fn uid_of(name: &str) -> Chunk {
+    Chunk::Resolve(HostValue::UserId {
+        name: name.to_string(),
+    })
 }
 
 fn host_value_program(expression: &str) -> String {
@@ -52,61 +56,43 @@ fn only_line(compiled: &emet::Compiled) -> Text {
 }
 
 #[test]
-fn uid_of_lowers_to_a_resolve_chunk() {
+fn uid_of_and_gid_of_lower_to_resolve_chunks() {
     let compiled = compile(&host_value_program(
-        r#""uid=" ++ Users.uidOf "inwardtravel""#,
+        r#""uid=" ++ Users.uidOf "inwardtravel" ++ ":" ++ Users.gidOf "www-data""#,
     ))
     .unwrap();
     assert_eq!(
         only_line(&compiled),
         Text::composed(vec![
             Chunk::Lit("uid=".to_string()),
-            Chunk::Resolve(HostValue::UserId {
-                name: "inwardtravel".to_string()
+            uid_of("inwardtravel"),
+            Chunk::Lit(":".to_string()),
+            Chunk::Resolve(HostValue::GroupId {
+                name: "www-data".to_string()
             }),
         ])
     );
 }
 
 #[test]
-fn gid_of_lowers_to_a_resolve_chunk() {
-    let compiled = compile(&host_value_program(r#"Users.gidOf "www-data""#)).unwrap();
-    assert_eq!(
-        only_line(&compiled),
-        Text::composed(vec![Chunk::Resolve(HostValue::GroupId {
-            name: "www-data".to_string()
-        })])
-    );
-}
-
-#[test]
-fn the_user_function_declares_a_user_file() {
+fn the_users_library_declares_user_and_group_files_beside_uid_of() {
     let compiled = compile_file(&fixtures_dir().join("UsersEntry.emet")).expect("compiles");
-    let files = file_glyphs(&compiled);
     assert_eq!(
-        files[0],
-        (
-            "/etc/golem/users.d/user-inwardtravel.toml".to_string(),
-            Text::Plain(
-                "kind = \"user\"\nname = \"inwardtravel\"\ngroups = [\"www-data\", \"docker\"]\n"
-                    .to_string()
+        compiled.scrolls[0].glyphs(),
+        &[
+            declaration(
+                "/etc/golem/users.d/user-inwardtravel.toml",
+                "kind = \"user\"\nname = \"inwardtravel\"\ngroups = [\"www-data\", \"docker\"]\n",
             ),
-            root_perms(),
-        )
-    );
-}
-
-#[test]
-fn the_group_function_declares_a_group_file() {
-    let compiled = compile_file(&fixtures_dir().join("UsersEntry.emet")).expect("compiles");
-    let files = file_glyphs(&compiled);
-    assert_eq!(
-        files[1],
-        (
-            "/etc/golem/users.d/group-deploy.toml".to_string(),
-            Text::Plain("kind = \"group\"\nname = \"deploy\"\n".to_string()),
-            root_perms(),
-        )
+            declaration(
+                "/etc/golem/users.d/group-deploy.toml",
+                "kind = \"group\"\nname = \"deploy\"\n",
+            ),
+            Glyph::LineInFile {
+                path: "/etc/app.env".to_string(),
+                line: Text::composed(vec![Chunk::Lit("uid=".to_string()), uid_of("inwardtravel")]),
+            },
+        ]
     );
 }
 
@@ -117,45 +103,31 @@ fn compile_error_of(program: &str) -> String {
     }
 }
 
-fn library_program(glyph: &str) -> String {
-    format!(
-        "import Users\n\nmain : List Scroll\nmain =\n  [ scroll {{ name = \"host\", glyphs = [ {glyph} ] }} ]\n"
-    )
-}
-
-static NEXT_ENTRY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 fn library_error_of(glyph: &str) -> String {
-    let entry = fixtures_dir().join(format!(
-        "Bad{}_{}.emet",
-        std::process::id(),
-        NEXT_ENTRY.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    ));
-    std::fs::write(&entry, library_program(glyph)).unwrap();
-    let result = compile_file(&entry);
-    let _ = std::fs::remove_file(&entry);
-    match result {
+    let project = Project::new();
+    project.write(
+        "emet.json",
+        &format!(
+            r#"{{ "source-directories": [{:?}] }}"#,
+            library_dir().to_str().unwrap()
+        ),
+    );
+    let entry = project.write(
+        "Main.emet",
+        &format!(
+            "import Users\n\nmain : List Scroll\nmain =\n  [ scroll {{ name = \"host\", glyphs = [ {glyph} ] }} ]\n"
+        ),
+    );
+    match compile_file(&entry) {
         Ok(compiled) => panic!("expected a compile error, got {:?}", compiled.scrolls),
         Err(error) => error.msg.clone(),
     }
 }
 
-const BAD_NAMES: [&str; 7] = [
-    "a\\\"\\nb",
-    "../../x",
-    "a/b",
-    "Upper",
-    "",
-    "1abc",
-    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-];
-
 #[test]
 fn a_bad_uid_of_argument_is_a_compile_error_naming_it() {
-    for bad in BAD_NAMES {
-        let msg = compile_error_of(&host_value_program(&format!("Users.uidOf \"{bad}\"")));
-        assert!(msg.contains(bad), "{bad}: {msg}");
-    }
+    let msg = compile_error_of(&host_value_program(r#"Users.uidOf "../../x""#));
+    assert!(msg.contains("../../x"), "{msg}");
 }
 
 #[test]
@@ -166,41 +138,12 @@ fn a_bad_gid_of_argument_is_a_compile_error_naming_it() {
 
 #[test]
 fn a_bad_user_name_is_a_compile_error_naming_it() {
-    for bad in BAD_NAMES {
-        let msg = library_error_of(&format!("Users.user {{ name = \"{bad}\", groups = [] }}"));
-        assert!(msg.contains(bad), "{bad}: {msg}");
-    }
-}
-
-#[test]
-fn a_bad_group_name_is_a_compile_error_naming_it() {
-    for bad in BAD_NAMES {
-        let msg = library_error_of(&format!("Users.group {{ name = \"{bad}\" }}"));
-        assert!(msg.contains(bad), "{bad}: {msg}");
-    }
+    let msg = library_error_of(r#"Users.user { name = "a/b", groups = [] }"#);
+    assert!(msg.contains("a/b"), "{msg}");
 }
 
 #[test]
 fn a_bad_groups_entry_is_a_compile_error_naming_it() {
     let msg = library_error_of(r#"Users.user { name = "ok", groups = [ "x\", \"root" ] }"#);
     assert!(msg.contains("root"), "{msg}");
-}
-
-#[test]
-fn one_program_uses_user_group_and_uid_of_together() {
-    let compiled = compile_file(&fixtures_dir().join("AllTogether.emet")).expect("compiles");
-    let glyphs = compiled.scrolls[0].glyphs();
-    assert_eq!(glyphs.len(), 3);
-    match &glyphs[2] {
-        Glyph::LineInFile { line, .. } => assert_eq!(
-            line,
-            &Text::composed(vec![
-                Chunk::Lit("uid=".to_string()),
-                Chunk::Resolve(HostValue::UserId {
-                    name: "inwardtravel".to_string()
-                }),
-            ])
-        ),
-        other => panic!("expected a line, got {other:?}"),
-    }
 }

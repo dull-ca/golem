@@ -253,14 +253,64 @@ mod tests {
     }
 
     #[test]
-    fn a_modify_names_only_the_fields_that_drifted() {
-        let command = AccountCommand::ModifyUser {
-            name: "inwardtravel".into(),
-            uid: None,
-            gid: None,
-            home: None,
-            shell: Some("/bin/bash".into()),
-        };
-        assert_eq!(command.command_line(), "usermod -s /bin/bash inwardtravel");
+    fn each_command_spells_its_tool_and_only_the_flags_it_sets() {
+        let name = || "inwardtravel".to_string();
+        let modify =
+            |uid, gid, home: Option<&str>, shell: Option<&str>| AccountCommand::ModifyUser {
+                name: name(),
+                uid,
+                gid,
+                home: home.map(str::to_string),
+                shell: shell.map(str::to_string),
+            };
+        let cases = [
+            (
+                AccountCommand::AddGroup {
+                    name: name(),
+                    gid: 2000,
+                },
+                "groupadd -g 2000 inwardtravel",
+            ),
+            (
+                AccountCommand::ChangeGroupId {
+                    name: name(),
+                    gid: 2001,
+                },
+                "groupmod -g 2001 inwardtravel",
+            ),
+            (
+                AccountCommand::AddUser {
+                    name: name(),
+                    id: 2000,
+                },
+                "useradd -M -u 2000 -g 2000 -d /home/inwardtravel -s /bin/bash inwardtravel",
+            ),
+            (
+                modify(None, None, None, Some("/bin/bash")),
+                "usermod -s /bin/bash inwardtravel",
+            ),
+            (
+                modify(Some(2000), Some(2000), Some("/home/inwardtravel"), None),
+                "usermod -u 2000 -g 2000 -d /home/inwardtravel inwardtravel",
+            ),
+            (
+                AccountCommand::SetMembership {
+                    name: name(),
+                    groups: vec!["www-data".into(), "docker".into()],
+                },
+                "usermod -G www-data,docker inwardtravel",
+            ),
+            (
+                AccountCommand::DeleteUser { name: name() },
+                "userdel inwardtravel",
+            ),
+            (
+                AccountCommand::DeleteGroup { name: name() },
+                "groupdel inwardtravel",
+            ),
+        ];
+        for (command, line) in cases {
+            assert_eq!(command.command_line(), line);
+        }
     }
 }

@@ -90,7 +90,7 @@ mod tests {
     use crate::testing::FakeHost;
     use usersd_wire::{AccountKind, IdAnswer, SocketClient, UsersdClient};
 
-    fn running_server(root: &Path) -> SocketClient {
+    fn running_server(root: &Path) -> (PathBuf, SocketClient) {
         let declarations = root.join("users.d");
         std::fs::create_dir(&declarations).unwrap();
         let socket = root.join("usersd.sock");
@@ -101,13 +101,13 @@ mod tests {
         );
         let listener = bind(&socket).unwrap();
         thread::spawn(move || serve(listener, usersd));
-        SocketClient::new(socket)
+        (socket.clone(), SocketClient::new(socket))
     }
 
     #[test]
     fn answers_sync_check_and_id() {
         let root = tempfile::tempdir().unwrap();
-        let client = running_server(root.path());
+        let (_, client) = running_server(root.path());
         assert!(matches!(client.call(&Request::Sync), Ok(Response::Sync(_))));
         assert!(matches!(
             client.call(&Request::Check),
@@ -153,14 +153,7 @@ mod tests {
     #[test]
     fn garbage_request_gets_an_error_response() {
         let root = tempfile::tempdir().unwrap();
-        let socket = root.path().join("usersd.sock");
-        let listener = bind(&socket).unwrap();
-        let usersd = Arc::new(Usersd::new(
-            root.path(),
-            root.path().join("state"),
-            Arc::new(FakeHost::new()),
-        ));
-        thread::spawn(move || serve(listener, usersd));
+        let (socket, _) = running_server(root.path());
         let mut stream = UnixStream::connect(&socket).unwrap();
         stream.write_all(b"not json\n").unwrap();
         let mut reply = String::new();

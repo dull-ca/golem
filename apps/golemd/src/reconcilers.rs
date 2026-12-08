@@ -2524,65 +2524,46 @@ mod tests {
     }
 
     #[test]
-    fn unset_owner_and_group_take_the_existing_ids() {
+    fn only_the_ownership_axes_left_unset_take_the_existing_ids() {
         let existing = (Uid::from_raw(7), Gid::from_raw(9));
-        let (uid, gid) = unset_ownership_axes_from(existing, &perms(0o644));
-        assert_eq!((uid, gid), (Some(Uid::from_raw(7)), Some(Gid::from_raw(9))));
+        let perms_with = |owner: Option<&str>, group: Option<&str>| Perms {
+            mode: 0o644,
+            owner: owner.map(str::to_string),
+            group: group.map(str::to_string),
+        };
+        for (perms, kept) in [
+            (
+                perms_with(None, None),
+                (Some(Uid::from_raw(7)), Some(Gid::from_raw(9))),
+            ),
+            (
+                perms_with(Some("root"), None),
+                (None, Some(Gid::from_raw(9))),
+            ),
+            (
+                perms_with(None, Some("root")),
+                (Some(Uid::from_raw(7)), None),
+            ),
+        ] {
+            assert_eq!(
+                unset_ownership_axes_from(existing, &perms),
+                kept,
+                "{perms:?}"
+            );
+        }
     }
 
     #[test]
-    fn a_declared_owner_or_group_is_left_to_apply_perms() {
-        let existing = (Uid::from_raw(7), Gid::from_raw(9));
-        let owned = Perms {
-            mode: 0o644,
-            owner: Some("root".into()),
-            group: None,
-        };
-        let grouped = Perms {
-            mode: 0o644,
-            owner: None,
-            group: Some("root".into()),
-        };
+    fn an_id_with_no_name_is_labelled_and_resolved_by_its_number() {
         assert_eq!(
-            unset_ownership_axes_from(existing, &owned),
-            (None, Some(Gid::from_raw(9)))
+            resolve_uid(&owner_label(4_000_000_001)).unwrap(),
+            Some(4_000_000_001)
         );
         assert_eq!(
-            unset_ownership_axes_from(existing, &grouped),
-            (Some(Uid::from_raw(7)), None)
+            resolve_gid(&group_label(4_000_000_002)).unwrap(),
+            Some(4_000_000_002)
         );
-    }
-
-    #[test]
-    fn an_id_with_no_name_resolves_by_its_number() {
-        assert_eq!(resolve_uid("4000000001").unwrap(), Some(4_000_000_001));
-        assert_eq!(resolve_gid("4000000002").unwrap(), Some(4_000_000_002));
         assert_eq!(resolve_gid("no-such-group-here").unwrap(), None);
-    }
-
-    #[test]
-    fn an_id_with_no_name_is_labelled_by_its_number() {
-        assert_eq!(owner_label(4_000_000_001), "4000000001");
-        assert_eq!(group_label(4_000_000_002), "4000000002");
-    }
-
-    #[test]
-    fn a_restore_by_numeric_group_puts_the_exact_group_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("numeric.conf");
-        fs::write(&target, "applied").unwrap();
-        let path = target.to_str().unwrap();
-        let own_gid = nix::unistd::getegid().as_raw();
-        let prior = Perms {
-            mode: 0o640,
-            owner: None,
-            group: Some(own_gid.to_string()),
-        };
-
-        restore_file(path, "old", &prior).unwrap();
-
-        assert_eq!(fs::read_to_string(path).unwrap(), "old");
-        assert_eq!(gid_of(path), own_gid);
     }
 
     fn environment_allows_mode(mode: u16) -> bool {

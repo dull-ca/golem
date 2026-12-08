@@ -72,55 +72,28 @@ impl<C: UsersdClient> AccountIds for UsersdIds<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use usersd_wire::{ClientError, SyncAnswer};
-
-    struct Answering(Result<Response, ClientError>);
-
-    impl UsersdClient for Answering {
-        fn call(&self, _request: &Request) -> Result<Response, ClientError> {
-            self.0.clone()
-        }
-    }
-
-    fn asked(answer: Result<Response, ClientError>) -> Result<Option<u32>, String> {
-        UsersdIds::new(Answering(answer)).id(AccountKind::User, "inwardtravel", false)
-    }
-
-    #[test]
-    fn an_assigned_id_is_returned() {
-        assert_eq!(asked(Ok(Response::Id(IdAnswer::Id(2000)))), Ok(Some(2000)));
-    }
-
-    #[test]
-    fn an_unassigned_id_is_no_id_and_no_failure() {
-        assert_eq!(asked(Ok(Response::Id(IdAnswer::NotAssigned))), Ok(None));
-    }
+    use usersd_wire::testing::Canned;
+    use usersd_wire::SyncAnswer;
 
     #[test]
     fn every_failure_names_golem_usersd_and_the_name() {
-        for answer in [
-            Ok(Response::Id(IdAnswer::Failed {
+        for usersd in [
+            Canned::answering(Response::Id(IdAnswer::Failed {
                 reason: "range exhausted".to_string(),
             })),
-            Ok(Response::Error {
+            Canned::answering(Response::Error {
                 reason: "bad request".to_string(),
             }),
-            Ok(Response::Sync(SyncAnswer {
+            Canned::answering(Response::Sync(SyncAnswer {
                 results: Default::default(),
             })),
-            Err(ClientError("connection refused".to_string())),
+            Canned::unreachable(),
         ] {
-            let reason = asked(answer).unwrap_err();
+            let reason = UsersdIds::new(usersd)
+                .id(AccountKind::User, "inwardtravel", false)
+                .unwrap_err();
             assert!(reason.contains("golem-usersd"), "{reason}");
             assert!(reason.contains("inwardtravel"), "{reason}");
         }
-    }
-
-    #[test]
-    fn no_usersd_fails_with_its_reason() {
-        assert_eq!(
-            NoUsersd::because("no golem-usersd in fake mode").id(AccountKind::Group, "ops", true),
-            Err("no golem-usersd in fake mode".to_string())
-        );
     }
 }

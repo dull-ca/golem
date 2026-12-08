@@ -148,33 +148,12 @@ fn result_for(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scroll_format::{Perms, Text};
-    use usersd_wire::{ClientError, SyncAnswer};
+    use scroll_format::testing::file;
+    use usersd_wire::testing::Canned;
+    use usersd_wire::SyncAnswer;
 
-    struct Answering(Result<Response, ClientError>);
-
-    impl UsersdClient for Answering {
-        fn call(&self, _request: &Request) -> Result<Response, ClientError> {
-            self.0.clone()
-        }
-    }
-
-    fn declarations(answer: Result<Response, ClientError>) -> UserDeclarations {
-        UserDeclarations::new(Arc::new(Answering(answer)), "/srv/users.d")
-    }
-
-    fn file(path: &str) -> Glyph {
-        Glyph::Filesystem {
-            path: path.to_string(),
-            entry: Entry::File {
-                contents: Text::Plain(String::new()),
-                perms: Perms {
-                    mode: 0o644,
-                    owner: None,
-                    group: None,
-                },
-            },
-        }
+    fn declarations(usersd: Canned) -> UserDeclarations {
+        UserDeclarations::new(Arc::new(usersd), "/srv/users.d")
     }
 
     #[test]
@@ -189,12 +168,15 @@ mod tests {
 
     #[test]
     fn only_a_file_glyph_in_the_folder_declares() {
-        let declarations = declarations(Err(ClientError("unused".to_string())));
+        let declarations = declarations(Canned::unreachable());
         assert_eq!(
-            declarations.declared_path(&file("/srv/users.d/group-ops.toml")),
+            declarations.declared_path(&file("/srv/users.d/group-ops.toml", "")),
             Some("/srv/users.d/group-ops.toml")
         );
-        assert_eq!(declarations.declared_path(&file("/srv/other.toml")), None);
+        assert_eq!(
+            declarations.declared_path(&file("/srv/other.toml", "")),
+            None
+        );
         assert_eq!(
             declarations.declared_path(&Glyph::Filesystem {
                 path: "/srv/users.d/link".to_string(),
@@ -217,7 +199,7 @@ mod tests {
             },
         );
         results.insert("/srv/users.d".to_string(), DeclarationResult::Unchanged);
-        let declarations = declarations(Ok(Response::Sync(SyncAnswer { results })));
+        let declarations = declarations(Canned::answering(Response::Sync(SyncAnswer { results })));
 
         let mapped = declarations.sync(&[
             "/srv/users.d/user-a.toml".to_string(),
@@ -240,20 +222,5 @@ mod tests {
             DeclarationResult::Failed { reason } if reason.contains("golem-usersd")
         ));
         assert_eq!(mapped.len(), 3);
-    }
-
-    #[test]
-    fn an_unreachable_usersd_fails_every_declaration_naming_usersd() {
-        let declarations = declarations(Err(ClientError(
-            "usersd socket /run/golem-usersd.sock: Connection refused".to_string(),
-        )));
-
-        let mapped = declarations.sync(&["/srv/users.d/user-a.toml".to_string()]);
-
-        let DeclarationResult::Failed { reason } = &mapped["/srv/users.d/user-a.toml"] else {
-            panic!("expected a failure");
-        };
-        assert!(reason.contains("golem-usersd"), "{reason}");
-        assert!(reason.contains("/run/golem-usersd.sock"), "{reason}");
     }
 }

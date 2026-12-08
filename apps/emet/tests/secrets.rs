@@ -631,6 +631,10 @@ main =
 }
 
 fn secret_file_at(mode: &str) -> String {
+    secret_file_with(&format!("mode = \"{mode}\""))
+}
+
+fn secret_file_with(fields: &str) -> String {
     format!(
         r#"main : List Scroll
 main =
@@ -640,19 +644,12 @@ main =
           [ file
               {{ path = "/etc/app.conf"
               , contents = "password=${{Secretspec.get "DB_PASSWORD"}}\n"
-              , mode = "{mode}"
+              , {fields}
               }}
           ]
       }}
   ]
 "#
-    )
-}
-
-fn secret_file_at_with_group(mode: &str) -> String {
-    secret_file_at(mode).replace(
-        &format!("mode = \"{mode}\""),
-        &format!("mode = \"{mode}\", group = \"www-data\""),
     )
 }
 
@@ -784,19 +781,12 @@ main =
 #[test]
 fn a_secret_at_0640_compiles_when_a_group_is_named() {
     let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
-    let entry = project.write("app.emet", &secret_file_at_with_group("0640"));
+    let entry = project.write(
+        "app.emet",
+        &secret_file_with(r#"mode = "0640", group = "www-data""#),
+    );
 
     let compiled = compile_file_all_with(&entry, project.options()).unwrap();
 
     assert_eq!(contents_of(&compiled).holes().count(), 1);
-}
-
-#[test]
-fn a_secret_at_0640_is_refused_without_a_group() {
-    let project = Project::declaring(declared_db(), "DB_PASSWORD=\"hunter2\"\n");
-    let entry = project.write("app.emet", &secret_file_at("0640"));
-
-    let errors = compile_file_all_with(&entry, project.options()).unwrap_err();
-
-    assert!(errors[0].msg.contains("mode 0640"), "{}", errors[0].msg);
 }

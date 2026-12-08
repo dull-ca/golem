@@ -135,16 +135,19 @@ fn file_unknown_field_is_a_parse_error() {
 }
 
 #[test]
-fn symlink_with_a_mode_is_a_parse_error() {
-    let e = err(
-        r#"main = [ scroll { name = "test", glyphs = [ symlink { path = "/x", target = "/y", mode = "0644" } ] } ]"#,
-    );
-    assert_eq!(e.phase, Phase::Parse);
-    assert!(
-        e.msg.contains("unknown symlink field `mode`"),
-        "got: {}",
-        e.msg
-    );
+fn symlink_with_a_mode_owner_or_group_is_a_parse_error() {
+    for field in ["mode = \"0644\"", "owner = \"root\"", "group = \"root\""] {
+        let e = err(&format!(
+            r#"main = [ scroll {{ name = "test", glyphs = [ symlink {{ path = "/x", target = "/y", {field} }} ] }} ]"#
+        ));
+        let name = field.split(' ').next().unwrap();
+        assert_eq!(e.phase, Phase::Parse, "{field}");
+        assert!(
+            e.msg.contains(&format!("unknown symlink field `{name}`")),
+            "got: {}",
+            e.msg
+        );
+    }
 }
 
 #[test]
@@ -304,69 +307,35 @@ main =
 }
 
 #[test]
-fn a_file_with_owner_and_group_lowers_both_names() {
+fn a_file_and_a_directory_with_owner_and_group_lower_both_names() {
     let rs = glyphs(
-        r#"[ file { path = "/srv/a", contents = "x", mode = "0640", owner = "inwardtravel", group = "www-data" } ]"#,
+        r#"[ file { path = "/srv/a", contents = "x", mode = "0640", owner = "inwardtravel", group = "www-data" }
+           , directory { path = "/home/inwardtravel", mode = "0750", owner = "inwardtravel", group = "staff" } ]"#,
     );
     assert_eq!(
         rs,
-        vec![Glyph::Filesystem {
-            path: "/srv/a".into(),
-            entry: Entry::File {
-                contents: "x".into(),
-                perms: Perms {
-                    mode: 0o640,
-                    owner: Some("inwardtravel".into()),
-                    group: Some("www-data".into()),
+        vec![
+            Glyph::Filesystem {
+                path: "/srv/a".into(),
+                entry: Entry::File {
+                    contents: "x".into(),
+                    perms: Perms {
+                        mode: 0o640,
+                        owner: Some("inwardtravel".into()),
+                        group: Some("www-data".into()),
+                    },
                 },
             },
-        }]
-    );
-}
-
-#[test]
-fn a_directory_with_owner_lowers_it() {
-    let rs = glyphs(
-        r#"[ directory { path = "/home/inwardtravel", mode = "0750", owner = "inwardtravel" } ]"#,
-    );
-    assert_eq!(
-        rs,
-        vec![Glyph::Filesystem {
-            path: "/home/inwardtravel".into(),
-            entry: Entry::Directory {
-                perms: Perms {
-                    mode: 0o750,
-                    owner: Some("inwardtravel".into()),
-                    group: None,
+            Glyph::Filesystem {
+                path: "/home/inwardtravel".into(),
+                entry: Entry::Directory {
+                    perms: Perms {
+                        mode: 0o750,
+                        owner: Some("inwardtravel".into()),
+                        group: Some("staff".into()),
+                    },
                 },
             },
-        }]
-    );
-}
-
-#[test]
-fn a_file_without_owner_keeps_none() {
-    let rs = glyphs(r#"[ file { path = "/srv/a", contents = "x", mode = "0644" } ]"#);
-    assert_eq!(
-        rs,
-        vec![Glyph::Filesystem {
-            path: "/srv/a".into(),
-            entry: Entry::File {
-                contents: "x".into(),
-                perms: perms(0o644)
-            },
-        }]
-    );
-}
-
-#[test]
-fn a_symlink_rejects_owner() {
-    let e = err(
-        r#"main = [ scroll { name = "test", glyphs = [ symlink { path = "/x", target = "/y", owner = "root" } ] } ]"#,
-    );
-    assert!(
-        e.msg.contains("unknown symlink field `owner`"),
-        "got: {}",
-        e.msg
+        ]
     );
 }

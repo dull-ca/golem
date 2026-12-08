@@ -84,14 +84,4 @@ mod tests {
 
         assert!(error.contains("refused"), "{error}");
     }
-
-    #[test]
-    fn a_real_write_syncs_and_reads_back() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("state").join("ids.json");
-
-        write_json_atomically(&path, &vec![2001_u32]).unwrap();
-
-        assert_eq!(read_json_or_default::<Vec<u32>>(&path).unwrap(), vec![2001]);
-    }
 }

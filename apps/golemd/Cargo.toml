@@ -31,7 +31,8 @@ usersd-wire  = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../libs/workspace-hack" }
 
 [dev-dependencies]
-golem-usersd = { path = "../golem-usersd" }
+golem-usersd = { path = "../golem-usersd", features = ["testing"] }
+usersd-wire  = { workspace = true, features = ["testing"] }
 reqwest      = { workspace = true }
 golemd       = { path = ".", features = ["testing"] }
 proptest     = { workspace = true }

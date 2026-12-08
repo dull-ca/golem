@@ -16,10 +16,13 @@ const CHANGE_EVENTS: AddWatchFlags = AddWatchFlags::IN_CLOSE_WRITE
 
 const REARM_RETRY: Duration = Duration::from_millis(200);
 
+type RearmPause = Box<dyn Fn() + Send>;
+
 pub struct Watcher {
     inotify: Inotify,
     directory: PathBuf,
     descriptor: WatchDescriptor,
+    pause_before_rearm_retry: RearmPause,
 }
 
 impl Watcher {
@@ -30,7 +33,13 @@ impl Watcher {
             inotify,
             directory: directory.to_path_buf(),
             descriptor,
+            pause_before_rearm_retry: Box::new(|| std::thread::sleep(REARM_RETRY)),
         })
+    }
+
+    pub fn with_pause_before_rearm_retry(mut self, pause: impl Fn() + Send + 'static) -> Self {
+        self.pause_before_rearm_retry = Box::new(pause);
+        self
     }
 
     pub fn run(mut self, debounce: Duration, mut react: impl FnMut()) -> nix::Result<()> {
@@ -56,7 +65,7 @@ impl Watcher {
                     self.descriptor = descriptor;
                     return;
                 }
-                Err(_) => std::thread::sleep(REARM_RETRY),
+                Err(_) => (self.pause_before_rearm_retry)(),
             }
         }
     }
@@ -104,6 +113,8 @@ mod tests {
     use std::thread;
 
     const DEBOUNCE: Duration = Duration::from_millis(50);
+    const QUIET: Duration = Duration::from_millis(150);
+    const REACTION: Duration = Duration::from_secs(5);
 
     fn run_in_background(watcher: Watcher) -> mpsc::Receiver<()> {
         let (tx, rx) = mpsc::channel();
@@ -115,6 +126,10 @@ mod tests {
         rx
     }
 
+    fn wait_until_quiet(rx: &mpsc::Receiver<()>) {
+        while rx.recv_timeout(QUIET).is_ok() {}
+    }
+
     #[test]
     fn a_file_change_triggers_one_reaction_after_the_debounce() {
         let directory = tempfile::tempdir().unwrap();
@@ -122,8 +137,8 @@ mod tests {
         for round in 0..3 {
             std::fs::write(directory.path().join("user-a.toml"), format!("{round}")).unwrap();
         }
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        rx.recv_timeout(REACTION).unwrap();
+        assert!(rx.recv_timeout(QUIET).is_err());
     }
 
     #[test]
@@ -132,7 +147,7 @@ mod tests {
         let watcher = Watcher::arm(directory.path()).unwrap();
         std::fs::write(directory.path().join("user-a.toml"), "x").unwrap();
         let rx = run_in_background(watcher);
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        rx.recv_timeout(REACTION).unwrap();
     }
 
     #[test]
@@ -140,15 +155,21 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("users.d");
         std::fs::create_dir(&directory).unwrap();
-        let rx = run_in_background(Watcher::arm(&directory).unwrap());
+        let (retrying_tx, retrying) = mpsc::channel();
+        let watcher = Watcher::arm(&directory)
+            .unwrap()
+            .with_pause_before_rearm_retry(move || {
+                let _ = retrying_tx.send(());
+                thread::sleep(Duration::from_millis(1));
+            });
+        let rx = run_in_background(watcher);
         std::fs::remove_dir_all(&directory).unwrap();
-        thread::sleep(Duration::from_millis(500));
+        retrying.recv_timeout(REACTION).unwrap();
         std::fs::create_dir(&directory).unwrap();
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        thread::sleep(Duration::from_millis(500));
-        while rx.try_recv().is_ok() {}
+        rx.recv_timeout(REACTION).unwrap();
+        wait_until_quiet(&rx);
         std::fs::write(directory.join("user-a.toml"), "x").unwrap();
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        rx.recv_timeout(REACTION).unwrap();
     }
 
     #[test]
@@ -159,7 +180,7 @@ mod tests {
         let rx = run_in_background(Watcher::arm(&directory).unwrap());
         std::fs::rename(&directory, root.path().join("users.d.old")).unwrap();
         std::fs::create_dir(&directory).unwrap();
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(rx.recv_timeout(Duration::from_millis(600)).is_err());
+        rx.recv_timeout(REACTION).unwrap();
+        assert!(rx.recv_timeout(QUIET).is_err());
     }
 }

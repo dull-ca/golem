@@ -34,7 +34,7 @@ use golemd::planroom::{MemoryPlanRoom, PlanRoom};
 use golemd::reconciler::{EnactError, EnactResult, Reconciler};
 use golemd::report::{TopOutcome, UnitOutcome};
 use golemd::wal::applied_outcomes;
-use scroll_format::testing::{branch, leaf, manifest_bytes};
+use scroll_format::testing::{branch, directory, leaf, manifest_bytes};
 use scroll_format::{ContentId, Entry, Glyph, Perms, Scroll};
 
 #[derive(Default)]
@@ -160,19 +160,6 @@ fn file(path: &str, contents: &str) -> Glyph {
             contents: contents.into(),
             perms: Perms {
                 mode: 0o644,
-                owner: None,
-                group: None,
-            },
-        },
-    }
-}
-
-fn directory(path: &str) -> Glyph {
-    Glyph::Filesystem {
-        path: path.into(),
-        entry: Entry::Directory {
-            perms: Perms {
-                mode: 0o755,
                 owner: None,
                 group: None,
             },

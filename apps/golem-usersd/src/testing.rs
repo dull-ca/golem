@@ -1,9 +1,215 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::fs;
+use std::ops::Deref;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use usersd_wire::testing::connection_refused;
+use usersd_wire::{AccountKind, ClientError, DeclarationResult, Request, Response, UsersdClient};
 
 use crate::host_accounts::{
     home_of, AccountCommand, AccountHost, GroupEntry, PasswdEntry, LOGIN_SHELL,
 };
+use crate::sync::Usersd;
+
+pub fn user_declaration(name: &str, groups: &[&str]) -> String {
+    let list = groups
+        .iter()
+        .map(|group| format!("\"{group}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("kind = \"user\"\nname = \"{name}\"\ngroups = [{list}]\n")
+}
+
+pub fn group_declaration(name: &str) -> String {
+    format!("kind = \"group\"\nname = \"{name}\"\n")
+}
+
+pub struct InProcess {
+    root: tempfile::TempDir,
+    pub declarations: PathBuf,
+    pub state: PathBuf,
+    pub host: Arc<FakeHost>,
+    pub usersd: Usersd,
+}
+
+impl InProcess {
+    pub fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let declarations = root.path().join("users.d");
+        let state = root.path().join("state");
+        fs::create_dir(&declarations).unwrap();
+        let host = Arc::new(FakeHost::new());
+        let owner = fs::metadata(&declarations).unwrap().uid();
+        let usersd = Usersd::new(&declarations, &state, host.clone()).with_declaration_owner(owner);
+        Self {
+            root,
+            declarations,
+            state,
+            host,
+            usersd,
+        }
+    }
+
+    pub fn declaration(&self, file: &str) -> String {
+        path_text(&self.declarations.join(file))
+    }
+
+    pub fn elsewhere(&self, file: &str) -> String {
+        path_text(&self.root.path().join(file))
+    }
+
+    pub fn declare(&self, file: &str, contents: &str) {
+        let path = self.declarations.join(file);
+        fs::write(&path, contents).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    pub fn declare_user(&self, name: &str, groups: &[&str]) {
+        self.declare(
+            &format!("user-{name}.toml"),
+            &user_declaration(name, groups),
+        );
+    }
+
+    pub fn declare_group(&self, name: &str) {
+        self.declare(&format!("group-{name}.toml"), &group_declaration(name));
+    }
+
+    pub fn remove(&self, file: &str) {
+        fs::remove_file(self.declarations.join(file)).unwrap();
+    }
+
+    pub fn result(&self, file: &str) -> DeclarationResult {
+        self.usersd.sync().results.get(file).cloned().unwrap()
+    }
+}
+
+impl Default for InProcess {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UsersdClient for InProcess {
+    fn call(&self, request: &Request) -> Result<Response, ClientError> {
+        Ok(match request {
+            Request::Sync => Response::Sync(self.usersd.sync()),
+            Request::Check => Response::Check(self.usersd.check()),
+            Request::Id { name, kind, assign } => {
+                Response::Id(self.usersd.id(*kind, name, *assign))
+            }
+        })
+    }
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_str().unwrap().to_string()
+}
+
+type SyncHook = Box<dyn Fn() + Send + Sync>;
+
+pub struct Recorded<C> {
+    inner: C,
+    requests: Mutex<Vec<Request>>,
+    unreachable: AtomicBool,
+    watched: Vec<String>,
+    seen_at_syncs: Mutex<Vec<BTreeMap<String, bool>>>,
+    before_each_sync: Option<SyncHook>,
+}
+
+impl<C: UsersdClient> Recorded<C> {
+    pub fn new(inner: C) -> Self {
+        Self {
+            inner,
+            requests: Mutex::new(Vec::new()),
+            unreachable: AtomicBool::new(false),
+            watched: Vec::new(),
+            seen_at_syncs: Mutex::new(Vec::new()),
+            before_each_sync: None,
+        }
+    }
+
+    pub fn watching(mut self, paths: &[&str]) -> Self {
+        self.watched = paths.iter().map(|path| path.to_string()).collect();
+        self
+    }
+
+    pub fn before_each_sync(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.before_each_sync = Some(Box::new(hook));
+        self
+    }
+
+    pub fn set_unreachable(&self, unreachable: bool) {
+        self.unreachable.store(unreachable, Ordering::SeqCst);
+    }
+
+    pub fn requests(&self) -> Vec<Request> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    pub fn syncs(&self) -> usize {
+        self.count(&Request::Sync)
+    }
+
+    pub fn checks(&self) -> usize {
+        self.count(&Request::Check)
+    }
+
+    pub fn id_requests(&self) -> Vec<(String, AccountKind, bool)> {
+        self.requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::Id { name, kind, assign } => Some((name, kind, assign)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn seen_at_sync(&self, sync: usize, path: &str) -> bool {
+        self.seen_at_syncs.lock().unwrap()[sync][path]
+    }
+
+    fn count(&self, wanted: &Request) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| *request == wanted)
+            .count()
+    }
+}
+
+impl<C> Deref for Recorded<C> {
+    type Target = C;
+
+    fn deref(&self) -> &C {
+        &self.inner
+    }
+}
+
+impl<C: UsersdClient> UsersdClient for Recorded<C> {
+    fn call(&self, request: &Request) -> Result<Response, ClientError> {
+        self.requests.lock().unwrap().push(request.clone());
+        if self.unreachable.load(Ordering::SeqCst) {
+            return Err(connection_refused());
+        }
+        if *request == Request::Sync {
+            let seen = self
+                .watched
+                .iter()
+                .map(|path| (path.clone(), Path::new(path).exists()))
+                .collect();
+            self.seen_at_syncs.lock().unwrap().push(seen);
+            if let Some(hook) = &self.before_each_sync {
+                hook();
+            }
+        }
+        self.inner.call(request)
+    }
+}
 
 #[derive(Debug, Clone)]
 struct FakeUser {

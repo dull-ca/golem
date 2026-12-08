@@ -6,6 +6,7 @@ mod managed;
 pub mod server;
 mod state_file;
 mod sync;
+#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod watch;
 
