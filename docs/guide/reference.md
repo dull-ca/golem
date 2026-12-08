@@ -64,6 +64,7 @@ scroll
   { name : String
   , policy : Policy         -- optional
   , notifies : List String  -- optional
+  , poll : Int              -- optional, seconds, at least 60
   , glyphs : List Glyph     -- exactly one of
   , groups : List Scroll    --   `glyphs` or `groups`
   } : Scroll
@@ -71,8 +72,8 @@ scroll
 
 A scroll is one host's desired state, or one named part of it. A **leaf** holds
 `glyphs`; a **branch** holds `groups` of sub-scrolls. Exactly one of the two is
-written — writing both, or neither, is an error. `policy` and `notifies` are
-optional at every level.
+written — writing both, or neither, is an error. `policy`, `notifies`, and
+`poll` are optional at every level.
 
 ```elm fragment
 scroll

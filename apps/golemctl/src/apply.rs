@@ -131,8 +131,32 @@ pub fn summarize_report(report: &serde_json::Value) -> Vec<String> {
     }
 
     let mut lines = vec![headline];
+    lines.extend(pick_lines(report));
     lines.extend(detail_lines);
     lines
+}
+
+fn pick_lines(report: &serde_json::Value) -> Vec<String> {
+    let field = |pick: &serde_json::Value, name: &str| {
+        pick.get(name)
+            .and_then(|value| value.as_str())
+            .unwrap_or("?")
+            .to_string()
+    };
+    report
+        .get("picks")
+        .and_then(|picks| picks.as_array())
+        .into_iter()
+        .flatten()
+        .map(|pick| {
+            format!(
+                "  image {} {} → {}",
+                field(pick, "image"),
+                field(pick, "range"),
+                field(pick, "tag")
+            )
+        })
+        .collect()
 }
 
 // `settled` and a settle with no report both exit 0; every other terminal
@@ -422,6 +446,28 @@ mod tests {
         });
         let lines = summarize_report(&report);
         assert_eq!(lines, vec!["apply settled — revision 3"]);
+    }
+
+    #[test]
+    fn summarize_report_names_each_picked_image_tag_on_its_own_line() {
+        let report = serde_json::json!({
+            "outcome": "settled",
+            "revision": { "id": 4 },
+            "units": [],
+            "picks": [
+                { "unit_path": ["h1", "app"], "image": "reg/app", "range": "^1.3", "tag": "v1.4.3" },
+                { "unit_path": ["h1", "web"], "image": "reg/web", "range": "^3", "tag": "v3.2.0" }
+            ]
+        });
+        let lines = summarize_report(&report);
+        assert_eq!(
+            lines,
+            vec![
+                "apply settled — revision 4",
+                "  image reg/app ^1.3 → v1.4.3",
+                "  image reg/web ^3 → v3.2.0",
+            ]
+        );
     }
 
     #[test]

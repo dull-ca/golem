@@ -153,7 +153,8 @@ gain a `start` field. `golemctl` counts the distinct `start` rows itself.
 
 - A converge runs for a `Noop` only during an apply. Nothing starts a unit
   between applies. A scheduled reconcile can call the same converge path, but
-  that is a separate decision.
+  that is a separate decision. Answered by
+  [ADR 0061](0061-a-per-service-poll-reconciles-on-a-schedule.md).
 - A unit that fails at once after `enable --now` can still pass the start.
   `systemctl` returns success when the start job completes, not when the
   service stays up. This ADR does not add a health check after the start.

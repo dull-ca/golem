@@ -4,7 +4,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
 use golemd::fake_reconciler::FakeReconciler;
-use golemd::foreman::Foreman;
+use golemd::foreman::{Foreman, POLL_TICK};
 use golemd::host::SystemCommandRunner;
 use golemd::http;
 use golemd::image_tags::{NoRegistry, SkopeoTags, TagLister};
@@ -15,8 +15,9 @@ use golemd::secrets::Keyring;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::net::TcpListener;
-use tracing::info;
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 /// Which reconciler enacts glyphs. `Fake` is the default: it records intent
@@ -92,6 +93,21 @@ fn load_keyring(path: Option<PathBuf>) -> Result<Keyring> {
     Keyring::from_key_file(&path).map_err(|e| anyhow::anyhow!(e.to_string()))
 }
 
+async fn poll_on_schedule(foreman: Arc<Foreman>) {
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + POLL_TICK, POLL_TICK);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        let foreman = foreman.clone();
+        match tokio::task::spawn_blocking(move || foreman.poll_tick(&Instant::now)).await {
+            Ok(Ok(Some(reconcile_id))) => info!(reconcile_id, "poll reconcile settled"),
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => error!(error = %e, "poll tick failed"),
+            Err(e) => error!(error = %e, "poll tick panicked"),
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -128,6 +144,8 @@ async fn main() -> Result<()> {
             .with_enact_config(config.enact)
             .with_tag_lister(tags),
     );
+
+    tokio::spawn(poll_on_schedule(foreman.clone()));
 
     let required_token = load_required_token(cli.auth_token_file.or(config.auth.token_file))?;
 

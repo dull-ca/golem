@@ -6,7 +6,8 @@ use golemd::http;
 use golemd::journal::{GlyphOp, Outcome};
 use golemd::planroom::MemoryPlanRoom;
 use golemd::reconciler::{inverse_of, EnactError, EnactResult, Reconciler};
-use scroll_format::{ContentId, Contents, Glyph, Manifest, Scroll};
+use scroll_format::testing::{self, apt, leaf};
+use scroll_format::{ContentId, Glyph};
 
 struct FailOne {
     bad: String,
@@ -31,18 +32,8 @@ impl Reconciler for FailOne {
     }
 }
 
-fn apt(name: &str) -> Glyph {
-    Glyph::AptPackage { name: name.into() }
-}
-
 fn manifest_bytes() -> Vec<u8> {
-    let host = Scroll {
-        name: "h1".into(),
-        policy: None,
-        notifies: vec![],
-        contents: Contents::Glyphs(vec![apt("bad")]),
-    };
-    scroll_format::to_bytes(&Manifest::from_scrolls(vec![host], "test"))
+    testing::manifest_bytes(leaf("h1", vec![apt("bad")]))
 }
 
 async fn serve(foreman: Foreman) -> String {

@@ -1008,10 +1008,11 @@ fn qualify_expr_constructors(
             name,
             policy,
             notifies,
+            poll,
             contents,
         } => {
             qualify_expr_constructors(name, scope)?;
-            for optional in [policy, notifies].into_iter().flatten() {
+            for optional in [policy, notifies, poll].into_iter().flatten() {
                 qualify_expr_constructors(optional, scope)?;
             }
             match contents {

@@ -17,7 +17,7 @@ use golemd::testing::{
 use scroll_format::testing::{
     apt, file, leaf, manifest_bytes as manifest_bytes_of, quadlet_path, service,
 };
-use scroll_format::{ContentId, Contents, Glyph, Manifest, Scroll};
+use scroll_format::{ContentId, Glyph};
 
 fn quiet_retry() -> RetryConfig {
     RetryConfig {
@@ -143,15 +143,7 @@ impl Reconciler for GatedOk {
 }
 
 fn manifest_bytes() -> Vec<u8> {
-    let host = Scroll {
-        name: "h1".into(),
-        policy: None,
-        notifies: vec![],
-        contents: Contents::Glyphs(vec![Glyph::AptPackage {
-            name: "nginx".into(),
-        }]),
-    };
-    scroll_format::to_bytes(&Manifest::from_scrolls(vec![host], "test"))
+    manifest_bytes_of(leaf("h1", vec![apt("nginx")]))
 }
 
 async fn serve(foreman: Foreman) -> String {

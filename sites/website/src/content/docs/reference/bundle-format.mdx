@@ -30,6 +30,7 @@ Scroll {
   name     : String,
   policy   : Option<Policy>,
   notifies : [ String ],
+  poll_secs : Option<u64>,
   contents : Glyphs [ Glyph ] | Groups [ Scroll ],
 }
 
@@ -72,9 +73,9 @@ the same bytes and hash to the same id. Every identifier field is a plain
 `String`. See [Trust model](/explanation/trust/) for what `Sealed` protects
 and what it leaves to the host.
 
-`policy` is optional at every level and resolves nearest-wins down the
-root-to-leaf chain; `notifies` **unions** down instead, so reload
-obligations accumulate rather than override. Both sit inside the hashed
+`policy` and `poll_secs` are optional at every level and resolve
+nearest-wins down the root-to-leaf chain; `notifies` **unions** down instead, so reload
+obligations accumulate rather than override. All three sit inside the hashed
 scroll and outside every glyph: rewiring a notification or changing a retry
 budget yields a new scroll content id while every glyph content id stays
 what it was.
@@ -121,9 +122,10 @@ Two version fields, two jobs:
   shape, any `Scroll`/`Glyph` field or variant, the postcard format, the
   BLAKE3 hash. It is checked on read: `from_bytes` rejects an unknown
   `format_version` with a typed error rather than a misparse. It is
-  currently `5`: `2` added the filesystem glyph, `3` made `Scroll`
-  recursive, `4` added `notifies` between `policy` and `contents`, and `5`
-  turned every value-bearing field from a `String` into a `Text`. Each of
+  currently `6`: `2` added the filesystem glyph, `3` made `Scroll`
+  recursive, `4` added `notifies` between `policy` and `contents`, `5`
+  turned every value-bearing field from a `String` into a `Text`, and `6`
+  added the `Resolve` host-value chunk (image tags) and `poll_secs`. Each of
   those is a layout change. Adding `notifies` alone broke v3 because those
   bytes would misread the old `contents` tag as the new `notifies` length;
   `Text` moved every `file` and `lineInFile` content id because postcard

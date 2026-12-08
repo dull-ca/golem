@@ -5,7 +5,8 @@
 mod common;
 
 use common::err;
-use emet::{compile, ir::Contents, ir::Glyph, ir::Scroll, Phase};
+use emet::{compile, ir::Scroll, Phase};
+use scroll_format::testing::{apt, leaf, service};
 
 fn scrolls(src: &str) -> Vec<Scroll> {
     match compile(src) {
@@ -26,31 +27,9 @@ main =
     assert_eq!(ss.len(), 2);
     assert_eq!(
         ss[0],
-        Scroll {
-            name: "web".into(),
-            policy: None,
-            notifies: vec![],
-            contents: Contents::Glyphs(vec![
-                Glyph::AptPackage {
-                    name: "nginx".into()
-                },
-                Glyph::SystemdService {
-                    unit: "nginx.service".into()
-                },
-            ]),
-        }
+        leaf("web", vec![apt("nginx"), service("nginx.service")])
     );
-    assert_eq!(
-        ss[1],
-        Scroll {
-            name: "db".into(),
-            policy: None,
-            notifies: vec![],
-            contents: Contents::Glyphs(vec![Glyph::AptPackage {
-                name: "postgresql".into()
-            }]),
-        }
-    );
+    assert_eq!(ss[1], leaf("db", vec![apt("postgresql")]));
 }
 
 #[test]

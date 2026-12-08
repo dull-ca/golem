@@ -1449,6 +1449,7 @@ fn infer_expr_inner(inf: &mut Infer, env: &TyEnv, e: &Spanned<Expr>) -> Result<T
             name,
             policy,
             notifies,
+            poll,
             contents,
         } => {
             let nt = infer_expr(inf, env, name)?;
@@ -1506,6 +1507,18 @@ fn infer_expr_inner(inf: &mut Infer, env: &TyEnv, e: &Spanned<Expr>) -> Result<T
                         })?;
                     }
                 }
+            }
+            if let Some(p) = poll {
+                let pt = infer_expr(inf, env, p)?;
+                inf.unify(&pt, &con("Int"), &p.1).map_err(|_| {
+                    TypeError::new(
+                        format!(
+                            "the `poll` field takes an `Int` of seconds between reconciles, but this is {}",
+                            describe_found(&inf.apply(&pt))
+                        ),
+                        p.1.clone(),
+                    )
+                })?;
             }
             match contents {
                 ContentsExpr::Glyphs(glyphs) => {

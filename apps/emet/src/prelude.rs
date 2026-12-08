@@ -2167,6 +2167,7 @@ scroll
     { name : String
     , policy : Policy         -- optional
     , notifies : List String  -- optional
+    , poll : Int              -- optional, seconds, at least 60
     , glyphs : List Glyph     -- exactly one of
     , groups : List Scroll    --   `glyphs` or `groups`
     }",

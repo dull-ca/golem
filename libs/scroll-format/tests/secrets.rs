@@ -1,6 +1,7 @@
+use scroll_format::testing::leaf;
 use scroll_format::{
-    content_id_of_glyph, from_bytes, to_bytes, Chunk, Contents, Entry, FromBytesError, Glyph,
-    Manifest, Perms, Scroll, Secret, Text, FORMAT_VERSION,
+    content_id_of_glyph, from_bytes, to_bytes, Chunk, Entry, FromBytesError, Glyph, Manifest,
+    Perms, Secret, Text, FORMAT_VERSION,
 };
 
 fn sealed(ciphertext: &[u8]) -> Text {
@@ -51,18 +52,16 @@ fn a_reference_secret_round_trips_through_postcard() {
 #[test]
 fn a_secret_bearing_glyph_round_trips_through_a_manifest() {
     let manifest = Manifest::from_scrolls(
-        vec![Scroll {
-            name: "app".to_string(),
-            policy: None,
-            notifies: vec![],
-            contents: Contents::Glyphs(vec![
+        vec![leaf(
+            "app",
+            vec![
                 file_with(sealed(&[1, 2, 3])),
                 Glyph::LineInFile {
                     path: "/etc/app/app.env".to_string(),
                     line: sealed(&[4, 5, 6]),
                 },
-            ]),
-        }],
+            ],
+        )],
         "0.1.0",
     );
     assert_eq!(from_bytes(&to_bytes(&manifest)).unwrap(), manifest);
@@ -176,15 +175,8 @@ fn a_valueless_glyph_keeps_its_v4_content_id() {
 
 #[test]
 fn a_secret_bearing_manifest_decodes_and_reports_the_current_format_version() {
-    let manifest = Manifest::from_scrolls(
-        vec![Scroll {
-            name: "app".to_string(),
-            policy: None,
-            notifies: vec![],
-            contents: Contents::Glyphs(vec![file_with(sealed(&[9, 9]))]),
-        }],
-        "0.1.0",
-    );
+    let manifest =
+        Manifest::from_scrolls(vec![leaf("app", vec![file_with(sealed(&[9, 9]))])], "0.1.0");
     let decoded = from_bytes(&to_bytes(&manifest)).unwrap();
     assert_eq!(decoded.format_version, FORMAT_VERSION);
     match from_bytes(&{
@@ -292,13 +284,5 @@ fn a_composed_key_fragment_discriminates_two_different_sealed_lines() {
 }
 
 fn manifest_of(glyph: Glyph) -> Manifest {
-    Manifest::from_scrolls(
-        vec![Scroll {
-            name: "app".to_string(),
-            policy: None,
-            notifies: vec![],
-            contents: Contents::Glyphs(vec![glyph]),
-        }],
-        "0.1.0",
-    )
+    Manifest::from_scrolls(vec![leaf("app", vec![glyph])], "0.1.0")
 }

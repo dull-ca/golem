@@ -1,70 +1,45 @@
+use scroll_format::testing::{apt, branch, file, leaf, service};
 use scroll_format::{
-    content_id, content_id_of_glyph, from_bytes, to_bytes, ContentId, Contents, Entry,
-    FromBytesError, Glyph, Manifest, Perms, Scroll, FORMAT_VERSION,
+    content_id, content_id_of_glyph, from_bytes, to_bytes, ContentId, FromBytesError, Glyph,
+    Manifest, Scroll, FORMAT_VERSION,
 };
 
 fn fixed_scroll() -> Scroll {
-    Scroll {
-        name: "web".to_string(),
-        policy: None,
-        notifies: vec![],
-        contents: Contents::Glyphs(vec![
-            Glyph::AptPackage {
-                name: "nginx".to_string(),
-            },
-            Glyph::SystemdService {
-                unit: "nginx.service".to_string(),
-            },
-            Glyph::Filesystem {
-                path: "/etc/nginx/nginx.conf".to_string(),
-                entry: Entry::File {
-                    contents: "worker_processes auto;".into(),
-                    perms: Perms {
-                        mode: 0o644,
-                        owner: None,
-                        group: None,
-                    },
-                },
-            },
+    leaf(
+        "web",
+        vec![
+            apt("nginx"),
+            service("nginx.service"),
+            file("/etc/nginx/nginx.conf", "worker_processes auto;"),
             Glyph::LineInFile {
                 path: "/etc/hosts".to_string(),
                 line: "127.0.0.1 localhost".into(),
             },
-        ]),
-    }
+        ],
+    )
 }
 
 fn other_scroll() -> Scroll {
-    Scroll {
-        name: "db".to_string(),
-        policy: None,
-        notifies: vec![],
-        contents: Contents::Glyphs(vec![Glyph::AptPackage {
-            name: "postgresql".to_string(),
-        }]),
-    }
+    leaf("db", vec![apt("postgresql")])
 }
 
 fn notifying_scroll() -> Scroll {
-    Scroll {
-        notifies: vec!["nginx.service".to_string()],
-        ..fixed_scroll()
-    }
+    fixed_scroll().with_notifies(&["nginx.service"])
 }
 
 // These golden bytes were deliberately regenerated for the v4 wire shape — the
 // recursive `Scroll { name, policy, notifies, contents }` (ADR 0036) — not
 // silent drift. A change here without a matching FORMAT_VERSION bump is a bug.
 const GOLDEN_SCROLL_BYTES: &[u8] = &[
-    3, 119, 101, 98, 0, 0, 0, 4, 0, 5, 110, 103, 105, 110, 120, 1, 13, 110, 103, 105, 110, 120, 46,
-    115, 101, 114, 118, 105, 99, 101, 2, 21, 47, 101, 116, 99, 47, 110, 103, 105, 110, 120, 47,
+    3, 119, 101, 98, 0, 0, 0, 0, 4, 0, 5, 110, 103, 105, 110, 120, 1, 13, 110, 103, 105, 110, 120,
+    46, 115, 101, 114, 118, 105, 99, 101, 2, 21, 47, 101, 116, 99, 47, 110, 103, 105, 110, 120, 47,
     110, 103, 105, 110, 120, 46, 99, 111, 110, 102, 0, 0, 22, 119, 111, 114, 107, 101, 114, 95,
     112, 114, 111, 99, 101, 115, 115, 101, 115, 32, 97, 117, 116, 111, 59, 164, 3, 0, 0, 3, 10, 47,
     101, 116, 99, 47, 104, 111, 115, 116, 115, 0, 19, 49, 50, 55, 46, 48, 46, 48, 46, 49, 32, 108,
     111, 99, 97, 108, 104, 111, 115, 116,
 ];
 
-const GOLDEN_CONTENT_ID: &str = "f0f42965824b5ab73cef5c3295cb2bcce8a5199dac60588328b34e2cfe1cfd13";
+const GOLDEN_CONTENT_ID: &str = "6163d97992e2c6d65880ccd73a9e1878c934078f7e0635adde4320f1973327bd";
 
 // Captured from the v3 code *before* the bump: ADR 0036's "glyph cids are
 // untouched" promise written down, which is what makes the first v4 apply a
@@ -294,34 +269,13 @@ fn unknown_format_version_is_a_clean_error() {
 }
 
 fn nested_host() -> Scroll {
-    Scroll {
-        name: "worker-01".to_string(),
-        policy: None,
-        notifies: vec![],
-        contents: Contents::Groups(vec![
-            Scroll {
-                name: "fishnet".to_string(),
-                policy: None,
-                notifies: vec![],
-                contents: Contents::Groups(vec![Scroll {
-                    name: "client-1".to_string(),
-                    policy: None,
-                    notifies: vec![],
-                    contents: Contents::Glyphs(vec![Glyph::AptPackage {
-                        name: "stockfish".to_string(),
-                    }]),
-                }]),
-            },
-            Scroll {
-                name: "base".to_string(),
-                policy: None,
-                notifies: vec![],
-                contents: Contents::Glyphs(vec![Glyph::AptPackage {
-                    name: "htop".to_string(),
-                }]),
-            },
-        ]),
-    }
+    branch(
+        "worker-01",
+        vec![
+            branch("fishnet", vec![leaf("client-1", vec![apt("stockfish")])]),
+            leaf("base", vec![apt("htop")]),
+        ],
+    )
 }
 
 #[test]
@@ -337,14 +291,7 @@ fn nested_scroll_round_trips_through_a_manifest() {
 // regrouping re-enact nothing (ADR 0031 §4).
 #[test]
 fn a_leaf_glyph_content_id_is_independent_of_grouping() {
-    let flat = Scroll {
-        name: "h".to_string(),
-        policy: None,
-        notifies: vec![],
-        contents: Contents::Glyphs(vec![Glyph::AptPackage {
-            name: "stockfish".to_string(),
-        }]),
-    };
+    let flat = leaf("h", vec![apt("stockfish")]);
     let grouped = nested_host();
     let g_flat = content_id_of_glyph(flat.all_glyphs()[0]);
     let g_grouped = content_id_of_glyph(

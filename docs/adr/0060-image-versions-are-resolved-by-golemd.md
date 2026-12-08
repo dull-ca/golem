@@ -76,7 +76,10 @@ hashes the same as a literal tag written by hand. Then golemd computes content
 ids and diffs, as before.
 
 **An apply resolves under the write lock.** So all work of an apply happens
-under the lock. A plan resolves without the lock, because it writes nothing.
+under the lock. An apply always lists tags again. A plan resolves without the
+lock, because it writes nothing. A poll reconcile uses the listings of its own
+tick's plan. It lists under the lock only an image that the plan did not
+list (ADR 0061).
 
 **Content ids cover the resolved glyph.** This is the key property. A new tag
 changes the bytes of the quadlet file. The file gets a new content id. The diff
@@ -148,8 +151,8 @@ accepts this skew.
   manifest is still deterministic. The host state now also depends on the
   registry at apply time. The plan shows the picks, so the operator can see
   the result before applying.
-- Each reconcile that holds a range makes one registry call per image. A
-  registry that is down fails those units on every apply until it returns.
+- Each apply that holds a range makes one registry call per image. A poll
+  makes one per image per tick (ADR 0061). A registry that is down fails those units on every apply until it returns.
   The units keep running the old tag, because golem does not touch them.
 - skopeo becomes a host dependency of golemd for any scroll that uses a range.
   A host without skopeo fails only the units that use a range.
@@ -167,7 +170,7 @@ accepts this skew.
   report keeps the held unit and its reason.
 - A held unit still starts its declared services that are down. It makes no
   file changes.
-- golemd lists tags one image at a time, under the write lock. skopeo runs
+- An apply lists tags one image at a time, under the write lock. skopeo runs
   with `--command-timeout 30s`. N unreachable images can delay an apply by up
   to N × 30 s before any progress shows. During that time a new
   `POST /manifest` waits for the lock, and `plan --against-host` reports the
@@ -182,7 +185,8 @@ accepts this skew.
 ## Open questions
 
 - Nothing re-resolves between applies. A scheduled reconcile of the stored
-  scroll is a separate decision (ADR 0061).
+  scroll is a separate decision. Answered by
+  [ADR 0061](0061-a-per-service-poll-reconciles-on-a-schedule.md).
 - A CI system cannot tell golem that a release is ready. A pushed tag source,
   `TagSource::Pushed`, is a separate decision (ADR 0062).
 

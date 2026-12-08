@@ -5,7 +5,8 @@ use golemd::foreman::Foreman;
 use golemd::journal::{GlyphOp, Inverse, Outcome};
 use golemd::planroom::MemoryPlanRoom;
 use golemd::reconciler::{EnactResult, Reconciler};
-use scroll_format::{ContentId, Entry, Glyph, Manifest, Perms, Scroll};
+use scroll_format::testing::{leaf, manifest_bytes};
+use scroll_format::{ContentId, Entry, Glyph, Perms};
 
 #[derive(Default)]
 struct RestartRecorder {
@@ -110,15 +111,7 @@ fn manifest(glyphs: Vec<Glyph>) -> Vec<u8> {
 }
 
 fn notifying_manifest(glyphs: Vec<Glyph>, notifies: &[&str]) -> Vec<u8> {
-    scroll_format::to_bytes(&Manifest::from_scrolls(
-        vec![Scroll {
-            name: "h1".into(),
-            policy: None,
-            notifies: notifies.iter().map(|u| u.to_string()).collect(),
-            contents: scroll_format::Contents::Glyphs(glyphs),
-        }],
-        "test",
-    ))
+    manifest_bytes(leaf("h1", glyphs).with_notifies(notifies))
 }
 
 fn foreman(rec: Arc<RestartRecorder>) -> Foreman {
