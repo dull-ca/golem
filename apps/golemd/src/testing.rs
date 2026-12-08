@@ -15,10 +15,10 @@ pub fn foreman_over<R: Reconciler + 'static>(room: Arc<MemoryPlanRoom>, reconcil
     })
 }
 
-pub fn lines<'a>(
+pub fn lines<'a, 'k>(
     report: &'a ReconcileReport,
-    glyph_key: &'a str,
-) -> impl Iterator<Item = &'a GlyphLine> {
+    glyph_key: &'k str,
+) -> impl Iterator<Item = &'a GlyphLine> + use<'a, 'k> {
     report
         .units
         .iter()
@@ -27,10 +27,7 @@ pub fn lines<'a>(
 }
 
 pub fn line<'a>(report: &'a ReconcileReport, glyph_key: &str) -> &'a GlyphLine {
-    report
-        .units
-        .iter()
-        .flat_map(|u| u.glyphs.iter())
-        .find(|g| g.glyph_key == glyph_key)
+    lines(report, glyph_key)
+        .next()
         .unwrap_or_else(|| panic!("no report line for {glyph_key}"))
 }

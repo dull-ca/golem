@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use golemd::fake_reconciler::FakeReconciler;
-use golemd::journal::{Inverse, WalAction, WalStep, WalStepState};
+use golemd::journal::{AttemptPhase, GlyphOp, Inverse, WalAction, WalStep, WalStepState};
 use golemd::planroom::{MemoryPlanRoom, PlanRoom};
 use golemd::progress::EventKind;
 use golemd::report::{GlyphAction, GlyphOutcome};
@@ -54,7 +54,7 @@ fn a_running_declared_service_writes_no_step() {
 }
 
 #[test]
-fn converge_keeps_the_install_inverse() {
+fn removing_a_service_after_a_converge_still_stops_it() {
     let fake = Arc::new(FakeReconciler::new());
     let room = Arc::new(MemoryPlanRoom::new());
     let f = foreman_over(room.clone(), fake.clone());
@@ -196,4 +196,40 @@ fn a_converge_streams_its_events_under_the_service_key() {
         .events
         .iter()
         .all(|e| !e.glyph_key.starts_with("converge:")));
+}
+
+#[test]
+fn a_crash_during_a_converge_starts_the_unit_on_recovery() {
+    let fake = Arc::new(FakeReconciler::new());
+    let room = Arc::new(MemoryPlanRoom::new());
+    let glyph = service("app.service");
+    let cid = scroll_format::content_id_of_glyph(&glyph);
+    foreman_over(room.clone(), fake.clone())
+        .apply_manifest(&manifest_bytes(leaf("h1", vec![glyph.clone()])))
+        .unwrap();
+    fake.stop_unit("app.service");
+    let crashed = room.open_attempt(Some(cid)).unwrap().reconcile_id;
+    room.set_attempt_phase(crashed, AttemptPhase::Enacting)
+        .unwrap();
+    room.append_wal_step(
+        crashed,
+        0,
+        "converge:app.service",
+        WalAction::Converge,
+        WalStepState::Intended,
+        &GlyphOp::Noop { cid, glyph },
+        Some(&Inverse::Nothing),
+        None,
+        &["h1".into()],
+    )
+    .unwrap();
+
+    let _recovered = foreman_over(room.clone(), fake.clone());
+
+    assert!(fake.is_running("app.service"));
+    assert!(room
+        .wal_steps_for(crashed)
+        .unwrap()
+        .iter()
+        .any(|s| s.action == WalAction::Converge && s.state == WalStepState::Done));
 }
