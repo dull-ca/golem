@@ -20,5 +20,6 @@ workspace-hack = { version = "0.1", path = "../../libs/workspace-hack" }
 
 [dev-dependencies]
 tempfile     = { workspace = true }
+scroll-format = { workspace = true, features = ["testing"] }
 golemd       = { path = "../golemd" }
 axum         = { workspace = true }

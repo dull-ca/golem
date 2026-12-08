@@ -617,17 +617,10 @@ impl PlanRoom for MemoryPlanRoom {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scroll_format::{Glyph, Scroll};
+    use scroll_format::testing::{apt, leaf};
 
     fn sample() -> AppliedState {
-        let scroll = Scroll {
-            name: "h1".into(),
-            policy: None,
-            notifies: vec![],
-            contents: scroll_format::Contents::Glyphs(vec![Glyph::AptPackage {
-                name: "nginx".into(),
-            }]),
-        };
+        let scroll = leaf("h1", vec![apt("nginx")]);
         AppliedState {
             scroll_content_id: scroll_format::content_id(&scroll),
             scroll,
@@ -665,7 +658,7 @@ mod tests {
     }
 
     fn apt_op(name: &str) -> GlyphOp {
-        let glyph = Glyph::AptPackage { name: name.into() };
+        let glyph = apt(name);
         GlyphOp::Install {
             cid: scroll_format::content_id_of_glyph(&glyph),
             glyph,
