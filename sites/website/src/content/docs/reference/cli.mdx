@@ -216,8 +216,9 @@ prints one line with the size of each side instead.
 draw the diff when `difft` is on your `PATH`. `difft` picks the language from
 the file name. When `difft` is not installed, `golemctl` draws a unified diff
 itself. When `difft` fails, `golemctl` prints `difft failed; showing the
-built-in diff` and draws its own diff. `difft` is optional. The devenv shell of this repository
-supplies it for development only, and no golem package needs it at run time.
+built-in diff` and draws its own diff. The `golem-tools` package ships `difft`,
+so `nix profile install .#golem-tools` puts it on your `PATH`. Without `difft`,
+`golemctl` uses its built-in diff.
 Both renderers follow the color rule of the plan: color only on a terminal,
 and never when `NO_COLOR` is set.
 

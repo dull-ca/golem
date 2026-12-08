@@ -105,8 +105,9 @@ the flag is byte-identical to the plan before this ADR. `--json` passes the
 - Two placeholders with the same text can stand for different values if a
   provider changes a referenced value. The diff cannot show that change,
   because the manifest does not change.
-- `difft` is optional. The devenv shell supplies it for development. No
-  package of golem depends on it at run time.
+- `difft` ships with the `golem-tools` package and the devenv shell. It is
+  not embedded in `golemctl`, because a static `difft` is 118 MB. Without
+  `difft`, `golemctl` uses its built-in diff.
 - `golemctl` gains two run-time dependencies: `similar` and `nix`.
 - File contents can hold control characters, for example the escape
   sequences in a colored `/etc/motd`. `golemctl` prints each control
