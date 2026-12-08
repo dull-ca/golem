@@ -5,10 +5,12 @@ use golemd::image_tags::{TagError, TagLister};
 use golemd::journal::{WalAction, WalStepState};
 use golemd::plan_report::{Observed, Unobservable};
 use golemd::planroom::{MemoryPlanRoom, PlanRoom};
-use golemd::report::{GlyphAction, GlyphOutcome, ReconcileReport, TopOutcome, UnitOutcome};
+use golemd::report::{
+    FailClassReport, GlyphAction, GlyphOutcome, ReconcileReport, TopOutcome, UnitOutcome,
+};
 use golemd::testing::{
-    failed_units_json, foreman_over, foreman_with_registry, h1_manifest, line,
-    rebuilt_latest_report, unit_path, FakeRegistry, MemoryHost,
+    failed_units, foreman_over, foreman_with_registry, h1_manifest, line, rebuilt_latest_report,
+    unit_path, unit_report, FakeRegistry, MemoryHost,
 };
 use scroll_format::testing::{apt, branch, image_tag, leaf, manifest_bytes, quadlet, service};
 use scroll_format::{Chunk, Glyph, Scroll, Text};
@@ -112,14 +114,7 @@ fn an_unresolvable_unit_fails_alone_and_removes_nothing() {
         .apply_manifest(&h1_manifest(vec![app, web(vec![apt("curl")])]))
         .unwrap();
 
-    let unit = |name: &str| {
-        report
-            .units
-            .iter()
-            .find(|unit| unit.unit_path == unit_path(name))
-            .unwrap()
-    };
-    let app_report = unit("app");
+    let app_report = unit_report(&report, "app");
     assert_ne!(app_report.outcome, UnitOutcome::Settled);
     assert!(!app_report.failures.is_empty());
     for failure in &app_report.failures {
@@ -131,7 +126,7 @@ fn an_unresolvable_unit_fails_alone_and_removes_nothing() {
         .glyphs
         .iter()
         .all(|line| line.outcome == GlyphOutcome::Failed));
-    assert_eq!(unit("web").outcome, UnitOutcome::Settled);
+    assert_eq!(unit_report(&report, "web").outcome, UnitOutcome::Settled);
     assert_eq!(line(&report, "apt:curl").outcome, GlyphOutcome::Applied);
     assert!(report
         .units
@@ -268,18 +263,15 @@ fn a_rebuilt_report_matches_the_live_one_for_a_unit_held_by_an_unreachable_regis
         .unwrap();
     let rebuilt = rebuilt_latest_report(room);
 
-    let failures = &failed_units_json(&live)[0]["failures"];
-    assert!(!failures.as_array().unwrap().is_empty());
-    for failure in failures.as_array().unwrap() {
-        assert_eq!(failure["class"], "retryable");
-        assert!(failure["message"]
-            .as_str()
-            .unwrap()
-            .contains("registry unreachable"));
+    let failures = &failed_units(&live)[0].failures;
+    assert!(!failures.is_empty());
+    for failure in failures {
+        assert_eq!(failure.class, FailClassReport::Retryable);
+        assert!(failure.message.contains("registry unreachable"));
     }
     assert_eq!(live.outcome, TopOutcome::Partial);
     assert_eq!(rebuilt.outcome, live.outcome);
-    assert_eq!(failed_units_json(&rebuilt), failed_units_json(&live));
+    assert_eq!(failed_units(&rebuilt), failed_units(&live));
 }
 
 struct HeldApply {
@@ -361,8 +353,8 @@ fn the_same_lines_in_progress(foreman: &Foreman, report_lines: &[ViewLine]) -> V
 
 fn assert_the_rebuilt_report_and_the_progress_view_agree_with_the_live_report(held: &HeldApply) {
     assert_eq!(
-        failed_units_json(&rebuilt_latest_report(held.room.clone())),
-        failed_units_json(&held.live)
+        failed_units(&rebuilt_latest_report(held.room.clone())),
+        failed_units(&held.live)
     );
     let report_lines = failed_unit_lines_in_report(&held.live);
     assert!(report_lines
@@ -400,13 +392,11 @@ fn a_held_unit_whose_start_fails_fails_retryably_in_every_view() {
     let held =
         apply_again_once_the_registry_goes_dark(|rec| rec.fail_start_of("app.service", "v1.4.2"));
 
-    let failures = &failed_units_json(&held.live)[0]["failures"];
-    assert!(!failures.as_array().unwrap().is_empty());
+    let failures = &failed_units(&held.live)[0].failures;
+    assert!(!failures.is_empty());
     assert!(failures
-        .as_array()
-        .unwrap()
         .iter()
-        .all(|failure| failure["class"] == "retryable"));
+        .all(|failure| failure.class == FailClassReport::Retryable));
     assert_the_rebuilt_report_and_the_progress_view_agree_with_the_live_report(&held);
 }
 

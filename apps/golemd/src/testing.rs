@@ -12,7 +12,9 @@ use crate::journal::{AttemptPhase, GlyphOp, Inverse, Outcome, WalAction, WalStep
 use crate::observe::{Observation, Observations, Unknowable};
 use crate::planroom::{MemoryPlanRoom, PlanRoom};
 use crate::reconciler::{inverse_of, EnactError, EnactResult, Reconciler};
-use crate::report::{FailPhase, GlyphLine, GlyphOutcome, ReconcileReport, UnitOutcome};
+use crate::report::{
+    FailClassReport, FailPhase, GlyphLine, GlyphOutcome, ReconcileReport, UnitOutcome, UnitReport,
+};
 use crate::secrets::Keyring;
 
 pub use scroll_format::testing::{sealed, FLEET_KEY};
@@ -86,6 +88,14 @@ pub fn line<'a>(report: &'a ReconcileReport, glyph_key: &str) -> &'a GlyphLine {
         .unwrap_or_else(|| panic!("no report line for {glyph_key}"))
 }
 
+pub fn unit_report<'a>(report: &'a ReconcileReport, name: &str) -> &'a UnitReport {
+    report
+        .units
+        .iter()
+        .find(|unit| unit.unit_path == unit_path(name))
+        .unwrap_or_else(|| panic!("no report for unit {name}"))
+}
+
 pub fn rebuilt_latest_report(room: Arc<MemoryPlanRoom>) -> ReconcileReport {
     let restarted = one_attempt_foreman_over(room, MemoryHost::new());
     let reconcile_id = restarted.latest_reconcile_id().unwrap().unwrap();
@@ -97,12 +107,32 @@ pub fn rebuilt_latest_report(room: Arc<MemoryPlanRoom>) -> ReconcileReport {
         .expect("a settled attempt carries a report")
 }
 
-pub type FailedUnitView = (
-    Vec<String>,
-    UnitOutcome,
-    Vec<(String, GlyphOutcome)>,
-    Vec<(String, FailPhase, bool)>,
-);
+#[derive(Debug, PartialEq)]
+pub struct FailedUnitView {
+    pub unit_path: Vec<String>,
+    pub outcome: UnitOutcome,
+    pub undone_glyphs: Vec<UndoneGlyphView>,
+    pub failures: Vec<FailureView>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct UndoneGlyphView {
+    pub glyph_key: String,
+    pub outcome: GlyphOutcome,
+    pub attempts: u32,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct FailureView {
+    pub glyph_key: String,
+    pub phase: FailPhase,
+    pub class: FailClassReport,
+    pub attempts: u32,
+    pub message: String,
+    pub rolled_back: bool,
+    pub details: Option<String>,
+}
 
 pub fn failed_units(report: &ReconcileReport) -> Vec<FailedUnitView> {
     report
@@ -110,7 +140,7 @@ pub fn failed_units(report: &ReconcileReport) -> Vec<FailedUnitView> {
         .iter()
         .filter(|unit| unit.outcome != UnitOutcome::Settled)
         .map(|unit| {
-            let mut undone: Vec<_> = unit
+            let mut undone_glyphs: Vec<_> = unit
                 .glyphs
                 .iter()
                 .filter(|line| {
@@ -119,40 +149,36 @@ pub fn failed_units(report: &ReconcileReport) -> Vec<FailedUnitView> {
                         GlyphOutcome::Failed | GlyphOutcome::RolledBack
                     )
                 })
-                .map(|line| (line.glyph_key.clone(), line.outcome))
+                .map(|line| UndoneGlyphView {
+                    glyph_key: line.glyph_key.clone(),
+                    outcome: line.outcome,
+                    attempts: line.attempts,
+                    message: line.message.clone(),
+                })
                 .collect();
-            undone.sort_by(|a, b| a.0.cmp(&b.0));
+            undone_glyphs.sort_by(|a, b| a.glyph_key.cmp(&b.glyph_key));
             let mut failures: Vec<_> = unit
                 .failures
                 .iter()
-                .map(|f| (f.glyph_key.clone(), f.phase, f.rolled_back))
+                .map(|failure| FailureView {
+                    glyph_key: failure.glyph_key.clone(),
+                    phase: failure.phase,
+                    class: failure.class,
+                    attempts: failure.attempts,
+                    message: failure.message.clone(),
+                    rolled_back: failure.rolled_back,
+                    details: failure.details.clone(),
+                })
                 .collect();
-            failures.sort_by(|a, b| a.0.cmp(&b.0));
-            (unit.unit_path.clone(), unit.outcome, undone, failures)
+            failures.sort_by(|a, b| a.glyph_key.cmp(&b.glyph_key));
+            FailedUnitView {
+                unit_path: unit.unit_path.clone(),
+                outcome: unit.outcome,
+                undone_glyphs,
+                failures,
+            }
         })
         .collect()
-}
-
-pub fn failed_units_json(report: &ReconcileReport) -> Vec<serde_json::Value> {
-    let mut units: Vec<serde_json::Value> = report
-        .units
-        .iter()
-        .filter(|unit| !unit.failures.is_empty())
-        .map(|unit| {
-            serde_json::json!({
-                "unit_path": unit.unit_path,
-                "outcome": unit.outcome,
-                "failures": unit.failures,
-                "failed_glyphs": unit
-                    .glyphs
-                    .iter()
-                    .filter(|line| line.outcome == GlyphOutcome::Failed)
-                    .collect::<Vec<_>>(),
-            })
-        })
-        .collect();
-    units.sort_by_key(|unit| unit["unit_path"].to_string());
-    units
 }
 
 #[derive(Default)]

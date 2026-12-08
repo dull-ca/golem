@@ -451,6 +451,7 @@ struct RebuildCase<'a> {
     before: Option<Vec<u8>>,
     after: Vec<u8>,
     break_host: &'a BreakHost,
+    failure_shown: (&'static str, &'static str),
 }
 
 #[test]
@@ -461,12 +462,17 @@ fn a_rebuilt_report_shows_a_unit_rollback_like_the_live_one() {
             before: None,
             after: manifest_bytes(leaf("h1", vec![service("app.service")])),
             break_host: &|rec| rec.fail_every_apply_of("systemd:app.service"),
+            failure_shown: ("systemd:app.service", "scripted fail"),
         },
         RebuildCase {
             case: "a failed restart onto the restored config",
             before: Some(app_with_image(GOOD_IMAGE)),
             after: app_with_image(MISTYPED_IMAGE),
             break_host: &|rec| rec.fail_restart_of("app.service", "Image=reg/app:"),
+            failure_shown: (
+                "restart-restored:app.service",
+                "could not restart app.service onto the restored config",
+            ),
         },
         RebuildCase {
             case: "a failed remove",
@@ -480,6 +486,7 @@ fn a_rebuilt_report_shows_a_unit_rollback_like_the_live_one() {
             ))),
             after: manifest_bytes(leaf("h1", vec![file(UNIT_FILE, "v1")])),
             break_host: &|rec| rec.fail_every_reverse_of("systemd:app.service"),
+            failure_shown: ("systemd:app.service", "scripted reverse fail"),
         },
     ];
     for RebuildCase {
@@ -487,6 +494,7 @@ fn a_rebuilt_report_shows_a_unit_rollback_like_the_live_one() {
         before,
         after,
         break_host,
+        failure_shown: (failed_key, reason),
     } in cases
     {
         let room = Arc::new(MemoryPlanRoom::new());
@@ -506,7 +514,15 @@ fn a_rebuilt_report_shows_a_unit_rollback_like_the_live_one() {
                 .any(|unit| unit.outcome == UnitOutcome::RolledBack),
             "{case}"
         );
-        assert_eq!(failed_units(&rebuilt), failed_units(&live), "{case}");
+        let live_failures = failed_units(&live);
+        assert!(
+            live_failures
+                .iter()
+                .flat_map(|unit| &unit.failures)
+                .any(|failure| failure.glyph_key == failed_key && failure.message.contains(reason)),
+            "{case}: {live_failures:?}"
+        );
+        assert_eq!(failed_units(&rebuilt), live_failures, "{case}");
         let live_keys: Vec<&str> = live
             .units
             .iter()
