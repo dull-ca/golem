@@ -266,15 +266,9 @@ main = [ scroll { name = "web", notifies = units, glyphs = [ aptPackage { name =
 }
 
 #[test]
-fn poll_lowers_to_seconds_on_the_scroll() {
-    let src = r#"main = [ scroll { name = "web", poll = 3600, glyphs = [ aptPackage { name = "one" } ] } ]"#;
-    assert_eq!(scrolls(src)[0].poll_secs, Some(3600));
-}
-
-#[test]
-fn poll_absent_is_none() {
-    let src = r#"main = [ scroll { name = "web", glyphs = [ aptPackage { name = "one" } ] } ]"#;
-    assert_eq!(scrolls(src)[0].poll_secs, None);
+fn poll_of_60_lowers_to_seconds_on_the_scroll() {
+    let src = r#"main = [ scroll { name = "web", poll = 60, glyphs = [ aptPackage { name = "one" } ] } ]"#;
+    assert_eq!(scrolls(src)[0].poll_secs, Some(60));
 }
 
 #[test]

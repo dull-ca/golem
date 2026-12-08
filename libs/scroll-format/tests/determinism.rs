@@ -1,57 +1,30 @@
+use scroll_format::testing::{apt, branch, file, leaf, service};
 use scroll_format::{
-    content_id, content_id_of_glyph, from_bytes, to_bytes, ContentId, Contents, Entry,
-    FromBytesError, Glyph, Manifest, Perms, Scroll, FORMAT_VERSION,
+    content_id, content_id_of_glyph, from_bytes, to_bytes, ContentId, FromBytesError, Glyph,
+    Manifest, Scroll, FORMAT_VERSION,
 };
 
 fn fixed_scroll() -> Scroll {
-    Scroll {
-        name: "web".to_string(),
-        policy: None,
-        notifies: vec![],
-        poll_secs: None,
-        contents: Contents::Glyphs(vec![
-            Glyph::AptPackage {
-                name: "nginx".to_string(),
-            },
-            Glyph::SystemdService {
-                unit: "nginx.service".to_string(),
-            },
-            Glyph::Filesystem {
-                path: "/etc/nginx/nginx.conf".to_string(),
-                entry: Entry::File {
-                    contents: "worker_processes auto;".into(),
-                    perms: Perms {
-                        mode: 0o644,
-                        owner: None,
-                        group: None,
-                    },
-                },
-            },
+    leaf(
+        "web",
+        vec![
+            apt("nginx"),
+            service("nginx.service"),
+            file("/etc/nginx/nginx.conf", "worker_processes auto;"),
             Glyph::LineInFile {
                 path: "/etc/hosts".to_string(),
                 line: "127.0.0.1 localhost".into(),
             },
-        ]),
-    }
+        ],
+    )
 }
 
 fn other_scroll() -> Scroll {
-    Scroll {
-        name: "db".to_string(),
-        policy: None,
-        notifies: vec![],
-        poll_secs: None,
-        contents: Contents::Glyphs(vec![Glyph::AptPackage {
-            name: "postgresql".to_string(),
-        }]),
-    }
+    leaf("db", vec![apt("postgresql")])
 }
 
 fn notifying_scroll() -> Scroll {
-    Scroll {
-        notifies: vec!["nginx.service".to_string()],
-        ..fixed_scroll()
-    }
+    fixed_scroll().with_notifies(&["nginx.service"])
 }
 
 // These golden bytes were deliberately regenerated for the v4 wire shape — the
@@ -296,38 +269,13 @@ fn unknown_format_version_is_a_clean_error() {
 }
 
 fn nested_host() -> Scroll {
-    Scroll {
-        name: "worker-01".to_string(),
-        policy: None,
-        notifies: vec![],
-        poll_secs: None,
-        contents: Contents::Groups(vec![
-            Scroll {
-                name: "fishnet".to_string(),
-                policy: None,
-                notifies: vec![],
-                poll_secs: None,
-                contents: Contents::Groups(vec![Scroll {
-                    name: "client-1".to_string(),
-                    policy: None,
-                    notifies: vec![],
-                    poll_secs: None,
-                    contents: Contents::Glyphs(vec![Glyph::AptPackage {
-                        name: "stockfish".to_string(),
-                    }]),
-                }]),
-            },
-            Scroll {
-                name: "base".to_string(),
-                policy: None,
-                notifies: vec![],
-                poll_secs: None,
-                contents: Contents::Glyphs(vec![Glyph::AptPackage {
-                    name: "htop".to_string(),
-                }]),
-            },
-        ]),
-    }
+    branch(
+        "worker-01",
+        vec![
+            branch("fishnet", vec![leaf("client-1", vec![apt("stockfish")])]),
+            leaf("base", vec![apt("htop")]),
+        ],
+    )
 }
 
 #[test]
@@ -343,15 +291,7 @@ fn nested_scroll_round_trips_through_a_manifest() {
 // regrouping re-enact nothing (ADR 0031 §4).
 #[test]
 fn a_leaf_glyph_content_id_is_independent_of_grouping() {
-    let flat = Scroll {
-        name: "h".to_string(),
-        policy: None,
-        notifies: vec![],
-        poll_secs: None,
-        contents: Contents::Glyphs(vec![Glyph::AptPackage {
-            name: "stockfish".to_string(),
-        }]),
-    };
+    let flat = leaf("h", vec![apt("stockfish")]);
     let grouped = nested_host();
     let g_flat = content_id_of_glyph(flat.all_glyphs()[0]);
     let g_grouped = content_id_of_glyph(

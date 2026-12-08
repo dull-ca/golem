@@ -8,7 +8,8 @@ use golemd::journal::{AttemptPhase, GlyphOp, Outcome, WalAction, WalStepState};
 use golemd::planroom::{MemoryPlanRoom, PlanRoom, SqlitePlanRoom};
 use golemd::reconciler::{inverse_of, EnactError, EnactResult, Reconciler};
 use golemd::testing::{crashed_attempt, one_attempt_foreman_over};
-use scroll_format::{ContentId, Glyph, Manifest, Scroll};
+use scroll_format::testing::{branch, leaf, manifest_bytes};
+use scroll_format::{ContentId, Glyph};
 
 #[derive(Default)]
 struct Host {
@@ -102,29 +103,11 @@ fn file(path: &str, contents: &str) -> Glyph {
 }
 
 fn scroll_bytes(glyphs: Vec<Glyph>) -> Vec<u8> {
-    scroll_format::to_bytes(&Manifest::from_scrolls(
-        vec![Scroll {
-            name: "h1".into(),
-            policy: None,
-            notifies: vec![],
-            poll_secs: None,
-            contents: scroll_format::Contents::Glyphs(glyphs),
-        }],
-        "test",
-    ))
+    manifest_bytes(leaf("h1", glyphs))
 }
 
 fn manifest(glyphs: Vec<Glyph>) -> Vec<u8> {
-    scroll_format::to_bytes(&Manifest::from_scrolls(
-        vec![Scroll {
-            name: "h1".into(),
-            policy: None,
-            notifies: vec![],
-            poll_secs: None,
-            contents: scroll_format::Contents::Glyphs(glyphs),
-        }],
-        "test",
-    ))
+    manifest_bytes(leaf("h1", glyphs))
 }
 
 fn foreman(room: Arc<MemoryPlanRoom>, rec: Arc<Host>) -> Foreman {
@@ -135,27 +118,8 @@ fn foreman(room: Arc<MemoryPlanRoom>, rec: Arc<Host>) -> Foreman {
     })
 }
 
-fn leaf(name: &str, glyphs: Vec<Glyph>) -> Scroll {
-    Scroll {
-        name: name.into(),
-        policy: None,
-        notifies: vec![],
-        poll_secs: None,
-        contents: scroll_format::Contents::Glyphs(glyphs),
-    }
-}
-
 fn two_unit_manifest(a: Vec<Glyph>, b: Vec<Glyph>) -> Vec<u8> {
-    scroll_format::to_bytes(&Manifest::from_scrolls(
-        vec![Scroll {
-            name: "h1".into(),
-            policy: None,
-            notifies: vec![],
-            poll_secs: None,
-            contents: scroll_format::Contents::Groups(vec![leaf("a", a), leaf("b", b)]),
-        }],
-        "test",
-    ))
+    manifest_bytes(branch("h1", vec![leaf("a", a), leaf("b", b)]))
 }
 
 #[test]

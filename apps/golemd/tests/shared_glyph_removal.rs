@@ -34,7 +34,8 @@ use golemd::planroom::{MemoryPlanRoom, PlanRoom};
 use golemd::reconciler::{EnactError, EnactResult, Reconciler};
 use golemd::report::{TopOutcome, UnitOutcome};
 use golemd::wal::applied_outcomes;
-use scroll_format::{ContentId, Contents, Entry, Glyph, Manifest, Perms, Scroll};
+use scroll_format::testing::{branch, leaf, manifest_bytes};
+use scroll_format::{ContentId, Entry, Glyph, Perms, Scroll};
 
 #[derive(Default)]
 struct Ledger {
@@ -200,42 +201,18 @@ fn ingress_unit(name: &str) -> Scroll {
         &format!("ingress {name}"),
     )];
     glyphs.extend(nftables_base());
-    Scroll {
-        name: name.into(),
-        policy: None,
-        notifies: vec!["golem-nftables.service".into()],
-        poll_secs: None,
-        contents: Contents::Glyphs(glyphs),
-    }
+    leaf(name, glyphs).with_notifies(&["golem-nftables.service"])
 }
 
 fn two_unit_manifest() -> Vec<u8> {
-    scroll_format::to_bytes(&Manifest::from_scrolls(
-        vec![Scroll {
-            name: "scaly".into(),
-            policy: None,
-            notifies: vec![],
-            poll_secs: None,
-            contents: Contents::Groups(vec![
-                ingress_unit("alpha.example"),
-                ingress_unit("bravo.example"),
-            ]),
-        }],
-        "test",
+    manifest_bytes(branch(
+        "scaly",
+        vec![ingress_unit("alpha.example"), ingress_unit("bravo.example")],
     ))
 }
 
 fn empty_manifest() -> Vec<u8> {
-    scroll_format::to_bytes(&Manifest::from_scrolls(
-        vec![Scroll {
-            name: "scaly".into(),
-            policy: None,
-            notifies: vec![],
-            poll_secs: None,
-            contents: Contents::Glyphs(vec![]),
-        }],
-        "test",
-    ))
+    manifest_bytes(leaf("scaly", vec![]))
 }
 
 fn foreman_with_workers(room: Arc<MemoryPlanRoom>, rec: Arc<Ledger>, workers: usize) -> Foreman {

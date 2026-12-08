@@ -5,7 +5,8 @@ use golemd::foreman::Foreman;
 use golemd::journal::{AttemptPhase, GlyphOp, Outcome, RevisionKind, WalAction, WalStepState};
 use golemd::planroom::{MemoryPlanRoom, PlanRoom, SqlitePlanRoom};
 use golemd::reconciler::{inverse_of, EnactResult, Reconciler};
-use scroll_format::{ContentId, Glyph, Manifest, Scroll};
+use scroll_format::testing::{apt, leaf, manifest_bytes};
+use scroll_format::{ContentId, Glyph};
 
 #[derive(Default)]
 struct Host {
@@ -32,21 +33,8 @@ impl Reconciler for Host {
     }
 }
 
-fn apt(name: &str) -> Glyph {
-    Glyph::AptPackage { name: name.into() }
-}
-
 fn manifest(glyphs: Vec<Glyph>) -> Vec<u8> {
-    scroll_format::to_bytes(&Manifest::from_scrolls(
-        vec![Scroll {
-            name: "h1".into(),
-            policy: None,
-            notifies: vec![],
-            poll_secs: None,
-            contents: scroll_format::Contents::Glyphs(glyphs),
-        }],
-        "test",
-    ))
+    manifest_bytes(leaf("h1", glyphs))
 }
 
 fn foreman(room: Arc<MemoryPlanRoom>) -> Foreman {

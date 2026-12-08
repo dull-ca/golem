@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use scroll_format::testing::{branch, manifest_bytes};
 use scroll_format::{content_id, ContentId, Entry, Glyph, Perms, Scroll, Text};
@@ -198,6 +199,7 @@ struct RegistryState {
     tags: Mutex<BTreeMap<String, Vec<String>>>,
     unreachable: Mutex<BTreeSet<String>>,
     listed: Mutex<Vec<String>>,
+    panics_on_next_listing: AtomicBool,
 }
 
 #[derive(Clone, Default)]
@@ -225,10 +227,21 @@ impl FakeRegistry {
     pub fn listed(&self) -> Vec<String> {
         self.0.listed.lock().unwrap().clone()
     }
+
+    pub fn forget_listings(&self) {
+        self.0.listed.lock().unwrap().clear();
+    }
+
+    pub fn panic_on_next_listing(&self) {
+        self.0.panics_on_next_listing.store(true, Ordering::SeqCst);
+    }
 }
 
 impl TagLister for FakeRegistry {
     fn list_tags(&self, image: &str) -> Result<Vec<String>, TagError> {
+        if self.0.panics_on_next_listing.swap(false, Ordering::SeqCst) {
+            panic!("registry client panicked listing {image}");
+        }
         self.0.listed.lock().unwrap().push(image.to_string());
         if self.0.unreachable.lock().unwrap().contains(image) {
             return Err(TagError::SkopeoFailed {
@@ -425,6 +438,7 @@ pub struct MemoryHost {
     crashing_restarts: Mutex<BTreeMap<String, String>>,
     failing_starts: Mutex<BTreeMap<String, String>>,
     stopped: Mutex<BTreeSet<String>>,
+    failed_restarts_take: Mutex<Option<(Arc<Mutex<Instant>>, Duration)>>,
 }
 
 impl MemoryHost {
@@ -504,6 +518,10 @@ impl MemoryHost {
             .lock()
             .unwrap()
             .insert(unit.to_string(), while_a_file_holds.to_string());
+    }
+
+    pub fn let_failed_restarts_take(&self, clock: Arc<Mutex<Instant>>, spent: Duration) {
+        *self.failed_restarts_take.lock().unwrap() = Some((clock, spent));
     }
 
     pub fn stop_unit(&self, unit: &str) {
@@ -607,6 +625,9 @@ impl Reconciler for MemoryHost {
             .unwrap()
             .push(self.files.snapshot());
         if self.scripted_to_fail(&self.failing_restarts, unit) {
+            if let Some((clock, spent)) = self.failed_restarts_take.lock().unwrap().as_ref() {
+                *clock.lock().unwrap() += *spent;
+            }
             return Err(EnactError::Retryable(format!(
                 "{unit} failed to restart: image not found"
             )));

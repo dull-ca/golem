@@ -13,20 +13,13 @@ use golemd::foreman::Foreman;
 use golemd::http;
 use golemd::planroom::SqlitePlanRoom;
 use golemd::secrets::Keyring;
-use scroll_format::{Chunk, Contents, Entry, Glyph, Manifest, Perms, Scroll, Secret, Text};
+use scroll_format::testing::{apt, leaf};
+use scroll_format::{Chunk, Entry, Glyph, Manifest, Perms, Scroll, Secret, Text};
 
 const FLEET: [&str; 3] = ["h1", "h2", "h3"];
 
 fn scroll_of(host: &str) -> Scroll {
-    Scroll {
-        name: host.to_string(),
-        policy: None,
-        notifies: vec![],
-        poll_secs: None,
-        contents: Contents::Glyphs(vec![Glyph::AptPackage {
-            name: format!("{host}-pkg"),
-        }]),
-    }
+    leaf(host, vec![apt(&format!("{host}-pkg"))])
 }
 
 fn manifest_bytes() -> Vec<u8> {
@@ -131,12 +124,9 @@ async fn serve_keyless(host: &str, state_dir: &Path) -> String {
 }
 
 fn sealed_scroll(host: &str) -> Scroll {
-    Scroll {
-        name: host.to_string(),
-        policy: None,
-        notifies: vec![],
-        poll_secs: None,
-        contents: Contents::Glyphs(vec![Glyph::Filesystem {
+    leaf(
+        host,
+        vec![Glyph::Filesystem {
             path: "/etc/app/creds.conf".into(),
             entry: Entry::File {
                 contents: Text::composed(vec![Chunk::Hole(Secret::Sealed {
@@ -149,8 +139,8 @@ fn sealed_scroll(host: &str) -> Scroll {
                     group: None,
                 },
             },
-        }]),
-    }
+        }],
+    )
 }
 
 // An address nothing listens on — bind, learn the port, drop the listener. A

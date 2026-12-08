@@ -8,21 +8,10 @@ use golemd::fake_reconciler::FakeReconciler;
 use golemd::foreman::Foreman;
 use golemd::http;
 use golemd::planroom::MemoryPlanRoom;
-use scroll_format::{Contents, Glyph, Manifest, Scroll};
-
-fn apt(name: &str) -> Glyph {
-    Glyph::AptPackage { name: name.into() }
-}
+use scroll_format::testing::{self, apt, leaf};
 
 fn manifest_bytes() -> Vec<u8> {
-    let host = Scroll {
-        name: "h1".into(),
-        policy: None,
-        notifies: vec![],
-        poll_secs: None,
-        contents: Contents::Glyphs(vec![apt("ok")]),
-    };
-    scroll_format::to_bytes(&Manifest::from_scrolls(vec![host], "test"))
+    testing::manifest_bytes(leaf("h1", vec![apt("ok")]))
 }
 
 async fn serve(required_token: Option<&str>) -> String {

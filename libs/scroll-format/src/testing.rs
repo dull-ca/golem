@@ -128,6 +128,16 @@ pub fn manifest_of(hosts: Vec<Scroll>) -> Vec<u8> {
 }
 
 impl Scroll {
+    pub fn with_poll(mut self, secs: u64) -> Self {
+        self.poll_secs = Some(secs);
+        self
+    }
+
+    pub fn with_notifies(mut self, units: &[&str]) -> Self {
+        self.notifies = units.iter().map(|unit| unit.to_string()).collect();
+        self
+    }
+
     pub fn with_policy(mut self, policy: Policy) -> Self {
         self.policy = Some(policy);
         self

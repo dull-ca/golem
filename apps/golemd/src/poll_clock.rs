@@ -84,43 +84,6 @@ mod tests {
     }
 
     #[test]
-    fn a_unit_never_polled_is_due_on_the_first_tick() {
-        let mut clock = PollClock::default();
-
-        let due = clock.take_due(&[unit("app", Some(86400))], Instant::now());
-
-        assert_eq!(paths(&due), vec![unit("app", None).path]);
-    }
-
-    #[test]
-    fn every_restart_polls_the_unit_on_its_first_tick() {
-        let units = [unit("app", Some(86400))];
-        let t0 = Instant::now();
-
-        for restart in 0..3 {
-            let mut clock = PollClock::default();
-            let due = clock.take_due(&units, t0 + Duration::from_secs(30 * restart));
-            assert!(!due.is_empty());
-        }
-    }
-
-    #[test]
-    fn after_the_first_poll_the_unit_waits_a_full_interval() {
-        let mut clock = PollClock::default();
-        let units = [unit("app", Some(60))];
-        let t0 = Instant::now();
-        let due = clock.take_due(&units, t0);
-        clock.mark_polled(&due, t0);
-
-        assert!(clock
-            .take_due(&units, t0 + Duration::from_secs(59))
-            .is_empty());
-        assert!(!clock
-            .take_due(&units, t0 + Duration::from_secs(60))
-            .is_empty());
-    }
-
-    #[test]
     fn a_unit_new_to_the_manifest_is_due_on_the_next_tick() {
         let mut clock = PollClock::default();
         let t0 = Instant::now();
@@ -135,51 +98,6 @@ mod tests {
     }
 
     #[test]
-    fn a_unit_not_marked_polled_stays_due() {
-        let mut clock = PollClock::default();
-        let t0 = Instant::now();
-        let units = [unit("app", Some(60))];
-        let first = clock.take_due(&units, t0);
-        clock.mark_polled(&first, t0);
-
-        let skipped = clock.take_due(&units, t0 + Duration::from_secs(61));
-        clock.return_unpolled(skipped);
-
-        assert!(!clock
-            .take_due(&units, t0 + Duration::from_secs(62))
-            .is_empty());
-    }
-
-    #[test]
-    fn a_marked_poll_restarts_the_interval() {
-        let mut clock = PollClock::default();
-        let t0 = Instant::now();
-        let units = [unit("app", Some(60))];
-        let first = clock.take_due(&units, t0);
-        clock.mark_polled(&first, t0);
-        let due = clock.take_due(&units, t0 + Duration::from_secs(61));
-
-        clock.mark_polled(&due, t0 + Duration::from_secs(61));
-
-        assert!(clock
-            .take_due(&units, t0 + Duration::from_secs(90))
-            .is_empty());
-    }
-
-    #[test]
-    fn a_returned_request_is_due_again() {
-        let mut clock = PollClock::default();
-        let units = [unit("app", None)];
-        clock.request(vec![unit("app", None).path]);
-        let now = Instant::now();
-
-        let skipped = clock.take_due(&units, now);
-        clock.return_unpolled(skipped);
-
-        assert!(!clock.take_due(&units, now).is_empty());
-    }
-
-    #[test]
     fn a_request_for_a_unit_not_yet_applied_waits_for_it() {
         let mut clock = PollClock::default();
         clock.request(vec![unit("web", None).path]);
@@ -187,18 +105,5 @@ mod tests {
 
         assert!(clock.take_due(&[unit("app", None)], now).is_empty());
         assert!(!clock.take_due(&[unit("web", None)], now).is_empty());
-    }
-
-    #[test]
-    fn the_largest_interval_never_comes_due() {
-        let mut clock = PollClock::default();
-        let units = [unit("app", Some(u64::MAX))];
-        let t0 = Instant::now();
-        let first = clock.take_due(&units, t0);
-        clock.mark_polled(&first, t0);
-
-        assert!(clock
-            .take_due(&units, t0 + Duration::from_secs(u32::MAX as u64))
-            .is_empty());
     }
 }

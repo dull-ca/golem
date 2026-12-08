@@ -6,7 +6,8 @@ use golemd::journal::{GlyphOp, Inverse, Outcome, WalAction, WalStepState};
 use golemd::planroom::{MemoryPlanRoom, PlanRoom};
 use golemd::reconciler::{EnactError, EnactResult, Reconciler};
 use golemd::wal::applied_outcomes;
-use scroll_format::{ContentId, Entry, Glyph, Manifest, Perms, Scroll};
+use scroll_format::testing::{leaf, manifest_bytes};
+use scroll_format::{ContentId, Entry, Glyph, Perms};
 
 #[derive(Default)]
 struct FileHost {
@@ -98,16 +99,7 @@ fn file(path: &str, contents: &str) -> Glyph {
 }
 
 fn manifest(glyphs: Vec<Glyph>) -> Vec<u8> {
-    scroll_format::to_bytes(&Manifest::from_scrolls(
-        vec![Scroll {
-            name: "h1".into(),
-            policy: None,
-            notifies: vec![],
-            poll_secs: None,
-            contents: scroll_format::Contents::Glyphs(glyphs),
-        }],
-        "test",
-    ))
+    manifest_bytes(leaf("h1", glyphs))
 }
 
 fn foreman(room: Arc<MemoryPlanRoom>, rec: Arc<FileHost>) -> Foreman {

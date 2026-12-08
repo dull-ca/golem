@@ -9,10 +9,8 @@ use golemd::planroom::{MemoryPlanRoom, SqlitePlanRoom};
 use golemd::reconcilers::HostReconciler;
 use golemd::report::{FailClassReport, TopOutcome};
 use golemd::secrets::Keyring;
-use scroll_format::testing::{sealed, OTHER_FLEET_KEY};
-use scroll_format::{
-    to_bytes, Chunk, Contents, Entry, Glyph, Manifest, Perms, Scroll, Secret, Text,
-};
+use scroll_format::testing::{leaf, sealed, OTHER_FLEET_KEY};
+use scroll_format::{to_bytes, Chunk, Entry, Glyph, Manifest, Perms, Secret, Text};
 
 /// The fleet key `apps/emet/tests/secrets.rs` seals with, and the one
 /// `SEALED_BY_EMETC` below was compiled against.
@@ -98,13 +96,7 @@ fn file_glyph(path: &str, contents: Text) -> Glyph {
 
 fn manifest(glyphs: Vec<Glyph>) -> Vec<u8> {
     to_bytes(&Manifest::from_scrolls(
-        vec![Scroll {
-            name: "scaly".to_string(),
-            policy: None,
-            notifies: Vec::new(),
-            poll_secs: None,
-            contents: Contents::Glyphs(glyphs),
-        }],
+        vec![leaf("scaly", glyphs)],
         "0.1.0",
     ))
 }

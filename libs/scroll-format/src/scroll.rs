@@ -571,18 +571,7 @@ impl Glyph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{branch, leaf};
-
-    fn apt(name: &str) -> Glyph {
-        Glyph::AptPackage {
-            name: name.to_string(),
-        }
-    }
-
-    fn notifying(mut scroll: Scroll, units: &[&str]) -> Scroll {
-        scroll.notifies = units.iter().map(|u| u.to_string()).collect();
-        scroll
-    }
+    use crate::testing::{apt, branch, leaf};
 
     #[test]
     fn leaf_reports_its_glyphs_and_is_a_leaf() {
@@ -636,10 +625,9 @@ mod tests {
 
     #[test]
     fn leaf_inherits_the_nearest_poll() {
-        let mut fast = leaf("fast", vec![apt("nginx")]);
-        fast.poll_secs = Some(120);
-        let mut service = branch("service", vec![fast, leaf("inherits", vec![apt("htop")])]);
-        service.poll_secs = Some(3600);
+        let fast = leaf("fast", vec![apt("nginx")]).with_poll(120);
+        let service =
+            branch("service", vec![fast, leaf("inherits", vec![apt("htop")])]).with_poll(3600);
         let host = branch("host", vec![service, leaf("unpolled", vec![apt("curl")])]);
         let polls: Vec<Option<u64>> = host.leaf_units().iter().map(|u| u.poll_secs).collect();
         assert_eq!(polls, vec![Some(120), Some(3600), None]);
@@ -647,26 +635,14 @@ mod tests {
 
     #[test]
     fn policy_chain_is_root_to_leaf() {
-        let child = Scroll {
-            name: "client-2".to_string(),
-            policy: Some(Policy {
-                on_exhaust: Some(OnExhaust::Keep),
-                ..Policy::default()
-            }),
-            notifies: vec![],
-            poll_secs: None,
-            contents: Contents::Glyphs(vec![apt("stockfish")]),
-        };
-        let host = Scroll {
-            name: "worker".to_string(),
-            policy: Some(Policy {
-                max_attempts: Some(9),
-                ..Policy::default()
-            }),
-            notifies: vec![],
-            poll_secs: None,
-            contents: Contents::Groups(vec![child]),
-        };
+        let child = leaf("client-2", vec![apt("stockfish")]).with_policy(Policy {
+            on_exhaust: Some(OnExhaust::Keep),
+            ..Policy::default()
+        });
+        let host = branch("worker", vec![child]).with_policy(Policy {
+            max_attempts: Some(9),
+            ..Policy::default()
+        });
         let units = host.leaf_units();
         assert_eq!(units.len(), 1);
         assert_eq!(units[0].policy_chain.len(), 2);
@@ -676,16 +652,14 @@ mod tests {
 
     #[test]
     fn branch_notifies_union_down_to_every_leaf() {
-        let host = notifying(
-            branch(
-                "web",
-                vec![
-                    notifying(leaf("nginx", vec![apt("nginx")]), &["nginx.service"]),
-                    leaf("base", vec![apt("htop")]),
-                ],
-            ),
-            &["telegraf.service"],
-        );
+        let host = branch(
+            "web",
+            vec![
+                leaf("nginx", vec![apt("nginx")]).with_notifies(&["nginx.service"]),
+                leaf("base", vec![apt("htop")]),
+            ],
+        )
+        .with_notifies(&["telegraf.service"]);
         let units = host.leaf_units();
         assert_eq!(units[0].notifies, vec!["telegraf.service", "nginx.service"]);
         assert_eq!(units[1].notifies, vec!["telegraf.service"]);
@@ -693,16 +667,12 @@ mod tests {
 
     #[test]
     fn a_unit_repeated_along_the_chain_is_listed_once() {
-        let host = notifying(
-            branch(
-                "web",
-                vec![notifying(
-                    leaf("nginx", vec![apt("nginx")]),
-                    &["nginx.service", "nginx.service"],
-                )],
-            ),
-            &["nginx.service"],
-        );
+        let host = branch(
+            "web",
+            vec![leaf("nginx", vec![apt("nginx")])
+                .with_notifies(&["nginx.service", "nginx.service"])],
+        )
+        .with_notifies(&["nginx.service"]);
         assert_eq!(host.leaf_units()[0].notifies, vec!["nginx.service"]);
     }
 
@@ -711,7 +681,7 @@ mod tests {
         let host = branch(
             "web",
             vec![
-                notifying(leaf("a", vec![apt("one")]), &["a.service"]),
+                leaf("a", vec![apt("one")]).with_notifies(&["a.service"]),
                 leaf("b", vec![apt("two")]),
             ],
         );
@@ -722,16 +692,11 @@ mod tests {
 
     #[test]
     fn notifies_by_path_resolves_branches_as_well_as_leaves() {
-        let host = notifying(
-            branch(
-                "web",
-                vec![notifying(
-                    leaf("nginx", vec![apt("nginx")]),
-                    &["nginx.service"],
-                )],
-            ),
-            &["telegraf.service"],
-        );
+        let host = branch(
+            "web",
+            vec![leaf("nginx", vec![apt("nginx")]).with_notifies(&["nginx.service"])],
+        )
+        .with_notifies(&["telegraf.service"]);
         let by_path = host.notifies_by_path();
         assert_eq!(
             by_path,
