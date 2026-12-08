@@ -78,8 +78,9 @@ the plaintext. The content id already hashes the same ciphertext.
 size. `golemctl` prints one line with both sizes instead of a diff.
 
 **`difft` draws the diff when it is on `PATH`, and a built-in diff is the
-fallback.** `golemctl` writes both sides to temporary files and calls `difft`
-in inline mode. It passes the glyph path as the display name, in the
+fallback.** `golemctl` writes both sides to in-memory files (`memfd_create`)
+and calls `difft` in inline mode with their `/proc/self/fd` paths. Nothing
+goes to disk, so an interrupted plan leaves no files behind. It passes the glyph path as the display name, in the
 seven-argument form that git uses for an external diff, so `difft` picks the
 language from the real file name. It passes `--color always` or
 `--color never` from the existing color rule of the plan. When `difft` is
@@ -106,12 +107,12 @@ the flag is byte-identical to the plan before this ADR. `--json` passes the
   because the manifest does not change.
 - `difft` is optional. The devenv shell supplies it for development. No
   package of golem depends on it at run time.
-- `golemctl` gains two run-time dependencies: `similar` and `tempfile`.
+- `golemctl` gains two run-time dependencies: `similar` and `nix`.
 - File contents can hold control characters, for example the escape
   sequences in a colored `/etc/motd`. `golemctl` prints each control
   character, except a tab, a newline, and the carriage return of a CRLF line
   end, as a visible escape such as `\u{1b}`. It does this before it draws the
-  built-in diff and before it writes the files for `difft`. File contents
+  built-in diff and before it writes the in-memory files for `difft`. File contents
   therefore cannot send commands to the terminal of the operator, and the
   color rule holds when color is off. `golemctl` passes `--` to `difft`
   before the glyph path, so a path that starts with `-` is not read as an

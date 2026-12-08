@@ -1,7 +1,11 @@
 use std::borrow::Cow;
 use std::ffi::OsStr;
-use std::path::Path;
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::process::Command;
+
+use nix::sys::memfd::{memfd_create, MemFdCreateFlag};
 
 use serde::Deserialize;
 use similar::{ChangeTag, TextDiff};
@@ -175,17 +179,8 @@ pub fn difftastic_lines(
     color: bool,
     width: usize,
 ) -> Option<Vec<String>> {
-    let scratch = tempfile::tempdir().ok()?;
-    let before_file = written(
-        scratch.path(),
-        "last-applied",
-        &without_control_characters(before),
-    )?;
-    let after_file = written(
-        scratch.path(),
-        "desired",
-        &without_control_characters(after),
-    )?;
+    let before_file = in_memory_file(&without_control_characters(before))?;
+    let after_file = in_memory_file(&without_control_characters(after))?;
     let output = Command::new(program)
         .args(["--display", "inline", "--color"])
         .arg(if color { "always" } else { "never" })
@@ -193,9 +188,9 @@ pub fn difftastic_lines(
         .arg(width.to_string())
         .arg("--")
         .arg(without_control_characters(path).as_ref())
-        .arg(&before_file)
+        .arg(path_in_child(&before_file))
         .args([".", "."])
-        .arg(&after_file)
+        .arg(path_in_child(&after_file))
         .args([".", "."])
         .output()
         .ok()?;
@@ -212,10 +207,14 @@ pub fn difftastic_lines(
     )
 }
 
-fn written(directory: &Path, name: &str, contents: &str) -> Option<std::path::PathBuf> {
-    let file = directory.join(name);
-    std::fs::write(&file, contents).ok()?;
+fn in_memory_file(contents: &str) -> Option<File> {
+    let mut file = File::from(memfd_create(c"golemctl-diff", MemFdCreateFlag::empty()).ok()?);
+    file.write_all(contents.as_bytes()).ok()?;
     Some(file)
+}
+
+fn path_in_child(file: &File) -> String {
+    format!("/proc/self/fd/{}", file.as_raw_fd())
 }
 
 pub fn unified_lines(before: &str, after: &str, color: bool) -> Vec<String> {
