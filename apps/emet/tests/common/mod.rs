@@ -4,7 +4,10 @@
 //! assertions stay unchanged.
 #![allow(dead_code)]
 
-use emet::{compile, ir::Glyph, Error, Phase};
+use std::path::{Path, PathBuf};
+
+use emet::ir::{Contents, Glyph, Scroll, Text};
+use emet::{compile, Error, Phase};
 
 pub mod project;
 
@@ -40,4 +43,38 @@ pub fn err(src: &str) -> Error {
 
 pub fn err_phase(src: &str) -> Phase {
     err(src).phase
+}
+
+pub fn fixtures_dir(subdirectory: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(subdirectory)
+}
+
+pub fn line_program(line: &str) -> String {
+    format!(
+        r#"main : List Scroll
+main =
+  [ scroll
+      {{ name = "app"
+      , glyphs =
+          [ lineInFile {{ path = "/etc/app.env", line = {line} }}
+          ]
+      }}
+  ]
+"#
+    )
+}
+
+pub fn only_line(scrolls: &[Scroll]) -> &Text {
+    match scrolls {
+        [Scroll {
+            contents: Contents::Glyphs(glyphs),
+            ..
+        }] => match &glyphs[0] {
+            Glyph::LineInFile { line, .. } => line,
+            other => panic!("expected a lineInFile glyph, got {other:?}"),
+        },
+        other => panic!("expected one leaf scroll, got {other:?}"),
+    }
 }

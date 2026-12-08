@@ -507,8 +507,8 @@ mod tests {
     use crate::reconciler::{EnactError, EnactResult};
     use crate::testing::{unit_path, FakeRegistry};
     use proptest::prelude::*;
-    use scroll_format::testing::{branch, image_line, leaf, pushed_image_tag, quadlet};
-    use scroll_format::{Chunk, Text};
+    use scroll_format::testing::{branch, group_id, image_line, leaf, pushed_image_tag, quadlet};
+    use scroll_format::Text;
     use std::sync::Mutex;
 
     fn resolve_tags(
@@ -916,9 +916,7 @@ mod tests {
                 "web",
                 vec![Glyph::LineInFile {
                     path: "/etc/owners".to_string(),
-                    line: Text::composed(vec![Chunk::Resolve(HostValue::GroupId {
-                        name: "ops".to_string(),
-                    })]),
+                    line: Text::composed(vec![group_id("ops")]),
                 }],
             )],
         );

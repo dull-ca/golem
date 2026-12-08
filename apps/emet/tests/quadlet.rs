@@ -2,18 +2,17 @@ use emet::compile_file;
 use emet::ir::{Chunk, Entry, Glyph, HostValue, Secret, TagSource, Text};
 
 mod common;
+use common::fixtures_dir;
 use common::project::Project;
 
-fn fixtures_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/quadlet")
-}
-
 fn compiled() -> emet::Compiled {
-    compile_file(&fixtures_dir().join("WorkloadEntry.emet")).expect("WorkloadEntry.emet compiles")
+    compile_file(&fixtures_dir("quadlet").join("WorkloadEntry.emet"))
+        .expect("WorkloadEntry.emet compiles")
 }
 
 fn compiled_image_refs() -> emet::Compiled {
-    compile_file(&fixtures_dir().join("ImageRefEntry.emet")).expect("ImageRefEntry.emet compiles")
+    compile_file(&fixtures_dir("quadlet").join("ImageRefEntry.emet"))
+        .expect("ImageRefEntry.emet compiles")
 }
 
 fn image_line(c: &emet::Compiled, host: &str) -> String {
@@ -340,7 +339,8 @@ fn an_unexposed_workload_emits_no_firewall_glyph() {
 }
 
 fn dulliac() -> emet::Compiled {
-    compile_file(&fixtures_dir().join("DulliacEntry.emet")).expect("DulliacEntry.emet compiles")
+    compile_file(&fixtures_dir("quadlet").join("DulliacEntry.emet"))
+        .expect("DulliacEntry.emet compiles")
 }
 
 fn group<'a>(c: &'a emet::Compiled, name: &str) -> &'a emet::ir::Scroll {
@@ -427,7 +427,7 @@ fn container_glyphs_alone_carry_no_firewall_rule() {
 
 #[test]
 fn quadlet_image_in_emits_a_resolve_chunk_in_the_container_file() {
-    let c = compile_file(&fixtures_dir().join("ImageInEntry.emet"))
+    let c = compile_file(&fixtures_dir("quadlet").join("ImageInEntry.emet"))
         .expect("ImageInEntry.emet compiles");
     let path = "/etc/containers/systemd/ranged.container";
     let contents = scroll(&c, "ranged")

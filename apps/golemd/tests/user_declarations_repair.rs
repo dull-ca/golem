@@ -6,7 +6,8 @@ use golemd::foreman::Foreman;
 use golemd::planroom::MemoryPlanRoom;
 use golemd::reconcilers::HostReconciler;
 use golemd::report::UnitOutcome;
-use scroll_format::testing::{branch, file, leaf, manifest_bytes};
+use golemd::testing::h1_manifest;
+use scroll_format::testing::{file, leaf};
 
 #[test]
 fn a_managed_user_deleted_by_hand_is_recreated_by_the_next_apply_with_no_manifest_change() {
@@ -17,13 +18,10 @@ fn a_managed_user_deleted_by_hand_is_recreated_by_the_next_apply_with_no_manifes
         Box::new(Arc::new(MemoryPlanRoom::new())),
         Box::new(HostReconciler::system().with_usersd(usersd.clone(), usersd.declarations.clone())),
     );
-    let bytes = manifest_bytes(branch(
-        "h1",
-        vec![leaf(
-            "accounts",
-            vec![file(&declaration, user_declaration("alice", &[]))],
-        )],
-    ));
+    let bytes = h1_manifest(vec![leaf(
+        "accounts",
+        vec![file(&declaration, user_declaration("alice", &[]))],
+    )]);
     foreman.apply_manifest(&bytes).unwrap();
     let created = usersd
         .host

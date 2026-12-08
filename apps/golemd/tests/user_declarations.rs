@@ -13,18 +13,16 @@ use golemd::planroom::{MemoryPlanRoom, PlanRoom};
 use golemd::reconciler::{EnactResult, PrepareOutcome, Reconciler};
 use golemd::reconcilers::HostReconciler;
 use golemd::report::UnitOutcome;
-use golemd::testing::{foreman_over, keep_on_exhaust, rollback_on_exhaust, unit_report};
-use scroll_format::testing::{branch, directory, file, leaf, manifest_bytes};
-use scroll_format::{ContentId, Glyph, Scroll, Text};
+use golemd::testing::{
+    foreman_over, h1_manifest, keep_on_exhaust, rollback_on_exhaust, unit_report,
+};
+use scroll_format::testing::{directory, file, leaf};
+use scroll_format::{ContentId, Glyph, Text};
 use usersd_wire::testing::Recorded;
 use usersd_wire::{SocketClient, UsersdClient};
 
 const WWW_DATA_IS_NOT_OURS: &str =
     "user www-data already exists and golem-usersd did not create it";
-
-fn host(units: Vec<Scroll>) -> Vec<u8> {
-    manifest_bytes(branch("h1", units))
-}
 
 fn alice() -> String {
     user_declaration("alice", &[])
@@ -55,7 +53,7 @@ fn declarations_are_written_and_synced_before_any_unit_runs() {
     );
 
     let report = f
-        .apply_manifest(&host(vec![
+        .apply_manifest(&h1_manifest(vec![
             leaf("site", vec![file(&site, "site")]),
             leaf("accounts", vec![file(&alice_path, alice())]),
         ]))
@@ -82,7 +80,7 @@ fn a_failed_declaration_fails_only_its_unit_with_the_usersd_reason() {
     let room = Arc::new(MemoryPlanRoom::new());
 
     let report = daemon(room.clone(), usersd.clone(), &usersd.declarations)
-        .apply_manifest(&host(vec![
+        .apply_manifest(&h1_manifest(vec![
             leaf("web", vec![file(&www, user_declaration("www-data", &[]))]),
             leaf("bob", vec![file(&bob, user_declaration("bob", &[]))]),
         ]))
@@ -123,7 +121,7 @@ fn usersd_down_fails_only_units_that_own_declarations() {
     );
 
     let report = f
-        .apply_manifest(&host(vec![
+        .apply_manifest(&h1_manifest(vec![
             leaf("accounts", vec![file(alice_path, alice())]),
             leaf("site", vec![file(site.to_str().unwrap(), "site")]),
         ]))
@@ -154,7 +152,7 @@ fn a_rolled_back_declaration_is_reversed_and_synced_again() {
     );
 
     let report = f
-        .apply_manifest(&host(vec![leaf(
+        .apply_manifest(&h1_manifest(vec![leaf(
             "accounts",
             vec![file(&alice_path, alice()), directory(&blocked)],
         )]))
@@ -182,7 +180,7 @@ fn removing_a_declaration_syncs_after_the_remove_phase() {
         usersd.clone(),
         &usersd.declarations,
     );
-    f.apply_manifest(&host(vec![
+    f.apply_manifest(&h1_manifest(vec![
         leaf("accounts", vec![file(&alice_path, alice())]),
         leaf("site", vec![file(&site, "site")]),
     ]))
@@ -190,7 +188,7 @@ fn removing_a_declaration_syncs_after_the_remove_phase() {
     assert_eq!(usersd.syncs(), 1);
 
     let report = f
-        .apply_manifest(&host(vec![leaf("site", vec![file(&site, "site")])]))
+        .apply_manifest(&h1_manifest(vec![leaf("site", vec![file(&site, "site")])]))
         .unwrap();
 
     assert!(report
@@ -212,14 +210,14 @@ fn a_rewritten_declaration_journals_its_real_inverse() {
     let f = daemon(room.clone(), usersd.clone(), &usersd.declarations);
     let first = alice();
     let second = user_declaration("alice", &["ops"]);
-    f.apply_manifest(&host(vec![leaf(
+    f.apply_manifest(&h1_manifest(vec![leaf(
         "accounts",
         vec![file(&alice_path, first.as_str())],
     )]))
     .unwrap();
 
     let report = f
-        .apply_manifest(&host(vec![leaf(
+        .apply_manifest(&h1_manifest(vec![leaf(
             "accounts",
             vec![file(&alice_path, second.as_str())],
         )]))
@@ -266,7 +264,7 @@ fn a_failed_declaration_under_keep_is_taken_back_and_retried_by_the_next_reconci
         &usersd.declarations,
     )
     .with_retry_config(keep_on_exhaust(1));
-    let bytes = host(vec![leaf(
+    let bytes = h1_manifest(vec![leaf(
         "web",
         vec![
             file(&www, user_declaration("www-data", &[])),
@@ -319,7 +317,7 @@ fn a_short_lived_pre_pass_write_failure_is_not_blamed_on_usersd() {
     );
 
     let report = f
-        .apply_manifest(&host(vec![
+        .apply_manifest(&h1_manifest(vec![
             leaf("accounts", vec![file(&alice_path, alice())]),
             leaf("bob", vec![file(&bob, user_declaration("bob", &[]))]),
         ]))
@@ -387,7 +385,7 @@ fn crash_while_taking_back_a_failed_declaration(after_taking_back: bool) {
     let crashed = Foreman::new("h1".into(), Box::new(room.clone()), Box::new(crashing))
         .with_retry_config(keep_on_exhaust(1));
     let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        crashed.apply_manifest(&host(vec![leaf(
+        crashed.apply_manifest(&h1_manifest(vec![leaf(
             "web",
             vec![file(&www, user_declaration("www-data", &[]))],
         )]))
@@ -430,7 +428,7 @@ fn an_unchanged_declaration_whose_sync_fails_fails_its_unit_and_keeps_its_file()
     let site = usersd.elsewhere("site.conf");
     let room = Arc::new(MemoryPlanRoom::new());
     let f = daemon(room.clone(), usersd.clone(), &usersd.declarations);
-    let bytes = host(vec![
+    let bytes = h1_manifest(vec![
         leaf("accounts", vec![file(&alice_path, alice())]),
         leaf("site", vec![file(&site, "site")]),
     ]);
@@ -488,7 +486,7 @@ fn an_apply_with_no_declarations_sends_no_sync() {
         usersd.clone(),
         &usersd.declarations,
     );
-    let bytes = host(vec![leaf("site", vec![file(&site, "site")])]);
+    let bytes = h1_manifest(vec![leaf("site", vec![file(&site, "site")])]);
 
     f.apply_manifest(&bytes).unwrap();
     f.apply_manifest(&bytes).unwrap();

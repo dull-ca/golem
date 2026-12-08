@@ -90,6 +90,14 @@ pub fn image_tag_from(image: &str, range: &str, source: TagSource) -> Chunk {
     })
 }
 
+pub fn user_id(name: &str) -> Chunk {
+    Chunk::Resolve(HostValue::UserId { name: name.into() })
+}
+
+pub fn group_id(name: &str) -> Chunk {
+    Chunk::Resolve(HostValue::GroupId { name: name.into() })
+}
+
 pub fn image_line(image: &str, range: &str) -> Text {
     image_line_from(image, range, TagSource::Registry)
 }

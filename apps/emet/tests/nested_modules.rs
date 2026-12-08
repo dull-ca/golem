@@ -1,11 +1,10 @@
 use emet::compile_file;
 
-fn fixtures_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nested")
-}
+mod common;
+use common::fixtures_dir;
 
 fn compile_fixture(entry: &str) -> Result<emet::Compiled, emet::Error> {
-    compile_file(&fixtures_dir().join(entry))
+    compile_file(&fixtures_dir("nested").join(entry))
 }
 
 fn scroll_names(c: &emet::Compiled) -> Vec<String> {
@@ -42,7 +41,7 @@ fn a_dotted_import_exposes_names_unqualified() {
 
 #[test]
 fn a_missing_dotted_module_names_the_nested_path_it_searched() {
-    let err = compile_file(&fixtures_dir().join("MissingEntry.emet"))
+    let err = compile_file(&fixtures_dir("nested").join("MissingEntry.emet"))
         .expect_err("an absent nested module is an error");
     assert!(
         err.msg.contains("Limesurvey/Absent.emet"),
@@ -53,7 +52,7 @@ fn a_missing_dotted_module_names_the_nested_path_it_searched() {
 
 #[test]
 fn a_header_that_disagrees_with_its_path_is_an_error_naming_both() {
-    let err = compile_file(&fixtures_dir().join("MismatchEntry.emet"))
+    let err = compile_file(&fixtures_dir("nested").join("MismatchEntry.emet"))
         .expect_err("a module whose header disagrees with its location is an error");
     assert!(
         err.msg.contains("Mismatch.Named") && err.msg.contains("Mismatch.Wrong"),
@@ -66,7 +65,7 @@ fn a_header_that_disagrees_with_its_path_is_an_error_naming_both() {
 /// obvious type name, and qualified identity is what lets them coexist.
 #[test]
 fn two_submodules_may_each_declare_a_type_of_the_same_name() {
-    let c = compile_file(&fixtures_dir().join("SplitEntry.emet"))
+    let c = compile_file(&fixtures_dir("nested").join("SplitEntry.emet"))
         .expect("two submodules may each declare a `Config`");
     assert_eq!(
         scroll_names(&c),
@@ -76,7 +75,7 @@ fn two_submodules_may_each_declare_a_type_of_the_same_name() {
 
 #[test]
 fn a_bare_type_name_two_imports_both_expose_is_ambiguous() {
-    let err = compile_file(&fixtures_dir().join("AmbiguousEntry.emet"))
+    let err = compile_file(&fixtures_dir("nested").join("AmbiguousEntry.emet"))
         .expect_err("a bare `Thing` with two candidates has no single meaning");
     assert!(
         err.msg.contains("`Thing` is ambiguous"),
@@ -92,14 +91,14 @@ fn a_bare_type_name_two_imports_both_expose_is_ambiguous() {
 
 #[test]
 fn a_qualified_annotation_picks_one_of_two_same_named_types() {
-    let c = compile_file(&fixtures_dir().join("QualifiedAnnotationEntry.emet"))
+    let c = compile_file(&fixtures_dir("nested").join("QualifiedAnnotationEntry.emet"))
         .expect("naming the type in full resolves the ambiguity");
     assert_eq!(scroll_names(&c), vec!["x".to_string()]);
 }
 
 #[test]
 fn a_nested_module_qualifies_its_constructors_by_its_whole_name() {
-    let c = compile_file(&fixtures_dir().join("NestedCtorEntry.emet"))
+    let c = compile_file(&fixtures_dir("nested").join("NestedCtorEntry.emet"))
         .expect("`Amb.Ctor.Hold` names constructor `Hold` of module `Amb.Ctor`");
     assert_eq!(scroll_names(&c), vec!["nested".to_string()]);
 }

@@ -8,9 +8,9 @@ use golemd::foreman::{Foreman, PlanScope};
 use golemd::journal::{StepFailureClass, WalStepState};
 use golemd::planroom::{MemoryPlanRoom, PlanRoom};
 use golemd::report::UnitOutcome;
-use golemd::testing::{foreman_over, unit_path, unit_report, MemoryHost};
-use scroll_format::testing::{branch, file, leaf, manifest_bytes};
-use scroll_format::{Chunk, Glyph, HostValue, Scroll, Text};
+use golemd::testing::{foreman_over, h1_manifest, unit_path, unit_report, MemoryHost};
+use scroll_format::testing::{file, group_id, leaf, user_id};
+use scroll_format::{Chunk, Glyph, Scroll, Text};
 use usersd_wire::testing::Recorded;
 use usersd_wire::{AccountKind, IdAnswer};
 
@@ -35,26 +35,10 @@ fn run_as(path: &str, ids: Vec<Chunk>) -> Glyph {
     file(path, Text::composed(chunks))
 }
 
-fn uid_of(name: &str) -> Chunk {
-    Chunk::Resolve(HostValue::UserId {
-        name: name.to_string(),
-    })
-}
-
-fn gid_of(name: &str) -> Chunk {
-    Chunk::Resolve(HostValue::GroupId {
-        name: name.to_string(),
-    })
-}
-
-fn host(units: Vec<Scroll>) -> Vec<u8> {
-    manifest_bytes(branch("h1", units))
-}
-
 fn site_unit() -> Scroll {
     leaf(
         "site",
-        vec![run_as(SITE_FILE, vec![uid_of("inwardtravel")])],
+        vec![run_as(SITE_FILE, vec![user_id("inwardtravel")])],
     )
 }
 
@@ -84,14 +68,14 @@ fn an_apply_assigns_the_uid_and_gid_and_writes_them_into_the_contents() {
         vec![run_as(
             SITE_FILE,
             vec![
-                uid_of("inwardtravel"),
+                user_id("inwardtravel"),
                 Chunk::Lit(":".to_string()),
-                gid_of("ops"),
+                group_id("ops"),
             ],
         )],
     );
 
-    let report = f.apply_manifest(&host(vec![unit])).unwrap();
+    let report = f.apply_manifest(&h1_manifest(vec![unit])).unwrap();
 
     assert_eq!(report.units[0].outcome, UnitOutcome::Settled);
     assert_eq!(files.file(SITE_FILE).as_deref(), Some("User=2000:2001"));
@@ -112,7 +96,7 @@ fn a_plan_never_assigns_and_shows_an_unassigned_uid_as_unresolved() {
         MemoryHost::new(),
         usersd.clone(),
     );
-    let bytes = host(vec![site_unit(), other_unit()]);
+    let bytes = h1_manifest(vec![site_unit(), other_unit()]);
 
     for scope in [PlanScope::JournalOnly, PlanScope::JournalAndHost] {
         let plan = f.plan_manifest_scoped(&bytes, scope).unwrap();
@@ -138,7 +122,7 @@ fn an_unreachable_usersd_holds_only_the_unit_that_needs_an_id_and_stores_the_rea
     let f = daemon(room.clone(), files.clone(), unreachable_usersd());
 
     let report = f
-        .apply_manifest(&host(vec![site_unit(), other_unit()]))
+        .apply_manifest(&h1_manifest(vec![site_unit(), other_unit()]))
         .unwrap();
 
     let site = unit_report(&report, "site");
@@ -174,7 +158,7 @@ fn a_unit_held_while_usersd_was_down_gets_its_id_on_the_next_poll() {
     let usersd = unreachable_usersd();
     let f = daemon(room.clone(), files.clone(), usersd.clone());
     let held = f
-        .apply_manifest(&host(vec![site_unit().with_poll(60)]))
+        .apply_manifest(&h1_manifest(vec![site_unit().with_poll(60)]))
         .unwrap();
     assert_ne!(unit_report(&held, "site").outcome, UnitOutcome::Settled);
 
@@ -205,7 +189,7 @@ fn a_poll_opens_no_run_while_usersd_stays_down() {
         files.clone(),
         usersd.clone(),
     );
-    f.apply_manifest(&host(vec![site_unit().with_poll(60)]))
+    f.apply_manifest(&h1_manifest(vec![site_unit().with_poll(60)]))
         .unwrap();
 
     assert_eq!(f.poll_tick(&Instant::now).unwrap(), None);
@@ -227,7 +211,7 @@ fn a_foreman_without_account_ids_does_not_claim_fake_mode() {
     );
 
     let plan = f
-        .plan_manifest_scoped(&host(vec![site_unit()]), PlanScope::JournalOnly)
+        .plan_manifest_scoped(&h1_manifest(vec![site_unit()]), PlanScope::JournalOnly)
         .unwrap();
 
     assert_eq!(plan.unresolved.len(), 1);

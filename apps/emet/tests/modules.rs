@@ -1,13 +1,10 @@
 mod common;
 
+use common::fixtures_dir;
 use emet::{compile, compile_file, Phase};
 
-fn fixtures_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/modules")
-}
-
 fn compile_fixture(entry: &str) -> Result<emet::Compiled, emet::Error> {
-    compile_file(&fixtures_dir().join(entry))
+    compile_file(&fixtures_dir("modules").join(entry))
 }
 
 fn scroll_names(c: &emet::Compiled) -> Vec<String> {
@@ -360,7 +357,8 @@ fn a_bare_constructor_a_local_type_and_an_import_both_define_is_ambiguous() {
 fn an_ambiguous_constructor_is_reported_at_the_reference_not_at_the_import() {
     let err = compile_fixture("CtorCollisionEntry.emet")
         .expect_err("a bare `Wrap` with two candidates has no single meaning");
-    let source = std::fs::read_to_string(fixtures_dir().join("CtorCollisionEntry.emet")).unwrap();
+    let source =
+        std::fs::read_to_string(fixtures_dir("modules").join("CtorCollisionEntry.emet")).unwrap();
     assert_eq!(
         &source[err.span.clone()],
         "Wrap",

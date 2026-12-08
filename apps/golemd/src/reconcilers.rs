@@ -1599,6 +1599,7 @@ mod tests {
     use crate::host::fake::{FakeCommandRunner, RefusedReset, ScriptedStreamingRunner};
     use crate::progress::EventLevel;
     use crate::reconcile::glyph_content_id;
+    use crate::testing::{install_op, remove_op};
 
     #[test]
     fn apt_apply_streams_scripted_command_lines_to_the_sink() {
@@ -1774,13 +1775,6 @@ mod tests {
         let cid = glyph_content_id(&glyph);
         assert!(rec.apply(&glyph, cid).unwrap().changed);
         assert!(!rec.apply(&glyph, cid).unwrap().changed);
-    }
-
-    fn install_op(glyph: &Glyph) -> GlyphOp {
-        GlyphOp::Install {
-            cid: glyph_content_id(glyph),
-            glyph: glyph.clone(),
-        }
     }
 
     #[test]
@@ -2899,13 +2893,6 @@ mod tests {
             other => panic!("expected a Fatal refusal, got {other:?}"),
         }
         assert!(target.is_file());
-    }
-
-    fn remove_op(glyph: &Glyph) -> GlyphOp {
-        GlyphOp::Remove {
-            cid: glyph_content_id(glyph),
-            glyph: glyph.clone(),
-        }
     }
 
     fn sealed_file_glyph(path: &str, mode: u16) -> Glyph {
