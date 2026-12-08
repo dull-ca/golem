@@ -107,7 +107,7 @@ fn action_tag(step: &WalStep) -> &'static str {
         WalAction::Restart => "restart",
         WalAction::Reload => "reload",
         WalAction::Converge => "start",
-        WalAction::Apply | WalAction::Reverse => match step.op {
+        WalAction::Apply | WalAction::Reverse | WalAction::Rollback => match step.op {
             GlyphOp::Install { .. } => "install",
             GlyphOp::Replace { .. } => "replace",
             GlyphOp::Remove { .. } => "remove",
@@ -150,6 +150,10 @@ fn fold_state(rows: &[&WalStep]) -> (GlyphState, u32) {
                         i += 1;
                     }
                 }
+            }
+            WalStepState::Reversed => {
+                last_terminal = Some(WalStepState::Reversed);
+                i += 1;
             }
             _ => i += 1,
         }
@@ -197,7 +201,7 @@ fn group_units<'a>(attempt: &ReconcileAttempt, steps: &'a [WalStep]) -> Vec<Grou
     let mut rows_by_key: BTreeMap<(Vec<String>, String), Vec<&WalStep>> = BTreeMap::new();
     for step in steps
         .iter()
-        .filter(|s| s.reconcile_id == attempt.reconcile_id)
+        .filter(|s| s.reconcile_id == attempt.reconcile_id && s.action != WalAction::Rollback)
     {
         let unit = step.unit_path.clone();
         if !order.contains(&unit) {
@@ -310,6 +314,12 @@ pub fn rebuild_report(
 ) -> ReconcileReport {
     let mut units = Vec::new();
     for (unit_path, keyed) in group_units(attempt, steps) {
+        let rollback_began = steps
+            .iter()
+            .filter(|row| row.reconcile_id == attempt.reconcile_id && row.unit_path == unit_path)
+            .filter(|row| row.action == WalAction::Rollback || row.state == WalStepState::Reversed)
+            .map(|row| row.seq)
+            .min();
         let mut glyphs = Vec::new();
         let mut failures = Vec::new();
         for (key, rows) in &keyed {
@@ -347,11 +357,16 @@ pub fn rebuild_report(
                 attempts,
                 message: None,
             });
-            if matches!(state, GlyphState::Failed) {
+            if let (GlyphState::Failed, Some(failing)) = (
+                state,
+                rows.iter()
+                    .rev()
+                    .find(|row| row.state == WalStepState::Failed),
+            ) {
                 failures.push(GlyphFailure {
                     glyph_key: key.clone(),
                     unit_path: unit_path.clone(),
-                    phase: FailPhase::Enact,
+                    phase: fail_phase(failing, rollback_began),
                     class: FailClassReport::RetriesExhausted,
                     attempts: rounds.max(1),
                     message: String::new(),
@@ -360,18 +375,16 @@ pub fn rebuild_report(
                 });
             }
         }
-        let any_rolled_back = glyphs
-            .iter()
-            .any(|g| matches!(g.outcome, GlyphOutcome::RolledBack));
+        let rolled_back = rollback_began.is_some();
         let outcome = if failures.is_empty() {
             UnitOutcome::Settled
-        } else if any_rolled_back {
+        } else if rolled_back {
             UnitOutcome::RolledBack
         } else {
             UnitOutcome::Partial
         };
         for f in &mut failures {
-            f.rolled_back = any_rolled_back;
+            f.rolled_back = rolled_back;
         }
         units.push(UnitReport {
             unit_path,
@@ -383,12 +396,21 @@ pub fn rebuild_report(
     ReconcileReport::roll_up(revision, units)
 }
 
+fn fail_phase(failing: &WalStep, rollback_began: Option<u64>) -> FailPhase {
+    let failed_during_rollback = rollback_began.is_some_and(|began| failing.seq > began);
+    if failed_during_rollback || matches!(failing.op, GlyphOp::Remove { .. }) {
+        FailPhase::Reverse
+    } else {
+        FailPhase::Enact
+    }
+}
+
 fn glyph_action(step: &WalStep) -> GlyphAction {
     match step.action {
         WalAction::Restart => GlyphAction::Restart,
         WalAction::Reload => GlyphAction::Reload,
         WalAction::Converge => GlyphAction::Start,
-        WalAction::Apply | WalAction::Reverse => match step.op {
+        WalAction::Apply | WalAction::Reverse | WalAction::Rollback => match step.op {
             GlyphOp::Install { .. } => GlyphAction::Install,
             GlyphOp::Replace { .. } => GlyphAction::Replace,
             GlyphOp::Remove { .. } => GlyphAction::Remove,

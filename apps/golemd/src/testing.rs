@@ -236,6 +236,7 @@ pub struct MemoryHost {
     files_at_each_restart: Mutex<Vec<BTreeMap<String, String>>>,
     reversed: Mutex<Vec<(String, Inverse)>>,
     failing_applies: Mutex<Vec<String>>,
+    failing_reverses: Mutex<Vec<String>>,
     failing_restarts: Mutex<BTreeMap<String, String>>,
     crashing_restarts: Mutex<BTreeMap<String, String>>,
 }
@@ -282,6 +283,13 @@ impl MemoryHost {
 
     pub fn fail_every_apply_of(&self, glyph_key: &str) {
         self.failing_applies
+            .lock()
+            .unwrap()
+            .push(glyph_key.to_string());
+    }
+
+    pub fn fail_every_reverse_of(&self, glyph_key: &str) {
+        self.failing_reverses
             .lock()
             .unwrap()
             .push(glyph_key.to_string());
@@ -350,6 +358,11 @@ impl Reconciler for MemoryHost {
 
     fn reverse(&self, outcome: &Outcome) -> EnactResult<()> {
         let key = outcome.op.key();
+        if self.failing_reverses.lock().unwrap().contains(&key) {
+            return Err(EnactError::Fatal(format!(
+                "scripted reverse fail for {key}"
+            )));
+        }
         self.reversed
             .lock()
             .unwrap()

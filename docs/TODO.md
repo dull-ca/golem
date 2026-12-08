@@ -485,16 +485,6 @@ standalone project.
   `recover()`) has no test that panics somewhere else in `run_reconcile` (e.g.
   `settle`) to trip it directly.
 
-- **Rebuilt-report `FailPhase` should derive from `WalAction`, not a hardcoded
-  `Enact`.** `projection.rs`'s cache-miss report rebuild (folding a settled
-  attempt's WAL rows back into a `ReconcileReport`) always sets
-  `GlyphFailure::phase` to `FailPhase::Enact`, regardless of the failing step's
-  actual `WalAction` (`Apply`/`Reverse`/`Restart`). `FailPhase` also has
-  `Reverse` and `Recovery` variants that a rebuilt report can never produce
-  today. Deriving `phase` from the step's `action` would make a
-  restart-recovery attempt's cache-miss report match the one served live from
-  memory.
-
 - **`reverse`/`diagnose` don't stream command output.** Only the apply path
   (`Reconciler::apply_streaming`) forwards host command output line by line to
   the progress ring (ADR 0033 §2); `reverse` and `diagnose` still run their
