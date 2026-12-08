@@ -336,6 +336,30 @@
           doInstallCargoArtifacts = false;
         };
 
+        hakariSource =
+          let repoRoot = toString ./.; in
+          lib.cleanSourceWith {
+            name = "golem-hakari-source";
+            src = ./.;
+            filter = path: _type:
+              let relative = lib.removePrefix "${repoRoot}/" (toString path);
+              in lib.elem (lib.head (lib.splitString "/" relative)) (rustSourceRoots ++ [ ".config" ]);
+          };
+
+        hakari = craneLibNative.mkCargoDerivation (commonArgs // {
+          pname = "golem-hakari";
+          src = hakariSource;
+          cargoArtifacts = null;
+          nativeBuildInputs = [ pkgs.cargo-hakari ];
+          buildPhaseCargoCommand = ''
+            cargo hakari generate --diff
+            cargo hakari manage-deps --dry-run
+            cargo hakari verify
+          '';
+          installPhaseCommand = "touch $out";
+          doInstallCargoArtifacts = false;
+        });
+
         # The test half of the gate, so the per-package builds above carry
         # `doCheck = false`. Covers the crates with no release binary (e.g.
         # scroll-format) and the cross-crate integration tests.
@@ -392,7 +416,7 @@
         checks = {
           inherit golemd golemctl emetc emet-lsp golem-tools;
           # Assertions, not artifacts, so they are here and not in `packages`.
-          inherit clippy fmt;
+          inherit clippy fmt hakari;
           inherit workspace-tests fleet-tests;
           inherit websiteDist website-serves website-container;
           # The guards decide what may be published, so they are gated like

@@ -55,6 +55,7 @@ in
     pkgs.cachix
     pkgs.gh
     pkgs.git-cliff
+    flakeNixpkgs.cargo-hakari
   ];
 
   # Freshly built workspace binaries (emet-lsp for nvim, emetc, golemctl…)
