@@ -1,5 +1,6 @@
 pub mod apply;
 pub mod conn;
+pub mod file_diff;
 pub mod fleet;
 pub mod inventory;
 pub mod logsink;

@@ -155,6 +155,36 @@ async fn forward(
     .context("open an ssh forward")?
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlanAsk {
+    pub against_host: bool,
+    pub diff: bool,
+}
+
+impl PlanAsk {
+    pub fn against_the_host() -> Self {
+        PlanAsk {
+            against_host: true,
+            ..PlanAsk::default()
+        }
+    }
+
+    fn path(self) -> String {
+        let mut query = Vec::new();
+        if self.against_host {
+            query.push("against_host=true");
+        }
+        if self.diff {
+            query.push("diff=true");
+        }
+        if query.is_empty() {
+            "plan".to_string()
+        } else {
+            format!("plan?{}", query.join("&"))
+        }
+    }
+}
+
 /// An open line to one daemon: where to send, what to send with it, and — for
 /// an ssh target — the forward that line rides on, kept alive exactly as long
 /// as the `Conn` is.
@@ -264,13 +294,8 @@ impl Conn {
     /// `against_host` selects golemd's host-probing scope (ADR 0058) via
     /// `?against_host=true`; omitting the parameter reproduces the prior
     /// request byte for byte, matching the response it's asking for.
-    pub async fn post_plan(&self, bytes: Vec<u8>, against_host: bool) -> Result<String> {
-        let path = if against_host {
-            "plan?against_host=true"
-        } else {
-            "plan"
-        };
-        let resp = self.post_bytes(path, bytes).await?;
+    pub async fn post_plan(&self, bytes: Vec<u8>, ask: PlanAsk) -> Result<String> {
+        let resp = self.post_bytes(&ask.path(), bytes).await?;
         expect_success(resp).await
     }
 
@@ -564,7 +589,10 @@ mod tests {
         let base = serve_ungated("h1").await;
         let target = http_target("h1", base);
         let conn = Conn::open(&target, &AuthSource::None).await.unwrap();
-        let body = conn.post_plan(plan_manifest_bytes(), false).await.unwrap();
+        let body = conn
+            .post_plan(plan_manifest_bytes(), PlanAsk::default())
+            .await
+            .unwrap();
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(value.get("reality").is_none());
         assert!(value["ops"][0].get("observed").is_none());
@@ -575,7 +603,10 @@ mod tests {
         let base = serve_ungated("h1").await;
         let target = http_target("h1", base);
         let conn = Conn::open(&target, &AuthSource::None).await.unwrap();
-        let body = conn.post_plan(plan_manifest_bytes(), true).await.unwrap();
+        let body = conn
+            .post_plan(plan_manifest_bytes(), PlanAsk::against_the_host())
+            .await
+            .unwrap();
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(value.get("reality").is_some());
         assert!(value["ops"][0].get("observed").is_some());

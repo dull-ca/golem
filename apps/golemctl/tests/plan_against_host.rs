@@ -1,7 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use golemctl::conn::{AuthSource, Conn};
+use golemctl::conn::{AuthSource, Conn, PlanAsk};
+use golemctl::file_diff::DiffRendering;
 use golemctl::inventory::{Endpoint, Target};
 use golemctl::plan::{self, Action, Observed, PlanResponse, RenderOptions};
 use golemd::config::RetryConfig;
@@ -119,7 +120,10 @@ async fn a_host_already_holding_every_glyph_plans_as_a_provable_no_op() {
     let conn = Conn::open(&target, &AuthSource::None).await.unwrap();
     let bytes = manifest_of("h1", glyphs);
 
-    let body = conn.post_plan(bytes, true).await.unwrap();
+    let body = conn
+        .post_plan(bytes, PlanAsk::against_the_host())
+        .await
+        .unwrap();
     let plan: PlanResponse = serde_json::from_str(&body).unwrap();
 
     assert_eq!(plan.summary.install, 2, "{plan:?}");
@@ -184,7 +188,10 @@ async fn a_glyph_changed_behind_golems_back_makes_the_two_columns_disagree() {
         .await
         .unwrap();
 
-    let body = probe_conn.post_plan(bytes, true).await.unwrap();
+    let body = probe_conn
+        .post_plan(bytes, PlanAsk::against_the_host())
+        .await
+        .unwrap();
     let plan: PlanResponse = serde_json::from_str(&body).unwrap();
 
     let op = plan
@@ -248,7 +255,9 @@ async fn a_host_plan_writes_no_revision() {
     let conn = Conn::open(&target, &AuthSource::None).await.unwrap();
     let bytes = manifest_of("h1", vec![nginx]);
 
-    conn.post_plan(bytes, true).await.unwrap();
+    conn.post_plan(bytes, PlanAsk::against_the_host())
+        .await
+        .unwrap();
 
     let revisions = conn.get_json("revisions").await.unwrap();
     let journalled = revisions.as_array().unwrap();
@@ -280,7 +289,10 @@ async fn a_single_unknown_glyph_denies_host_already_matches() {
     let conn = Conn::open(&target, &AuthSource::None).await.unwrap();
     let bytes = manifest_of("h1", vec![nginx, sealed]);
 
-    let body = conn.post_plan(bytes, true).await.unwrap();
+    let body = conn
+        .post_plan(bytes, PlanAsk::against_the_host())
+        .await
+        .unwrap();
     let plan: PlanResponse = serde_json::from_str(&body).unwrap();
     let reality = plan
         .reality
@@ -289,4 +301,61 @@ async fn a_single_unknown_glyph_denies_host_already_matches() {
     assert_eq!(reality.realized, 1, "{reality:?}");
     assert_eq!(reality.unknown, 1, "{reality:?}");
     assert!(!reality.host_already_matches, "{reality:?}");
+}
+
+#[tokio::test]
+async fn a_diff_plan_shows_the_file_change_under_its_unit_and_flags_a_hand_edit() {
+    let applied = file_glyph("/etc/motd", "hello\n");
+    let edited_by_hand = scroll_format::content_id_of_glyph(&file_glyph("/etc/motd", "edited\n"));
+    let room = Arc::new(MemoryPlanRoom::new());
+
+    let apply_addr = serve_sharing_journal("h1", room.clone(), FakeReconciler::new()).await;
+    let apply_conn = Conn::open(&http_target("h1", apply_addr), &AuthSource::None)
+        .await
+        .unwrap();
+    let accepted = apply_conn
+        .post_manifest(manifest_of("h1", vec![applied.clone()]))
+        .await
+        .unwrap();
+    wait_until_settled(&apply_conn, accepted.reconcile_id).await;
+
+    let host = FakeReconciler::new().preexisting(&applied.key(), edited_by_hand);
+    let plan_addr = serve_sharing_journal("h1", room, host).await;
+    let plan_conn = Conn::open(&http_target("h1", plan_addr), &AuthSource::None)
+        .await
+        .unwrap();
+    let ask = PlanAsk {
+        diff: true,
+        ..PlanAsk::default()
+    };
+    let body = plan_conn
+        .post_plan(
+            manifest_of("h1", vec![file_glyph("/etc/motd", "hello, world\n")]),
+            ask,
+        )
+        .await
+        .unwrap();
+
+    let options = RenderOptions {
+        diffs: DiffRendering::BuiltIn,
+        ..Default::default()
+    };
+    let rendered = plan::present(&body, false, &options).unwrap();
+    let block: Vec<&str> = rendered
+        .lines()
+        .skip_while(|line| *line != "  h1")
+        .take(6)
+        .collect();
+    assert_eq!(
+        block,
+        [
+            "  h1",
+            "    ~ replace /etc/motd",
+            "        ! the file on the host differs from what golem last applied (contents, mode, or owner) — edited by hand",
+            "        @@ -1 +1 @@",
+            "        -hello",
+            "        +hello, world",
+        ],
+        "{rendered}"
+    );
 }

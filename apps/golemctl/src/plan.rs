@@ -16,7 +16,8 @@ use std::io::IsTerminal;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use crate::conn::Conn;
+use crate::conn::{Conn, PlanAsk};
+use crate::file_diff::{self, DiffRendering, FileDiff};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PlanResponse {
@@ -45,6 +46,8 @@ pub struct PlannedOp {
     pub observed: Option<Observed>,
     #[serde(default)]
     pub unobservable: Option<Unobservable>,
+    #[serde(default)]
+    pub diff: Option<FileDiff>,
 }
 
 // NOTE: unlike `Action` below, both mirrors here carry `#[serde(other)]
@@ -130,6 +133,7 @@ pub struct RenderOptions {
     /// asked for `--against-host` but talks to an old golemd (no `reality`
     /// field at all) still gets the journal block rather than an error.
     pub against_host: bool,
+    pub diffs: DiffRendering,
 }
 
 impl Default for RenderOptions {
@@ -140,6 +144,7 @@ impl Default for RenderOptions {
             width: DEFAULT_WIDTH,
             nested: false,
             against_host: false,
+            diffs: DiffRendering::Hidden,
         }
     }
 }
@@ -153,14 +158,15 @@ const VERB_WIDTH: usize = 7;
 const KIND_GAP: usize = 2;
 const DETAIL_INDENT: usize = 6;
 const SHORT_CID_CHARS: usize = 6;
+const DIFF_INDENT: usize = 6;
 
 const RESET: &str = "\u{1b}[0m";
 pub const BOLD: &str = "\u{1b}[1m";
 pub const DIM: &str = "\u{1b}[2m";
 pub const GREEN: &str = "\u{1b}[32m";
-const YELLOW: &str = "\u{1b}[33m";
+pub const YELLOW: &str = "\u{1b}[33m";
 pub const RED: &str = "\u{1b}[31m";
-const CYAN: &str = "\u{1b}[36m";
+pub const CYAN: &str = "\u{1b}[36m";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GlyphKind {
@@ -259,15 +265,16 @@ pub async fn run(
     conn: &Conn,
     json: bool,
     detail: bool,
-    against_host: bool,
+    ask: PlanAsk,
 ) -> Result<()> {
-    let body = conn.post_plan(bytes, against_host).await?;
+    let body = conn.post_plan(bytes, ask).await?;
     let options = RenderOptions {
         detail,
         color: color_is_welcome(),
         width: DEFAULT_WIDTH,
         nested: false,
-        against_host,
+        against_host: ask.against_host,
+        diffs: DiffRendering::asked_for(ask.diff),
     };
     println!("{}", present(&body, json, &options)?);
     Ok(())
@@ -318,6 +325,10 @@ pub fn render(plan: &PlanResponse, options: &RenderOptions) -> String {
         }
     } else if !journal_steps.is_empty() {
         blocks.push(step_lines(&journal_steps, options, &widths));
+    }
+    let diffs = diff_block(plan, options);
+    if !diffs.is_empty() {
+        blocks.push(diffs);
     }
     blocks.push(footer_block(plan, options));
     stacked(blocks, options)
@@ -448,6 +459,68 @@ fn step_lines(steps: &[Step], options: &RenderOptions, widths: &ColumnWidths) ->
                 lines.push(format!("{}{line}", " ".repeat(member_column)));
             }
         }
+    }
+    lines
+}
+
+fn diff_block(plan: &PlanResponse, options: &RenderOptions) -> Vec<String> {
+    if options.diffs == DiffRendering::Hidden {
+        return Vec::new();
+    }
+    let changes_a_file = plan.ops.iter().any(|op| {
+        op.describe.starts_with("ensure file ")
+            && matches!(
+                op.action,
+                Action::Install | Action::Replace | Action::Remove
+            )
+    });
+    if changes_a_file && plan.ops.iter().all(|op| op.diff.is_none()) {
+        return vec![footer_line(
+            "golemd sent no file contents for --diff (an older golemd?)",
+            options,
+        )];
+    }
+    let body_indent = MARGIN + DIFF_INDENT;
+    let body_width = options.width.saturating_sub(body_indent);
+    let mut lines = Vec::new();
+    let mut shown: HashSet<&str> = HashSet::new();
+    let mut current_unit: Option<String> = None;
+    for op in &plan.ops {
+        let Some(diff) = &op.diff else {
+            continue;
+        };
+        if !shown.insert(op.glyph_key.as_str()) {
+            continue;
+        }
+        let unit = op.unit_path.join("/");
+        if current_unit.as_deref() != Some(unit.as_str()) {
+            if current_unit.is_some() && !options.nested {
+                lines.push(String::new());
+            }
+            lines.push(format!(
+                "{}{}",
+                " ".repeat(MARGIN),
+                paint(&unit, BOLD, options.color)
+            ));
+            current_unit = Some(unit);
+        }
+        let (mark, verb, accent) = action_style(op.action);
+        let path = member_of(&op.glyph_key);
+        lines.push(format!(
+            "{}{} {} {}",
+            " ".repeat(MARGIN + 2),
+            paint(mark, accent, options.color),
+            paint(verb, accent, options.color),
+            member_element(&op.glyph_key).painted(options.color),
+        ));
+        let indent = " ".repeat(body_indent);
+        let note = file_diff::hand_edit_note(diff.on_host, options.color);
+        let body = file_diff::body_lines(diff, &path, options.diffs, options.color, body_width);
+        lines.extend(
+            note.into_iter()
+                .chain(body)
+                .map(|line| format!("{indent}{line}")),
+        );
     }
     lines
 }
@@ -1177,6 +1250,7 @@ mod tests {
             describe: format!("describe {key}"),
             observed: None,
             unobservable: None,
+            diff: None,
         }
     }
 
@@ -1549,6 +1623,23 @@ mod tests {
                 "  no prior revision here · --against-host checks what this host already has",
             ]
             .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_diff_plan_from_a_golemd_that_sent_no_contents_says_so() {
+        let mut changed = op(&["web"], "file:/etc/motd", Action::Replace);
+        changed.describe = "ensure file `/etc/motd` (mode 0644)".into();
+        let options = RenderOptions {
+            diffs: DiffRendering::BuiltIn,
+            ..Default::default()
+        };
+
+        let rendered = render(&install_only(vec![changed]), &options);
+
+        assert!(
+            rendered.contains("golemd sent no file contents for --diff"),
+            "{rendered}"
         );
     }
 

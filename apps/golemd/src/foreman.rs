@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 use crate::config::{EnactConfig, OnExhaustConfig, RetryConfig};
+use crate::file_diff::{self, FileDiffs, OnHost};
 use crate::journal::{
     AppliedState, AttemptPhase, GlyphOp, Inverse, Outcome, ReconcileAttempt, Revision, WalAction,
     WalStep, WalStepState,
@@ -378,6 +379,15 @@ impl Foreman {
         bytes: &[u8],
         scope: PlanScope,
     ) -> Result<PlanReport, ForemanError> {
+        self.plan_manifest_showing(bytes, scope, FileDiffs::Omitted)
+    }
+
+    pub fn plan_manifest_showing(
+        &self,
+        bytes: &[u8],
+        scope: PlanScope,
+        diffs: FileDiffs,
+    ) -> Result<PlanReport, ForemanError> {
         let manifest = from_bytes(bytes).map_err(|e| ForemanError::ManifestUndecodable {
             detail: e.to_string(),
         })?;
@@ -391,9 +401,11 @@ impl Foreman {
         // would never notice (finding 4 of the 2026-08-11 snapshot-recheck
         // review). `JournalOnly` takes no snapshot and no lock at all,
         // exactly as before.
-        let host_snapshot = match scope {
-            PlanScope::JournalOnly => None,
-            PlanScope::JournalAndHost => Some(self.write_activity_snapshot()?),
+        let reads_the_host = scope == PlanScope::JournalAndHost || diffs == FileDiffs::Shown;
+        let host_snapshot = if reads_the_host {
+            Some(self.write_activity_snapshot()?)
+        } else {
+            None
         };
         let against_revision =
             self.planroom
@@ -436,12 +448,29 @@ impl Foreman {
         // built, no write lock touched — so this scope's response is exactly
         // what golemd returned before `--against-host` existed (ADR 0058),
         // and it never gates on a live apply either.
-        let observations = match host_snapshot {
-            None => None,
-            Some(before) => {
-                let all_ops: Vec<GlyphOp> = placed.iter().map(|(_, op)| op.clone()).collect();
-                Some(self.observe_against_host(before, &all_ops)?)
-            }
+        let hand_edit_probes: Vec<GlyphOp> = match diffs {
+            FileDiffs::Omitted => Vec::new(),
+            FileDiffs::Shown => placed
+                .iter()
+                .filter(|(_, op)| file_diff::is_diffable(op))
+                .filter_map(|(_, op)| file_diff::last_applied_file(&prior, op))
+                .map(file_diff::hand_edit_probe)
+                .collect(),
+        };
+        let (observations, live_files) = match host_snapshot {
+            None => (None, Observations::default()),
+            Some(before) => self.observe_against_host(before, || {
+                let observations = (scope == PlanScope::JournalAndHost).then(|| {
+                    let all_ops: Vec<GlyphOp> = placed.iter().map(|(_, op)| op.clone()).collect();
+                    self.reconciler.observe(&all_ops)
+                });
+                let live_files = if hand_edit_probes.is_empty() {
+                    Observations::default()
+                } else {
+                    self.reconciler.observe(&hand_edit_probes)
+                };
+                (observations, live_files)
+            })?,
         };
         let planned: Vec<PlannedOp> = placed
             .iter()
@@ -453,6 +482,15 @@ impl Foreman {
                         .observed_as(observations.get(&op.key()))
                         .started_if_declared_service_is_down(op),
                     None => planned_op,
+                };
+                let planned_op = match diffs {
+                    FileDiffs::Shown if file_diff::is_diffable(op) => {
+                        let last_applied = file_diff::last_applied_file(&prior, op);
+                        let on_host =
+                            last_applied.map(|glyph| OnHost::from(live_files.get(&glyph.key())));
+                        planned_op.diffed_as(file_diff::file_diff(last_applied, op, on_host))
+                    }
+                    _ => planned_op,
                 };
                 std::iter::once(planned_op).chain(
                     restarts_after
@@ -544,17 +582,17 @@ impl Foreman {
     /// only a read guard, and only for the instant it takes to read the
     /// latest attempt — so two probes' snapshots freely interleave instead
     /// of queuing behind one another.
-    fn observe_against_host(
+    fn observe_against_host<T>(
         &self,
         before: Option<(u64, AttemptPhase)>,
-        ops: &[GlyphOp],
-    ) -> Result<Observations, ForemanError> {
-        let observations = self.reconciler.observe(ops);
+        probe: impl FnOnce() -> T,
+    ) -> Result<T, ForemanError> {
+        let probed = probe();
         let after = self.write_activity_snapshot()?;
         if before != after {
             return Err(ForemanError::HostBusy(HostBusyReason::ActivityMoved));
         }
-        Ok(observations)
+        Ok(probed)
     }
 
     fn select(&self, scrolls: &[AddressedScroll]) -> SelectedScroll {

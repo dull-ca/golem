@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use golemctl::conn::AuthSource;
+use golemctl::conn::{AuthSource, PlanAsk};
+use golemctl::file_diff::DiffRendering;
 use golemctl::fleet::{self, Fanout, HostOutcome, HostPlan};
 use golemctl::inventory::{self, Target};
 use golemctl::plan::RenderOptions;
@@ -293,7 +294,13 @@ async fn a_fleet_plan_reports_every_host_and_journals_nothing() {
     let targets = write_inventory(dir.path(), &addrs);
 
     let fanout = Fanout::read(&manifest_bytes(), targets).unwrap();
-    let results = fleet::gather_plans(manifest_bytes(), &fanout, &AuthSource::None, false).await;
+    let results = fleet::gather_plans(
+        manifest_bytes(),
+        &fanout,
+        &AuthSource::None,
+        PlanAsk::default(),
+    )
+    .await;
 
     assert_eq!(results.len(), 3);
     let aggregate = fleet::plan_json(&results);
@@ -348,7 +355,13 @@ async fn a_fleet_host_plan_reports_every_host_and_journals_nothing() {
     let targets = write_inventory(dir.path(), &addrs);
 
     let fanout = Fanout::read(&manifest_bytes(), targets).unwrap();
-    let results = fleet::gather_plans(manifest_bytes(), &fanout, &AuthSource::None, true).await;
+    let results = fleet::gather_plans(
+        manifest_bytes(),
+        &fanout,
+        &AuthSource::None,
+        PlanAsk::against_the_host(),
+    )
+    .await;
 
     assert_eq!(results.len(), 3);
     let aggregate = fleet::plan_json(&results);
@@ -423,7 +436,13 @@ async fn fleet_plan_without_the_flag_is_unchanged() {
     let targets = write_inventory(dir.path(), &addrs);
 
     let fanout = Fanout::read(&manifest_bytes(), targets).unwrap();
-    let results = fleet::gather_plans(manifest_bytes(), &fanout, &AuthSource::None, false).await;
+    let results = fleet::gather_plans(
+        manifest_bytes(),
+        &fanout,
+        &AuthSource::None,
+        PlanAsk::default(),
+    )
+    .await;
 
     let aggregate = fleet::plan_json(&results);
     for host in FLEET {
@@ -455,7 +474,13 @@ async fn one_host_full_of_unknowns_does_not_fail_the_fleet_plan() {
     let targets = write_inventory(dir.path(), &[("sealed-h1", addr)]);
     let fanout = Fanout::read(&bytes, targets).unwrap();
 
-    let results = fleet::gather_plans(bytes, &fanout, &AuthSource::None, true).await;
+    let results = fleet::gather_plans(
+        bytes,
+        &fanout,
+        &AuthSource::None,
+        PlanAsk::against_the_host(),
+    )
+    .await;
 
     assert!(
         matches!(results[0].1, HostPlan::Report(_)),
@@ -534,7 +559,7 @@ async fn a_host_the_manifest_names_no_scroll_for_is_left_untouched() {
         }
     }
 
-    let plans = fleet::gather_plans(bytes, &fanout, &AuthSource::None, false).await;
+    let plans = fleet::gather_plans(bytes, &fanout, &AuthSource::None, PlanAsk::default()).await;
     let skipped = plans
         .iter()
         .find(|(target, _)| target.name == "absent-h3")
@@ -597,4 +622,47 @@ async fn a_gated_fleet_apply_authenticates_with_the_right_token_and_names_env_va
         }
         other => panic!("expected an unauthorized error, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_fleet_diff_plan_shows_each_hosts_file_diff_under_its_heading() {
+    let dir = tempfile::tempdir().unwrap();
+    let addrs = vec![("h1", serve("h1", dir.path()).await)];
+    let targets = write_inventory(dir.path(), &addrs);
+    let motd = scroll_format::testing::file("/etc/motd", "hello\n");
+    let bytes = scroll_format::to_bytes(&Manifest::from_scrolls(
+        vec![scroll_format::testing::leaf("h1", vec![motd])],
+        "fleet-fanout-test",
+    ));
+
+    let fanout = Fanout::read(&bytes, targets).unwrap();
+    let ask = PlanAsk {
+        diff: true,
+        ..PlanAsk::default()
+    };
+    let results = fleet::gather_plans(bytes, &fanout, &AuthSource::None, ask).await;
+    let lines = fleet::plan_lines(
+        &results,
+        &RenderOptions {
+            diffs: DiffRendering::BuiltIn,
+            ..Default::default()
+        },
+    );
+
+    let from_the_unit: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .skip_while(|line| *line != "  h1")
+        .take(4)
+        .collect();
+    assert_eq!(
+        from_the_unit,
+        [
+            "  h1",
+            "    + install /etc/motd",
+            "        @@ -0,0 +1 @@",
+            "        +hello"
+        ],
+        "{lines:?}"
+    );
 }

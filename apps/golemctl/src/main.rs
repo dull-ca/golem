@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use golemctl::conn::Conn;
+use golemctl::conn::{Conn, PlanAsk};
 use golemctl::inventory::{Endpoint, Target};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
@@ -43,6 +43,11 @@ enum Cmd {
         /// Also diff against what is actually on the host, read live.
         #[arg(long)]
         against_host: bool,
+        #[arg(
+            long,
+            help = "Show each changed file's contents against what golem last applied"
+        )]
+        diff: bool,
     },
     /// Fan a verb out over every host in a TOML inventory, concurrently. One
     /// host's failure never stops the others. See [`golemctl::fleet`] for the
@@ -100,6 +105,11 @@ enum FleetCmd {
         /// Also diff against what is actually on each host, read live.
         #[arg(long)]
         against_host: bool,
+        #[arg(
+            long,
+            help = "Show each changed file's contents against what golem last applied"
+        )]
+        diff: bool,
     },
     /// One marked line per inventory host: latest revision, applied content id.
     Status {
@@ -146,10 +156,12 @@ async fn main() -> Result<()> {
             json,
             detail,
             against_host,
+            diff,
         } => {
             let bytes = manifest_bytes(&source).await?;
             let conn = connect(&addr).await?;
-            golemctl::plan::run(bytes, &conn, json, detail, against_host).await
+            let ask = PlanAsk { against_host, diff };
+            golemctl::plan::run(bytes, &conn, json, detail, ask).await
         }
         Cmd::Fleet { cmd } => match cmd {
             FleetCmd::Apply {
@@ -167,10 +179,12 @@ async fn main() -> Result<()> {
                 json,
                 detail,
                 against_host,
+                diff,
             } => {
                 let targets = selection.targets()?;
                 let bytes = manifest_bytes(&source).await?;
-                golemctl::fleet::run_plan(bytes, targets, json, detail, against_host).await
+                let ask = PlanAsk { against_host, diff };
+                golemctl::fleet::run_plan(bytes, targets, json, detail, ask).await
             }
             FleetCmd::Status { selection, json } => {
                 let targets = selection.targets()?;

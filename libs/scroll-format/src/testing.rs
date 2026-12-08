@@ -1,7 +1,41 @@
-use crate::{to_bytes, Contents, Glyph, Manifest, Scroll};
+use crate::{to_bytes, Contents, Entry, Glyph, Manifest, Perms, Scroll, Text};
 
 pub fn service(unit: &str) -> Glyph {
     Glyph::SystemdService { unit: unit.into() }
+}
+
+pub fn apt(name: &str) -> Glyph {
+    Glyph::AptPackage { name: name.into() }
+}
+
+pub fn perms() -> Perms {
+    Perms {
+        mode: 0o644,
+        owner: None,
+        group: None,
+    }
+}
+
+pub fn file(path: &str, contents: impl Into<Text>) -> Glyph {
+    Glyph::Filesystem {
+        path: path.into(),
+        entry: Entry::File {
+            contents: contents.into(),
+            perms: perms(),
+        },
+    }
+}
+
+pub fn directory(path: &str) -> Glyph {
+    Glyph::Filesystem {
+        path: path.into(),
+        entry: Entry::Directory {
+            perms: Perms {
+                mode: 0o755,
+                ..perms()
+            },
+        },
+    }
 }
 
 pub fn leaf(name: &str, glyphs: Vec<Glyph>) -> Scroll {
