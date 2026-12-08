@@ -4,30 +4,15 @@ use std::time::{Duration, Instant};
 use golemd::fake_reconciler::FakeReconciler;
 use golemd::foreman::{Foreman, ForemanError};
 use golemd::testing::{foreman_with_registry, h1_manifest, unit_path, FakeRegistry, MemoryHost};
-use scroll_format::testing::{leaf, quadlet, service};
+use scroll_format::testing::{container_unit, leaf, quadlet_path, service};
 use scroll_format::Scroll;
 
-const APP_QUADLET: &str = "/etc/containers/systemd/app.container";
-const WEB_QUADLET: &str = "/etc/containers/systemd/web.container";
-
 fn app_unit() -> Scroll {
-    leaf(
-        "app",
-        vec![
-            quadlet(APP_QUADLET, "reg/app", "^1.4"),
-            service("app.service"),
-        ],
-    )
+    container_unit("app", "reg/app", "^1.4")
 }
 
 fn web_unit() -> Scroll {
-    leaf(
-        "web",
-        vec![
-            quadlet(WEB_QUADLET, "reg/web", "^3"),
-            service("web.service"),
-        ],
-    )
+    container_unit("web", "reg/web", "^3")
 }
 
 fn first_tick(f: &Foreman, at: Instant) {
@@ -60,11 +45,11 @@ fn a_new_tag_is_deployed_by_the_poll_only_for_due_units() {
 
     assert_eq!(polled, f.latest_reconcile_id().unwrap());
     assert_eq!(
-        rec.file(APP_QUADLET).as_deref(),
+        rec.file(&quadlet_path("app")).as_deref(),
         Some("Image=reg/app:v1.4.3")
     );
     assert_eq!(
-        rec.file(WEB_QUADLET).as_deref(),
+        rec.file(&quadlet_path("web")).as_deref(),
         Some("Image=reg/web:v3.1.0")
     );
     let cached_after = f.applied_state().unwrap().unwrap();
@@ -120,11 +105,11 @@ fn a_poll_during_a_reconcile_skips_the_tick_and_keeps_due_and_requested_units() 
 
     assert!(polled.is_some_and(|id| id > in_flight));
     assert_eq!(
-        rec.file(APP_QUADLET).as_deref(),
+        rec.file(&quadlet_path("app")).as_deref(),
         Some("Image=reg/app:v1.4.4")
     );
     assert_eq!(
-        rec.file(WEB_QUADLET).as_deref(),
+        rec.file(&quadlet_path("web")).as_deref(),
         Some("Image=reg/web:v3.3.0")
     );
 }
@@ -194,34 +179,23 @@ fn a_poll_report_names_the_deployed_tag() {
 }
 
 #[test]
-fn a_unit_without_poll_is_never_polled() {
-    let registry = FakeRegistry::new();
-    registry.publish("reg/app", &["v1.4.2"]);
-    let f = foreman_with_registry(MemoryHost::new(), registry.clone());
-    f.apply_manifest(&h1_manifest(vec![app_unit()])).unwrap();
-    let t0 = Instant::now();
-    first_tick(&f, t0);
+fn a_unit_is_not_polled_within_ten_years_without_a_poll_or_at_the_largest_authorable_poll() {
+    for (case, unit) in [
+        ("no poll", app_unit()),
+        ("largest poll", app_unit().with_poll(i64::MAX as u64)),
+    ] {
+        let registry = FakeRegistry::new();
+        registry.publish("reg/app", &["v1.4.2"]);
+        let f = foreman_with_registry(MemoryHost::new(), registry.clone());
+        f.apply_manifest(&h1_manifest(vec![unit])).unwrap();
+        let t0 = Instant::now();
+        first_tick(&f, t0);
 
-    registry.publish("reg/app", &["v1.4.3"]);
-    let polled = f.poll_tick(&|| t0 + secs(10 * 365 * 24 * 3600)).unwrap();
+        registry.publish("reg/app", &["v1.4.3"]);
+        let polled = f.poll_tick(&|| t0 + secs(10 * 365 * 24 * 3600)).unwrap();
 
-    assert_eq!(polled, None);
-}
-
-#[test]
-fn a_poll_interval_at_the_largest_authorable_value_never_overflows() {
-    let registry = FakeRegistry::new();
-    registry.publish("reg/app", &["v1.4.2"]);
-    let f = foreman_with_registry(MemoryHost::new(), registry.clone());
-    f.apply_manifest(&h1_manifest(vec![app_unit().with_poll(i64::MAX as u64)]))
-        .unwrap();
-    let t0 = Instant::now();
-    first_tick(&f, t0);
-
-    registry.publish("reg/app", &["v1.4.3"]);
-    let polled = f.poll_tick(&|| t0 + secs(10 * 365 * 24 * 3600)).unwrap();
-
-    assert_eq!(polled, None);
+        assert_eq!(polled, None, "{case}");
+    }
 }
 
 #[test]
@@ -243,11 +217,11 @@ fn requested_units_are_polled_on_the_next_tick_regardless_of_their_interval() {
 
     assert!(polled.is_some());
     assert_eq!(
-        rec.file(WEB_QUADLET).as_deref(),
+        rec.file(&quadlet_path("web")).as_deref(),
         Some("Image=reg/web:v3.2.0")
     );
     assert_eq!(
-        rec.file(APP_QUADLET).as_deref(),
+        rec.file(&quadlet_path("app")).as_deref(),
         Some("Image=reg/app:v1.4.2")
     );
 }
@@ -269,7 +243,7 @@ fn a_panicking_plan_keeps_requested_units_due() {
 
     assert!(polled.is_some());
     assert_eq!(
-        rec.file(WEB_QUADLET).as_deref(),
+        rec.file(&quadlet_path("web")).as_deref(),
         Some("Image=reg/web:v3.2.0")
     );
 }
@@ -338,7 +312,7 @@ fn an_apply_after_a_poll_lists_its_images_afresh() {
 
     assert_eq!(registry.listed(), ["reg/app"]);
     assert_eq!(
-        rec.file(APP_QUADLET).as_deref(),
+        rec.file(&quadlet_path("app")).as_deref(),
         Some("Image=reg/app:v1.4.4")
     );
 }
