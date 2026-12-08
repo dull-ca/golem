@@ -293,6 +293,7 @@ mod tests {
     use crate::host::CommandOutput;
     use crate::reconciler::{EnactError, EnactResult};
     use crate::testing::{unit_path, FakeRegistry};
+    use proptest::prelude::*;
     use scroll_format::testing::{branch, image_line, leaf, quadlet};
     use std::sync::Mutex;
 
@@ -301,22 +302,15 @@ mod tests {
     }
 
     #[test]
-    fn highest_in_range_picks_the_highest_matching_version_whatever_the_listing() {
+    fn highest_in_range_reads_pre_releases_and_prefers_the_bare_spelling() {
         for (range, listed, picked) in [
-            (
-                "^1.3",
-                &["latest", "1.3.9", "v1.4.2", "1.4.1", "2.0.0", "1.5.0-rc1"][..],
-                Some("v1.4.2"),
-            ),
             ("^1.4", &["1.4.0", "1.5.0-rc1"][..], Some("1.4.0")),
             (
                 ">=1.5.0-rc0",
                 &["1.4.0", "1.5.0-rc1"][..],
                 Some("1.5.0-rc1"),
             ),
-            ("^2", &["latest", "1.0.0", "3.1.0"][..], None),
             ("^1.4", &["v1.4.2", "1.4.2"][..], Some("1.4.2")),
-            ("^1.4", &["1.4.2", "v1.4.2"][..], Some("1.4.2")),
         ] {
             let req = semver::VersionReq::parse(range).unwrap();
             assert_eq!(
@@ -324,6 +318,52 @@ mod tests {
                 picked,
                 "{range} over {listed:?}"
             );
+        }
+    }
+
+    fn listed_tag() -> impl Strategy<Value = String> {
+        prop_oneof![
+            9 => (0u64..4, 0u64..6, 0u64..4, any::<bool>(), proptest::option::of(0u8..3)).prop_map(
+                |(major, minor, patch, v_prefix, rc)| {
+                    let prefix = if v_prefix { "v" } else { "" };
+                    let pre = rc.map(|n| format!("-rc{n}")).unwrap_or_default();
+                    format!("{prefix}{major}.{minor}.{patch}{pre}")
+                }
+            ),
+            1 => Just("latest".to_string()),
+        ]
+    }
+
+    fn version_in_range(range: &semver::VersionReq, tag: &str) -> Option<semver::Version> {
+        semver::Version::parse(tag.strip_prefix('v').unwrap_or(tag))
+            .ok()
+            .filter(|version| range.matches(version))
+    }
+
+    proptest! {
+        #[test]
+        fn highest_in_range_picks_the_highest_matching_version_whatever_the_listing(
+            range in proptest::sample::select(vec!["^1", "^1.3", "~1.4", ">=2.0.0, <3", "^0.2", ">=1.2.0-rc0"]),
+            (listed, reordered) in proptest::collection::vec(listed_tag(), 0..12)
+                .prop_flat_map(|listed| (Just(listed.clone()), Just(listed).prop_shuffle())),
+        ) {
+            let range = semver::VersionReq::parse(range).unwrap();
+            let picked = highest_in_range(&range, &listed);
+
+            prop_assert_eq!(&highest_in_range(&range, &reordered), &picked);
+            let in_range: Vec<_> = listed
+                .iter()
+                .filter_map(|tag| version_in_range(&range, tag))
+                .collect();
+            match &picked {
+                None => prop_assert!(in_range.is_empty()),
+                Some(tag) => {
+                    prop_assert!(listed.contains(tag));
+                    let version = version_in_range(&range, tag);
+                    prop_assert!(version.is_some(), "{} is out of range", tag);
+                    prop_assert!(in_range.iter().all(|other| Some(other) <= version.as_ref()));
+                }
+            }
         }
     }
 

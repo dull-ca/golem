@@ -32,3 +32,4 @@ workspace-hack = { version = "0.1", path = "../../libs/workspace-hack" }
 [dev-dependencies]
 reqwest      = { workspace = true }
 golemd       = { path = ".", features = ["testing"] }
+proptest     = { workspace = true }

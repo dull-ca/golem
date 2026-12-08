@@ -24,3 +24,4 @@ required-features = ["secrets"]
 
 [dev-dependencies]
 scroll-format = { path = ".", features = ["testing"] }
+proptest = { workspace = true }
