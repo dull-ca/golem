@@ -152,10 +152,10 @@
         # the checkout directory and `nix profile remove golem-tools` misses.
         golem-tools = pkgs.symlinkJoin {
           name = "golem-tools-${commonArgs.version}";
-          paths = [ emetc emet-lsp golemd golemctl ];
+          paths = [ emetc emet-lsp golemd golemctl pkgs.difftastic ];
           meta = {
             description =
-              "Every golem binary in one output: emetc, emet-lsp, golemd, golemctl";
+              "Every golem binary in one output: emetc, emet-lsp, golemd, golemctl, plus difft for golemctl plan --diff";
             # A joined output has no binary of its own, so `nix run .` must be
             # told which one it means; emetc is what it ran before the join.
             mainProgram = "emetc";
