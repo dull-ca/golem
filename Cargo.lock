@@ -1012,6 +1012,7 @@ dependencies = [
  "clap",
  "golemd",
  "iocraft",
+ "nix",
  "reqwest",
  "scroll-format",
  "serde",
