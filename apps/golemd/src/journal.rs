@@ -217,6 +217,7 @@ pub enum WalAction {
     Restart,
     Reload,
     Converge,
+    Rollback,
 }
 
 /// The lifecycle of one WAL step (ADR 0020 §1). A step is appended `Intended`

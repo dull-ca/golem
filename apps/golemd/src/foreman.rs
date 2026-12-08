@@ -1115,6 +1115,12 @@ impl Foreman {
         let rolled_back = has_failures && retry.on_exhaust == OnExhaustConfig::Rollback;
         let mut restored = Vec::new();
         if rolled_back {
+            self.journal_rollback_decision(
+                reconcile_id,
+                base_ord,
+                rollback_cause(ops, &restarts, &failures),
+                unit_path,
+            )?;
             self.rollback_unit(reconcile_id, unit_path)?;
             let steps: Vec<WalStep> = self
                 .planroom
@@ -2100,8 +2106,8 @@ impl Foreman {
         let undone = match target.action {
             WalAction::Apply => self.reconciler.reverse(&outcome),
             WalAction::Reverse => self.reconciler.apply(target.op.glyph(), cid).map(|_| ()),
-            WalAction::Restart | WalAction::Reload | WalAction::Converge => {
-                unreachable!("a Restart, Reload, or Converge step is never reversible")
+            WalAction::Restart | WalAction::Reload | WalAction::Converge | WalAction::Rollback => {
+                unreachable!("a Restart, Reload, Converge, or Rollback step is never reversible")
             }
         };
         if let Err(e) = undone {
@@ -2117,6 +2123,27 @@ impl Foreman {
             target.inverse.as_ref(),
             target.changed,
             &target.unit_path,
+        )?;
+        Ok(())
+    }
+
+    fn journal_rollback_decision(
+        &self,
+        reconcile_id: u64,
+        ord: u64,
+        cause: GlyphOp,
+        unit_path: &[String],
+    ) -> Result<()> {
+        self.planroom.append_wal_step(
+            reconcile_id,
+            ord,
+            &rollback_key(unit_path),
+            WalAction::Rollback,
+            WalStepState::Done,
+            &cause,
+            Some(&Inverse::Nothing),
+            Some(false),
+            unit_path,
         )?;
         Ok(())
     }
@@ -2226,6 +2253,7 @@ impl Foreman {
                     }
                     _ => Ok(None),
                 },
+                WalAction::Rollback => Ok(None),
                 WalAction::Converge => match step.op.glyph() {
                     Glyph::SystemdService { unit } => {
                         let mut discard = |_: EventLevel, _: &str| {};
@@ -2246,9 +2274,10 @@ impl Foreman {
                         WalAction::Reverse => {
                             (step.inverse.clone().unwrap_or(Inverse::Nothing), true)
                         }
-                        WalAction::Restart | WalAction::Reload | WalAction::Converge => {
-                            (Inverse::Nothing, false)
-                        }
+                        WalAction::Restart
+                        | WalAction::Reload
+                        | WalAction::Converge
+                        | WalAction::Rollback => (Inverse::Nothing, false),
                     };
                     self.planroom.append_wal_step(
                         attempt.reconcile_id,
@@ -2927,9 +2956,11 @@ fn applied_cid_of(op: &GlyphOp, action: WalAction) -> ContentId {
             new_cid, old_cid, ..
         } => match action {
             WalAction::Reverse => *old_cid,
-            WalAction::Apply | WalAction::Restart | WalAction::Reload | WalAction::Converge => {
-                *new_cid
-            }
+            WalAction::Apply
+            | WalAction::Restart
+            | WalAction::Reload
+            | WalAction::Converge
+            | WalAction::Rollback => *new_cid,
         },
     }
 }
@@ -3195,6 +3226,28 @@ impl RestoredRestart {
 
 fn restored_restart_key(unit: &str) -> String {
     format!("restart-restored:{unit}")
+}
+
+fn rollback_key(unit_path: &[String]) -> String {
+    format!("rollback:{}", unit_path.join("/"))
+}
+
+fn rollback_cause(
+    ops: &[GlyphOp],
+    restarts: &[DeclaredRestart],
+    failures: &[UnitFailure],
+) -> GlyphOp {
+    let first = &failures[0].glyph_key;
+    ops.iter()
+        .find(|op| &op.key() == first)
+        .cloned()
+        .or_else(|| {
+            restarts
+                .iter()
+                .find(|restart| &restart_key(&restart.unit) == first)
+                .map(|restart| restart_op(&restart.unit))
+        })
+        .expect("a unit failure names one of the unit's ops or declared restarts")
 }
 
 pub(crate) fn restart_key(unit: &str) -> String {

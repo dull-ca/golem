@@ -59,8 +59,10 @@ A unit that the leaf does not declare keeps the §5 restart after all units.
 - A unit that `enable --now` just started can restart a second time. This is
   safe.
 - A report rebuilt after a daemon restart shows a rolled-back unit as
-  `Partial`, not `RolledBack`. `projection::fold_state` does not see a
-  `Reversed` row after `Done`. This gap was there before this ADR.
+  `RolledBack`, with the same failure phases as the live report. When golemd
+  decides to roll a unit back, it writes a `WalAction::Rollback` marker row.
+  The rebuilt report reads that row, so it shows the rollback also when the
+  rollback had no step to reverse.
 - Recovery still runs an interrupted `<reloads>` restart again before
   rollback. So an undeclared unit can run contents that are no longer on
   disk. This ADR does not change that.
