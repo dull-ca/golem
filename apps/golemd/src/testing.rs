@@ -4,8 +4,6 @@ use std::sync::{Arc, Mutex};
 use scroll_format::testing::{branch, manifest_bytes};
 use scroll_format::{content_id, ContentId, Entry, Glyph, Perms, Scroll, Text};
 
-use scroll_format::{FleetKey, Secret};
-
 use crate::config::{OnExhaustConfig, RetryConfig};
 use crate::foreman::Foreman;
 use crate::journal::{AttemptPhase, GlyphOp, Inverse, Outcome, WalAction, WalStepState};
@@ -14,23 +12,13 @@ use crate::reconciler::{inverse_of, EnactError, EnactResult, Reconciler};
 use crate::report::{GlyphLine, ReconcileReport};
 use crate::secrets::Keyring;
 
-pub const FLEET_KEY: &str = "00112233445566778899aabbccddeeff\
-                             00112233445566778899aabbccddeeff\
-                             ffeeddccbbaa99887766554433221100\
-                             ffeeddccbbaa99887766554433221100";
+pub use scroll_format::testing::{sealed, FLEET_KEY};
 
 pub fn fleet_keyring() -> Keyring {
     let key_dir = tempfile::tempdir().unwrap();
     let key_file = key_dir.path().join("fleet.key");
     std::fs::write(&key_file, FLEET_KEY).unwrap();
     Keyring::from_key_file(&key_file).unwrap()
-}
-
-pub fn sealed(token: &str) -> Secret {
-    FleetKey::from_hex(FLEET_KEY)
-        .unwrap()
-        .seal(token.as_bytes())
-        .unwrap()
 }
 
 pub fn foreman_over<R: Reconciler + 'static>(room: Arc<MemoryPlanRoom>, reconciler: R) -> Foreman {

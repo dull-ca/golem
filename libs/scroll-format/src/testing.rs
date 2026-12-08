@@ -38,6 +38,24 @@ pub fn directory(path: &str) -> Glyph {
     }
 }
 
+pub const FLEET_KEY: &str = "00112233445566778899aabbccddeeff\
+                             00112233445566778899aabbccddeeff\
+                             ffeeddccbbaa99887766554433221100\
+                             ffeeddccbbaa99887766554433221100";
+
+pub const OTHER_FLEET_KEY: &str = "ffeeddccbbaa99887766554433221100\
+                                   ffeeddccbbaa99887766554433221100\
+                                   00112233445566778899aabbccddeeff\
+                                   00112233445566778899aabbccddeeff";
+
+#[cfg(feature = "secrets")]
+pub fn sealed(plaintext: &str) -> crate::Secret {
+    crate::FleetKey::from_hex(FLEET_KEY)
+        .unwrap()
+        .seal(plaintext.as_bytes())
+        .unwrap()
+}
+
 pub fn leaf(name: &str, glyphs: Vec<Glyph>) -> Scroll {
     Scroll {
         name: name.into(),

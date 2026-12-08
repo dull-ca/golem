@@ -1,14 +1,5 @@
+use scroll_format::testing::{FLEET_KEY, OTHER_FLEET_KEY};
 use scroll_format::{FleetKey, MalformedFleetKey, Secret, UnsealError, FLEET_KEY_BYTES};
-
-const KEY: &str = "00112233445566778899aabbccddeeff\
-                   00112233445566778899aabbccddeeff\
-                   ffeeddccbbaa99887766554433221100\
-                   ffeeddccbbaa99887766554433221100";
-
-const OTHER_KEY: &str = "ffeeddccbbaa99887766554433221100\
-                         ffeeddccbbaa99887766554433221100\
-                         00112233445566778899aabbccddeeff\
-                         00112233445566778899aabbccddeeff";
 
 const PLAINTEXT: &str = "hunter2-correct-horse";
 
@@ -24,7 +15,7 @@ fn parts(secret: &Secret) -> (&str, &[u8]) {
 /// diff to read — rather than as a manifest a host cannot open.
 #[test]
 fn a_known_key_seals_a_known_plaintext_to_known_bytes() {
-    let key = FleetKey::from_hex(KEY).unwrap();
+    let key = FleetKey::from_hex(FLEET_KEY).unwrap();
     let sealed = key.seal(PLAINTEXT.as_bytes()).unwrap();
     let (key_id, ciphertext) = parts(&sealed);
     assert_eq!(key_id, "6fb6c6005355abf3");
@@ -36,13 +27,13 @@ fn a_known_key_seals_a_known_plaintext_to_known_bytes() {
 
 #[test]
 fn the_key_id_is_the_first_eight_bytes_of_the_keys_blake3() {
-    let expected = hex::encode(&blake3::hash(&hex::decode(KEY).unwrap()).as_bytes()[..8]);
-    assert_eq!(FleetKey::from_hex(KEY).unwrap().key_id(), expected);
+    let expected = hex::encode(&blake3::hash(&hex::decode(FLEET_KEY).unwrap()).as_bytes()[..8]);
+    assert_eq!(FleetKey::from_hex(FLEET_KEY).unwrap().key_id(), expected);
 }
 
 #[test]
 fn sealing_is_deterministic_so_content_addressing_stays_honest() {
-    let key = FleetKey::from_hex(KEY).unwrap();
+    let key = FleetKey::from_hex(FLEET_KEY).unwrap();
     assert_eq!(
         key.seal(PLAINTEXT.as_bytes()).unwrap(),
         key.seal(PLAINTEXT.as_bytes()).unwrap()
@@ -51,7 +42,7 @@ fn sealing_is_deterministic_so_content_addressing_stays_honest() {
 
 #[test]
 fn a_sealed_value_unseals_back_to_its_plaintext() {
-    let key = FleetKey::from_hex(KEY).unwrap();
+    let key = FleetKey::from_hex(FLEET_KEY).unwrap();
     let sealed = key.seal(PLAINTEXT.as_bytes()).unwrap();
     let (key_id, ciphertext) = parts(&sealed);
     assert_eq!(key.unseal(key_id, ciphertext).unwrap(), PLAINTEXT);
@@ -59,13 +50,13 @@ fn a_sealed_value_unseals_back_to_its_plaintext() {
 
 #[test]
 fn a_key_id_from_another_key_is_a_mismatch_rather_than_a_decrypt_attempt() {
-    let sealed = FleetKey::from_hex(KEY)
+    let sealed = FleetKey::from_hex(FLEET_KEY)
         .unwrap()
         .seal(PLAINTEXT.as_bytes())
         .unwrap();
     let (key_id, ciphertext) = parts(&sealed);
     assert!(matches!(
-        FleetKey::from_hex(OTHER_KEY)
+        FleetKey::from_hex(OTHER_FLEET_KEY)
             .unwrap()
             .unseal(key_id, ciphertext),
         Err(UnsealError::KeyIdMismatch)
@@ -74,7 +65,7 @@ fn a_key_id_from_another_key_is_a_mismatch_rather_than_a_decrypt_attempt() {
 
 #[test]
 fn a_corrupt_ciphertext_is_undecryptable() {
-    let key = FleetKey::from_hex(KEY).unwrap();
+    let key = FleetKey::from_hex(FLEET_KEY).unwrap();
     assert!(matches!(
         key.unseal(key.key_id(), &[0; 32]),
         Err(UnsealError::Undecryptable)
@@ -83,7 +74,7 @@ fn a_corrupt_ciphertext_is_undecryptable() {
 
 #[test]
 fn ciphertext_that_decrypts_to_non_utf8_bytes_is_refused() {
-    let key = FleetKey::from_hex(KEY).unwrap();
+    let key = FleetKey::from_hex(FLEET_KEY).unwrap();
     let sealed = key.seal(&[0xff, 0xfe]).unwrap();
     let (key_id, ciphertext) = parts(&sealed);
     assert!(matches!(
@@ -95,15 +86,17 @@ fn ciphertext_that_decrypts_to_non_utf8_bytes_is_refused() {
 #[test]
 fn surrounding_whitespace_in_a_key_file_is_not_part_of_the_key() {
     assert_eq!(
-        FleetKey::from_hex(&format!("  {KEY}\n")).unwrap().key_id(),
-        FleetKey::from_hex(KEY).unwrap().key_id()
+        FleetKey::from_hex(&format!("  {FLEET_KEY}\n"))
+            .unwrap()
+            .key_id(),
+        FleetKey::from_hex(FLEET_KEY).unwrap().key_id()
     );
 }
 
 #[test]
 fn a_key_of_the_wrong_length_or_alphabet_is_malformed() {
     assert!(FleetKey::from_hex("0011223344").is_err());
-    assert!(FleetKey::from_hex(&format!("{KEY}00")).is_err());
+    assert!(FleetKey::from_hex(&format!("{FLEET_KEY}00")).is_err());
     assert!(FleetKey::from_hex(&"z".repeat(FLEET_KEY_BYTES * 2)).is_err());
 }
 

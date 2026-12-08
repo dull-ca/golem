@@ -2314,6 +2314,7 @@ dependencies = [
  "blake3",
  "hex",
  "postcard",
+ "scroll-format",
  "serde",
  "serde_json",
  "workspace-hack",
