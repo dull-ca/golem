@@ -16,10 +16,11 @@ reqwest      = { workspace = true }
 iocraft      = { workspace = true }
 toml         = { workspace = true }
 scroll-format = { workspace = true }
+similar      = { workspace = true }
+tempfile     = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../libs/workspace-hack" }
 
 [dev-dependencies]
-tempfile     = { workspace = true }
 scroll-format = { workspace = true, features = ["testing"] }
 golemd       = { path = "../golemd" }
 axum         = { workspace = true }

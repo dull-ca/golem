@@ -9,7 +9,7 @@ use golemd::plan_report::Observed;
 use golemd::planroom::MemoryPlanRoom;
 use golemd::reconciler::{inverse_of, EnactResult, Reconciler};
 use golemd::report::GlyphAction;
-use scroll_format::testing::{leaf, manifest_bytes, service};
+use scroll_format::testing::{file, leaf, manifest_bytes, service};
 use scroll_format::{ContentId, Glyph};
 
 fn apt(name: &str) -> Glyph {
@@ -133,6 +133,28 @@ async fn a_plan_with_against_host_true_reads_the_host() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert!(body.get("reality").is_some());
     assert!(body["ops"][0].get("observed").is_some());
+}
+
+#[tokio::test]
+async fn only_a_plan_asking_for_diffs_carries_them() {
+    let base = serve(None).await;
+    let bytes = manifest_bytes(leaf("h1", vec![file("/etc/motd", "hi\n")]));
+    let plan = |query: &'static str| {
+        let request = reqwest::Client::new()
+            .post(format!("{base}/plan{query}"))
+            .header("content-type", "application/octet-stream")
+            .body(bytes.clone());
+        async move {
+            let body: serde_json::Value = request.send().await.unwrap().json().await.unwrap();
+            body["ops"][0].clone()
+        }
+    };
+
+    let with_diff = plan("?diff=true").await;
+    let without = plan("").await;
+
+    assert_eq!(with_diff["diff"]["desired"]["text"], "hi\n");
+    assert!(without.get("diff").is_none(), "{without}");
 }
 
 #[tokio::test]
@@ -262,20 +284,22 @@ async fn a_host_plan_over_http_409s_while_an_apply_holds_the_write_lock() {
     // write lock would otherwise hang this test (and the whole suite)
     // rather than fail it. Bound the wait here instead, the same way the
     // journal-only test above does.
-    let plan_resp = tokio::time::timeout(
-        Duration::from_secs(5),
-        reqwest::Client::new()
-            .post(format!("{base}/plan?against_host=true"))
-            .header("content-type", "application/octet-stream")
-            .body(apt_ok_manifest())
-            .send(),
-    )
-    .await
-    .expect("a host-probing plan must not block on a live apply's write lock")
-    .unwrap();
-    assert_eq!(plan_resp.status().as_u16(), 409);
-    let body: serde_json::Value = plan_resp.json().await.unwrap();
-    assert_eq!(body["kind"], "host-busy");
+    for query in ["?against_host=true", "?diff=true"] {
+        let plan_resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            reqwest::Client::new()
+                .post(format!("{base}/plan{query}"))
+                .header("content-type", "application/octet-stream")
+                .body(apt_ok_manifest())
+                .send(),
+        )
+        .await
+        .expect("a host-probing plan must not block on a live apply's write lock")
+        .unwrap();
+        assert_eq!(plan_resp.status().as_u16(), 409, "{query}");
+        let body: serde_json::Value = plan_resp.json().await.unwrap();
+        assert_eq!(body["kind"], "host-busy", "{query}");
+    }
 
     release_tx.send(()).unwrap();
 }

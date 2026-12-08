@@ -175,6 +175,8 @@ async fn apply_manifest(
 struct PlanQuery {
     #[serde(default)]
     against_host: bool,
+    #[serde(default)]
+    diff: bool,
 }
 
 async fn plan_manifest(
@@ -188,11 +190,17 @@ async fn plan_manifest(
     } else {
         crate::foreman::PlanScope::JournalOnly
     };
+    let diffs = if q.diff {
+        crate::file_diff::FileDiffs::Shown
+    } else {
+        crate::file_diff::FileDiffs::Omitted
+    };
     let foreman = s.foreman.clone();
-    let report = tokio::task::spawn_blocking(move || foreman.plan_manifest_scoped(&bytes, scope))
-        .await
-        .map_err(|e| ApiError::internal(anyhow::anyhow!("task join: {e}")))?
-        .map_err(ApiError::from_foreman)?;
+    let report =
+        tokio::task::spawn_blocking(move || foreman.plan_manifest_showing(&bytes, scope, diffs))
+            .await
+            .map_err(|e| ApiError::internal(anyhow::anyhow!("task join: {e}")))?
+            .map_err(ApiError::from_foreman)?;
     Ok(Json(report))
 }
 

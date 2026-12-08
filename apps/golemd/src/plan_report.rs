@@ -15,6 +15,7 @@ use scroll_format::{ContentId, Glyph};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
+use crate::file_diff::FileDiff;
 use crate::journal::GlyphOp;
 use crate::observe::{Observation, Unknowable};
 use crate::report::GlyphAction;
@@ -74,6 +75,8 @@ pub struct PlannedOp {
     pub observed: Option<Observed>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unobservable: Option<Unobservable>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff: Option<FileDiff>,
 }
 
 /// Which way a predicted unit gets poked, mirroring the two derivations that
@@ -147,6 +150,7 @@ impl PlannedOp {
             describe: op.glyph().describe(),
             observed: None,
             unobservable: None,
+            diff: None,
         }
     }
 
@@ -163,6 +167,7 @@ impl PlannedOp {
             describe: glyph.describe(),
             observed: None,
             unobservable: None,
+            diff: None,
         }
     }
 
@@ -172,6 +177,11 @@ impl PlannedOp {
         if self.action == GlyphAction::Noop && is_declared_service && is_down {
             self.action = GlyphAction::Start;
         }
+        self
+    }
+
+    pub fn diffed_as(mut self, diff: FileDiff) -> Self {
+        self.diff = Some(diff);
         self
     }
 

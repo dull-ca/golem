@@ -56,6 +56,7 @@ in
     pkgs.gh
     pkgs.git-cliff
     flakeNixpkgs.cargo-hakari
+    pkgs.difftastic
   ];
 
   # Freshly built workspace binaries (emet-lsp for nvim, emetc, golemctl…)
