@@ -3,9 +3,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use golem_usersd::testing::{user_declaration, InProcess, Recorded};
+use golem_usersd::testing::{user_declaration, InProcess};
 use golem_usersd::{AccountCommand, AccountHost};
-use golemd::config::{OnExhaustConfig, RetryConfig};
 use golemd::foreman::Foreman;
 use golemd::journal::{
     AttemptPhase, GlyphOp, Inverse, Outcome, StepFailureClass, WalAction, WalStepState,
@@ -13,10 +12,11 @@ use golemd::journal::{
 use golemd::planroom::{MemoryPlanRoom, PlanRoom};
 use golemd::reconciler::{EnactResult, PrepareOutcome, Reconciler};
 use golemd::reconcilers::HostReconciler;
-use golemd::report::{ReconcileReport, UnitOutcome, UnitReport};
-use golemd::testing::keep_on_exhaust;
+use golemd::report::UnitOutcome;
+use golemd::testing::{foreman_over, keep_on_exhaust, rollback_on_exhaust, unit_report};
 use scroll_format::testing::{branch, directory, file, leaf, manifest_bytes};
 use scroll_format::{ContentId, Glyph, Scroll, Text};
+use usersd_wire::testing::Recorded;
 use usersd_wire::{SocketClient, UsersdClient};
 
 const WWW_DATA_IS_NOT_OURS: &str =
@@ -35,25 +35,11 @@ fn daemon(
     usersd: Arc<dyn UsersdClient>,
     declarations: &Path,
 ) -> Foreman {
-    Foreman::new(
-        "h1".into(),
-        Box::new(room),
-        Box::new(HostReconciler::system().with_usersd(usersd, declarations.to_path_buf())),
+    foreman_over(
+        room,
+        HostReconciler::system().with_usersd(usersd, declarations.to_path_buf()),
     )
-    .with_retry_config(RetryConfig {
-        max_attempts: 1,
-        base_delay_ms: 0,
-        on_exhaust: OnExhaustConfig::Rollback,
-        ..Default::default()
-    })
-}
-
-fn unit_report<'a>(report: &'a ReconcileReport, name: &str) -> &'a UnitReport {
-    report
-        .units
-        .iter()
-        .find(|unit| unit.unit_path == vec!["h1".to_string(), name.to_string()])
-        .unwrap()
+    .with_retry_config(rollback_on_exhaust(1))
 }
 
 #[test]

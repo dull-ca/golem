@@ -1,16 +1,17 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use golem_usersd::testing::{InProcess, Recorded};
+use golem_usersd::testing::InProcess;
 use golem_usersd::FIRST_ID;
 use golemd::account_ids::UsersdIds;
 use golemd::foreman::{Foreman, PlanScope};
 use golemd::journal::{StepFailureClass, WalStepState};
 use golemd::planroom::{MemoryPlanRoom, PlanRoom};
-use golemd::report::{ReconcileReport, UnitOutcome, UnitReport};
-use golemd::testing::{foreman_over, MemoryHost};
+use golemd::report::UnitOutcome;
+use golemd::testing::{foreman_over, unit_path, unit_report, MemoryHost};
 use scroll_format::testing::{branch, file, leaf, manifest_bytes};
 use scroll_format::{Chunk, Glyph, HostValue, Scroll, Text};
+use usersd_wire::testing::Recorded;
 use usersd_wire::{AccountKind, IdAnswer};
 
 type Usersd = Arc<Recorded<InProcess>>;
@@ -48,18 +49,6 @@ fn gid_of(name: &str) -> Chunk {
 
 fn host(units: Vec<Scroll>) -> Vec<u8> {
     manifest_bytes(branch("h1", units))
-}
-
-fn unit_path(name: &str) -> Vec<String> {
-    vec!["h1".to_string(), name.to_string()]
-}
-
-fn unit_report<'a>(report: &'a ReconcileReport, name: &str) -> &'a UnitReport {
-    report
-        .units
-        .iter()
-        .find(|unit| unit.unit_path == unit_path(name))
-        .unwrap()
 }
 
 fn site_unit() -> Scroll {
@@ -221,11 +210,12 @@ fn a_poll_opens_no_run_while_usersd_stays_down() {
 
     assert_eq!(f.poll_tick(&Instant::now).unwrap(), None);
     assert_eq!(files.file(SITE_FILE), None);
-    assert!(usersd
-        .id_requests()
-        .iter()
-        .skip(1)
-        .all(|(_, _, assign)| !assign));
+    let asked_by_the_apply = ("inwardtravel".to_string(), AccountKind::User, true);
+    let asked_by_the_poll = ("inwardtravel".to_string(), AccountKind::User, false);
+    assert_eq!(
+        usersd.id_requests(),
+        vec![asked_by_the_apply, asked_by_the_poll]
+    );
 }
 
 #[test]

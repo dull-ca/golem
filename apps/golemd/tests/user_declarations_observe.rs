@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use golem_usersd::testing::{user_declaration, InProcess, Recorded};
+use golem_usersd::testing::{user_declaration, InProcess};
 use golemd::foreman::{Foreman, PlanScope};
 use golemd::host::SystemCommandRunner;
 use golemd::journal::GlyphOp;
@@ -12,7 +12,7 @@ use golemd::reconciler::Reconciler;
 use golemd::reconcilers::HostReconciler;
 use scroll_format::content_id_of_glyph;
 use scroll_format::testing::{file, leaf, manifest_bytes};
-use usersd_wire::testing::Canned;
+use usersd_wire::testing::{Canned, Recorded};
 use usersd_wire::{CheckVerdict, UsersdClient};
 
 fn declared(dir: &Path, name: &str, contents: &str) -> String {

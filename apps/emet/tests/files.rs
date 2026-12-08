@@ -151,6 +151,21 @@ fn symlink_with_a_mode_owner_or_group_is_a_parse_error() {
 }
 
 #[test]
+fn a_non_string_owner_or_group_is_a_type_error() {
+    for glyph in [
+        r#"file { path = "/x", contents = "c", mode = "0644", owner = 5 }"#,
+        r#"file { path = "/x", contents = "c", mode = "0644", group = 5 }"#,
+        r#"directory { path = "/x", mode = "0755", owner = 5 }"#,
+        r#"directory { path = "/x", mode = "0755", group = 5 }"#,
+    ] {
+        let e = err(&format!(
+            r#"main = [ scroll {{ name = "test", glyphs = [ {glyph} ] }} ]"#
+        ));
+        assert_eq!(e.phase, Phase::Type, "{glyph}: {}", e.msg);
+    }
+}
+
+#[test]
 fn directory_with_contents_is_a_parse_error() {
     let e = err(
         r#"main = [ scroll { name = "test", glyphs = [ directory { path = "/x", mode = "0755", contents = "c" } ] } ]"#,

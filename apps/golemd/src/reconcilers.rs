@@ -2579,6 +2579,7 @@ mod tests {
     fn a_rewrite_keeps_setuid_and_setgid_bits() {
         for mode in [0o4755u16, 0o2755] {
             if !environment_allows_mode(mode) {
+                eprintln!("skipped mode {mode:o}: this environment cannot set it");
                 continue;
             }
             let dir = tempfile::tempdir().unwrap();
@@ -2599,6 +2600,7 @@ mod tests {
     #[test]
     fn a_rewrite_with_no_owner_keeps_the_existing_owner_and_group() {
         let Some(other) = supplementary_gid_other_than_primary() else {
+            eprintln!("skipped: this user has no supplementary group");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -2619,10 +2621,12 @@ mod tests {
     #[test]
     fn a_rewrite_inverse_restores_the_prior_owner() {
         let Some(other) = supplementary_gid_other_than_primary() else {
+            eprintln!("skipped: this user has no supplementary group");
             return;
         };
         let primary = nix::unistd::getegid();
         let Some(primary_name) = Group::from_gid(primary).ok().flatten().map(|g| g.name) else {
+            eprintln!("skipped: the primary group has no name");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -2655,6 +2659,7 @@ mod tests {
     #[test]
     fn a_missing_parent_takes_the_owner_of_its_nearest_existing_ancestor() {
         let Some(other) = supplementary_gid_other_than_primary() else {
+            eprintln!("skipped: this user has no supplementary group");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
