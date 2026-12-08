@@ -248,6 +248,7 @@ pub fn unified_lines(before: &str, after: &str, color: bool) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::test_support::{fake_program, one_spawn_at_a_time};
+    use proptest::prelude::*;
 
     fn text(contents: &str) -> DiffSide {
         DiffSide::Text {
@@ -316,7 +317,59 @@ mod tests {
         let lines = unified_lines("", "\u{1b}]52;c;aGk=\u{7}\n", false);
 
         assert_eq!(lines, ["@@ -0,0 +1 @@", "+\\u{1b}]52;c;aGk=\\u{7}"]);
+    }
+
+    #[test]
+    fn a_lone_carriage_return_prints_escaped_and_a_crlf_ending_stays() {
         assert_eq!(without_control_characters("a\r\nb\rc\td"), "a\r\nb\\rc\td");
+    }
+
+    fn holds_only_tabs_newlines_and_crlf_controls(text: &str) -> bool {
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            let allowed = match c {
+                '\n' | '\t' => true,
+                '\r' => chars.peek() == Some(&'\n'),
+                other => !other.is_control(),
+            };
+            if !allowed {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn text_from(pieces: impl Strategy<Value = String>) -> impl Strategy<Value = String> {
+        prop::collection::vec(pieces, 0..16).prop_map(|pieces| pieces.concat())
+    }
+
+    fn text_with_control_characters() -> impl Strategy<Value = String> {
+        text_from(prop_oneof![
+            "[^\\p{Cc}]{0,8}",
+            "\\p{Cc}",
+            Just("\r\n".to_string()),
+        ])
+    }
+
+    fn already_safe_text() -> impl Strategy<Value = String> {
+        text_from(prop_oneof![
+            "[^\\p{Cc}]{0,8}",
+            Just("\n".to_string()),
+            Just("\t".to_string()),
+            Just("\r\n".to_string()),
+        ])
+    }
+
+    proptest! {
+        #[test]
+        fn filtered_contents_keep_no_control_character_but_tab_newline_and_crlf(text in text_with_control_characters()) {
+            prop_assert!(holds_only_tabs_newlines_and_crlf_controls(&without_control_characters(&text)));
+        }
+
+        #[test]
+        fn contents_with_no_unsafe_control_character_pass_through_untouched(text in already_safe_text()) {
+            prop_assert!(matches!(without_control_characters(&text), Cow::Borrowed(kept) if kept == text));
+        }
     }
 
     fn fake_difftastic(
