@@ -501,15 +501,8 @@ fn compile_image_pushed_project() -> emet::Compiled {
     let project = Project::declaring(
         "HOOK_TOKEN = { description = \"the push hook token\" }\n",
         "HOOK_TOKEN=\"push-s3cret\"\n",
-    );
-    let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lib");
-    project.write(
-        "emet.json",
-        &format!(
-            r#"{{ "source-directories": [{:?}] }}"#,
-            library.to_str().unwrap()
-        ),
-    );
+    )
+    .with_library();
     let entry = project.write("Main.emet", IMAGE_PUSHED_ENTRY);
     emet::compile_file_with(&entry, project.options())
         .unwrap_or_else(|e| panic!("the imagePushed entry compiles: {}", e.msg))
