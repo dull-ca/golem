@@ -495,28 +495,11 @@ impl Glyph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{branch, leaf};
 
     fn apt(name: &str) -> Glyph {
         Glyph::AptPackage {
             name: name.to_string(),
-        }
-    }
-
-    fn leaf(name: &str, glyphs: Vec<Glyph>) -> Scroll {
-        Scroll {
-            name: name.to_string(),
-            policy: None,
-            notifies: vec![],
-            contents: Contents::Glyphs(glyphs),
-        }
-    }
-
-    fn branch(name: &str, groups: Vec<Scroll>) -> Scroll {
-        Scroll {
-            name: name.to_string(),
-            policy: None,
-            notifies: vec![],
-            contents: Contents::Groups(groups),
         }
     }
 

@@ -81,6 +81,29 @@ to `systemctl start` and records that it only started the unit — reverse
 then *stops* it and never disables it. Any other `enable` failure fails the
 glyph.
 
+**Every apply starts a declared unit that is down.** The glyph declares
+that the unit is enabled and started. golem enforces this on each apply,
+also when the glyph did not change. For each unchanged `systemdService`
+glyph, `golemd` probes `systemctl is-enabled` and `systemctl is-active`.
+When both pass, it writes nothing. When one fails, it clears a latched
+failure (see below), runs `daemon-reload`, and runs `enable --now` (or
+`start` for a generated unit). The apply report shows this as a `start`
+line.
+
+golem never undoes this start. The start restores the declared state, so
+reverse still restores the state from before golem first installed the
+glyph. A start does not trigger `notifies` reloads. A start that fails
+fails its leaf unit through the normal retry and `on_exhaust` policy.
+Sibling units are not affected. To keep a unit stopped, remove its
+`systemdService` glyph from the scroll.
+
+When more than one leaf unit declares the same service, golem converges it
+once per apply. The first unit to reach it starts it. The other units write
+no step and report it unchanged.
+
+A `Type=oneshot` unit needs `RemainAfterExit=yes`. Without it, the unit
+reads inactive after it succeeds, and every apply runs it again.
+
 **A unit latched in the failed state is cleared first.** A unit that
 restarts more times than its `StartLimitBurst` allows stops in
 `Active: failed` and refuses every later start job — `enable --now`,
@@ -114,6 +137,17 @@ declares. A poke carries a unit name and nothing else, so the forcing verb
 reaches any latched unit it names — including one no `systemdService`
 glyph declares, such as a scroll that writes only a drop-in, or a
 `notifies` naming a host-managed unit.
+
+**When the restart runs.** A changed file restarts its unit at one of two
+times. When the same leaf declares the unit with `systemdService`, the restart
+is a step of that leaf. It runs after the service step and the files that configure the unit. A failed restart fails
+the leaf, so retry and `onExhaust` apply to it. Under the default `rollback`,
+golem restores the file and restarts the unit on the restored contents. A
+Quadlet file with a mistyped image tag is the usual case: the new image does
+not start, so golem puts back the old `Image=` line and the old image runs
+again. When no glyph in the leaf declares the unit, the restart runs once at
+the end of the apply, after all leaves settle. A failure there is reported, but
+it rolls nothing back.
 
 ## `file`
 

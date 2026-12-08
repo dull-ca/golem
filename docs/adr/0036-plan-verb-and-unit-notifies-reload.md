@@ -19,6 +19,20 @@ when it is latched. ADR 0057 argues why (`failed` means something already asked
 the unit to run) and records what that exposes. Everything else here, the absent
 `daemon-reload` included, is unchanged.
 
+Extended by
+[ADR 0059](0059-apply-converges-a-declared-service-that-is-down.md)
+(2026-12-06). This ADR says an inactive unit's desired state belongs to the
+`systemdService` glyph. The glyph now enforces that state on a `Noop` too: an
+apply starts a declared unit that is not enabled and active. The notify path
+is unchanged and still uses the `try-` verbs. The plan with `--against-host`
+shows the start as a `start` line.
+
+Amended by
+[ADR 0063](0063-a-declared-unit-restarts-inside-its-units-failure-domain.md)
+(2026-12-06): when a leaf declares a unit and changes its file, the leaf
+restarts the unit, and a `notifies` of the same unit still reloads it at the
+end of the apply. "Restart wins" no longer holds for that unit.
+
 ## Context
 
 golemctl can apply a manifest and watch it enact, but cannot answer "what

@@ -106,6 +106,7 @@ fn action_tag(step: &WalStep) -> &'static str {
     match step.action {
         WalAction::Restart => "restart",
         WalAction::Reload => "reload",
+        WalAction::Converge => "start",
         WalAction::Apply | WalAction::Reverse => match step.op {
             GlyphOp::Install { .. } => "install",
             GlyphOp::Replace { .. } => "replace",
@@ -202,12 +203,13 @@ fn group_units<'a>(attempt: &ReconcileAttempt, steps: &'a [WalStep]) -> Vec<Grou
         if !order.contains(&unit) {
             order.push(unit.clone());
         }
+        let presented_key = presented_key(step);
         let keys = by_unit.entry(unit.clone()).or_default();
-        if !keys.contains(&step.glyph_key) {
-            keys.push(step.glyph_key.clone());
+        if !keys.contains(&presented_key) {
+            keys.push(presented_key.clone());
         }
         rows_by_key
-            .entry((unit, step.glyph_key.clone()))
+            .entry((unit, presented_key))
             .or_default()
             .push(step);
     }
@@ -224,6 +226,13 @@ fn group_units<'a>(attempt: &ReconcileAttempt, steps: &'a [WalStep]) -> Vec<Grou
             (unit, glyphs)
         })
         .collect()
+}
+
+fn presented_key(step: &WalStep) -> String {
+    match step.action {
+        WalAction::Converge => step.op.key(),
+        _ => step.glyph_key.clone(),
+    }
 }
 
 pub fn project(
@@ -378,6 +387,7 @@ fn glyph_action(step: &WalStep) -> GlyphAction {
     match step.action {
         WalAction::Restart => GlyphAction::Restart,
         WalAction::Reload => GlyphAction::Reload,
+        WalAction::Converge => GlyphAction::Start,
         WalAction::Apply | WalAction::Reverse => match step.op {
             GlyphOp::Install { .. } => GlyphAction::Install,
             GlyphOp::Replace { .. } => GlyphAction::Replace,

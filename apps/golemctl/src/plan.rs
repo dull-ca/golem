@@ -100,6 +100,8 @@ pub enum Action {
     Replace,
     Remove,
     Noop,
+    Start,
+    Restart,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -468,13 +470,22 @@ fn distinct_summary(ops: &[PlannedOp]) -> PlanSummary {
             Action::Replace => summary.replace += 1,
             Action::Remove => summary.remove += 1,
             Action::Noop => summary.noop += 1,
+            Action::Start | Action::Restart => {}
         }
     }
     summary
 }
 
-fn changes_text(summary: &PlanSummary) -> String {
-    let changes = summary.install + summary.replace + summary.remove;
+fn distinct_starts(ops: &[PlannedOp]) -> usize {
+    ops.iter()
+        .filter(|op| op.action == Action::Start)
+        .map(|op| op.glyph_key.as_str())
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+fn changes_text(summary: &PlanSummary, starts: usize) -> String {
+    let changes = summary.install + summary.replace + summary.remove + starts;
     let mut segments = Vec::new();
     segments.push(match changes {
         0 => "no changes".to_string(),
@@ -491,6 +502,9 @@ fn changes_text(summary: &PlanSummary) -> String {
     if summary.remove > 0 {
         by_action.push(format!("{} remove", summary.remove));
     }
+    if starts > 0 {
+        by_action.push(format!("{starts} start"));
+    }
     if !by_action.is_empty() {
         segments.push(by_action.join(", "));
     }
@@ -506,7 +520,7 @@ fn footer_line(text: &str, options: &RenderOptions) -> String {
 
 fn footer_block(plan: &PlanResponse, options: &RenderOptions) -> Vec<String> {
     let mut lines = vec![footer_line(
-        &changes_text(&distinct_summary(&plan.ops)),
+        &changes_text(&distinct_summary(&plan.ops), distinct_starts(&plan.ops)),
         options,
     )];
     if options.against_host {
@@ -1002,6 +1016,8 @@ fn action_style(action: Action) -> (&'static str, &'static str, &'static str) {
         Action::Replace => ("~", "replace", YELLOW),
         Action::Remove => ("-", "remove", RED),
         Action::Noop => ("·", "noop", DIM),
+        Action::Start => ("▶", "start", GREEN),
+        Action::Restart => ("↻", "restart", CYAN),
     }
 }
 
@@ -1012,7 +1028,7 @@ fn action_style(action: Action) -> (&'static str, &'static str, &'static str) {
 fn kind_of(glyph_key: &str) -> GlyphKind {
     if glyph_key.starts_with("apt:") {
         GlyphKind::AptPackage
-    } else if glyph_key.starts_with("systemd:") {
+    } else if glyph_key.starts_with("systemd:") || glyph_key.starts_with("restart:") {
         GlyphKind::SystemdUnit
     } else if glyph_key.starts_with("fileline:") {
         GlyphKind::LineInFile
@@ -1071,7 +1087,10 @@ fn path_element(path: &str) -> Element {
 fn member_of(glyph_key: &str) -> String {
     match kind_of(glyph_key) {
         GlyphKind::AptPackage => glyph_key.trim_start_matches("apt:").to_string(),
-        GlyphKind::SystemdUnit => glyph_key.trim_start_matches("systemd:").to_string(),
+        GlyphKind::SystemdUnit => glyph_key
+            .trim_start_matches("systemd:")
+            .trim_start_matches("restart:")
+            .to_string(),
         GlyphKind::File => glyph_key.trim_start_matches("file:").to_string(),
         GlyphKind::LineInFile => {
             let rest = glyph_key.trim_start_matches("fileline:");
@@ -1316,6 +1335,58 @@ mod tests {
                 "  7 changes · 4 install, 2 replace, 1 remove · 1 unchanged",
             ]
             .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_restart_action_parses_and_renders_under_its_unit() {
+        let action: Action = serde_json::from_str("\"restart\"").unwrap();
+        let plan = install_only(vec![
+            op(
+                &["web"],
+                "file:/etc/containers/systemd/app.container",
+                Action::Replace,
+            ),
+            op(&["web"], "restart:app.service", action),
+        ]);
+
+        let rendered = render(&plan, &RenderOptions::default());
+
+        assert!(
+            rendered.contains("↻ restart 1 systemd unit  app.service (web)"),
+            "rendered was {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_service_started_for_two_units_renders_a_start_step_and_counts_one_start() {
+        let plan = PlanResponse {
+            host: "web-01".into(),
+            scroll_content_id: "3f9c1adeadbeef".into(),
+            against_revision: None,
+            ops: vec![
+                op(&["web"], "systemd:app.service", Action::Start),
+                op(&["worker"], "systemd:app.service", Action::Start),
+            ],
+            reloads: vec![],
+            summary: PlanSummary {
+                install: 0,
+                replace: 0,
+                remove: 0,
+                noop: 0,
+            },
+            reality: None,
+        };
+
+        let rendered = render(&plan, &RenderOptions::default());
+
+        assert!(
+            rendered.contains("▶ start   1 systemd unit  app.service ×2 (web, worker)"),
+            "rendered was {rendered}"
+        );
+        assert!(
+            rendered.contains("1 change · 1 start"),
+            "rendered was {rendered}"
         );
     }
 

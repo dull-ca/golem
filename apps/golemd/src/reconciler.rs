@@ -132,6 +132,9 @@ pub trait Reconciler: Send + Sync {
     fn diagnose(&self, _glyph: &Glyph) -> Option<String> {
         None
     }
+    fn converge_service(&self, _unit: &str, _sink: &mut CommandSink<'_>) -> EnactResult<bool> {
+        Ok(false)
+    }
 }
 
 impl<R: Reconciler + ?Sized> Reconciler for Arc<R> {
@@ -163,6 +166,9 @@ impl<R: Reconciler + ?Sized> Reconciler for Arc<R> {
     }
     fn diagnose(&self, glyph: &Glyph) -> Option<String> {
         (**self).diagnose(glyph)
+    }
+    fn converge_service(&self, unit: &str, sink: &mut CommandSink<'_>) -> EnactResult<bool> {
+        (**self).converge_service(unit, sink)
     }
 }
 
@@ -200,6 +206,9 @@ impl<R: Reconciler + ?Sized> Reconciler for Box<R> {
     }
     fn diagnose(&self, glyph: &Glyph) -> Option<String> {
         (**self).diagnose(glyph)
+    }
+    fn converge_service(&self, unit: &str, sink: &mut CommandSink<'_>) -> EnactResult<bool> {
+        (**self).converge_service(unit, sink)
     }
 }
 
@@ -281,6 +290,12 @@ impl<R: Reconciler> Reconciler for PanicCatching<R> {
     }
     fn diagnose(&self, glyph: &Glyph) -> Option<String> {
         self.inner.diagnose(glyph)
+    }
+    fn converge_service(&self, unit: &str, sink: &mut CommandSink<'_>) -> EnactResult<bool> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.inner.converge_service(unit, sink)
+        }))
+        .unwrap_or_else(|payload| Err(EnactError::Fatal(panic_message(payload))))
     }
 }
 
@@ -426,5 +441,28 @@ mod tests {
             observed.get("apt:nginx"),
             Observation::Unknown(Unknowable::NotModelled)
         );
+    }
+
+    struct PanickingConverge;
+    impl Reconciler for PanickingConverge {
+        fn apply(&self, _glyph: &Glyph, _cid: ContentId) -> EnactResult<Outcome> {
+            unreachable!()
+        }
+        fn reverse(&self, _outcome: &Outcome) -> EnactResult<()> {
+            Ok(())
+        }
+        fn converge_service(&self, _unit: &str, _sink: &mut CommandSink<'_>) -> EnactResult<bool> {
+            panic!("converge blew up")
+        }
+    }
+
+    #[test]
+    fn a_panicking_converge_service_is_contained_as_fatal() {
+        let guarded = PanicCatching::new(PanickingConverge);
+        let mut sink = |_: crate::progress::EventLevel, _: &str| {};
+        assert!(matches!(
+            guarded.converge_service("app", &mut sink),
+            Err(EnactError::Fatal(m)) if m.contains("converge blew up")
+        ));
     }
 }

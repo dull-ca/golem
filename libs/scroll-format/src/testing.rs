@@ -1,0 +1,72 @@
+use crate::{to_bytes, Contents, Entry, Glyph, Manifest, Perms, Policy, Scroll, Text};
+
+pub fn service(unit: &str) -> Glyph {
+    Glyph::SystemdService { unit: unit.into() }
+}
+
+pub fn apt(name: &str) -> Glyph {
+    Glyph::AptPackage { name: name.into() }
+}
+
+pub fn perms() -> Perms {
+    Perms {
+        mode: 0o644,
+        owner: None,
+        group: None,
+    }
+}
+
+pub fn file(path: &str, contents: impl Into<Text>) -> Glyph {
+    Glyph::Filesystem {
+        path: path.into(),
+        entry: Entry::File {
+            contents: contents.into(),
+            perms: perms(),
+        },
+    }
+}
+
+pub fn directory(path: &str) -> Glyph {
+    Glyph::Filesystem {
+        path: path.into(),
+        entry: Entry::Directory {
+            perms: Perms {
+                mode: 0o755,
+                ..perms()
+            },
+        },
+    }
+}
+
+pub fn leaf(name: &str, glyphs: Vec<Glyph>) -> Scroll {
+    Scroll {
+        name: name.into(),
+        policy: None,
+        notifies: vec![],
+        contents: Contents::Glyphs(glyphs),
+    }
+}
+
+pub fn branch(name: &str, children: Vec<Scroll>) -> Scroll {
+    Scroll {
+        name: name.into(),
+        policy: None,
+        notifies: vec![],
+        contents: Contents::Groups(children),
+    }
+}
+
+pub fn manifest_bytes(host: Scroll) -> Vec<u8> {
+    manifest_of(vec![host])
+}
+
+pub fn manifest_of(hosts: Vec<Scroll>) -> Vec<u8> {
+    to_bytes(&Manifest::from_scrolls(hosts, "test"))
+}
+
+impl Scroll {
+    pub fn with_policy(mut self, policy: Policy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+}

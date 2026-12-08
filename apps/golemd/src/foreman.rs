@@ -77,6 +77,7 @@ pub(crate) enum StepClass {
     /// distinct terminal class so the report and projection can render it as
     /// satisfied-by-sharing (`≡`) rather than real work (`✓`) (ADR 0034 §1).
     Credited,
+    Started,
     Failed(RetryClass, String),
 }
 
@@ -409,13 +410,19 @@ impl Foreman {
         let prior = applied_outcomes(&steps);
         let units = desired.scroll.leaf_units();
         let mut placed: Vec<(Vec<String>, GlyphOp)> = Vec::new();
+        let mut restarts_after: Vec<(usize, PlannedOp)> = Vec::new();
         for unit in &units {
-            for op in plan(&prior, &leaf_as_scroll(unit))
+            let ops: Vec<GlyphOp> = plan(&prior, &leaf_as_scroll(unit))
                 .into_iter()
                 .filter(|o| !matches!(o, GlyphOp::Remove { .. }))
-            {
-                placed.push((unit.path.clone(), op));
+                .collect();
+            for restart in declared_restarts(&ops) {
+                restarts_after.push((
+                    placed.len() + restart.runs_after(),
+                    PlannedOp::restart_of(&unit.path, &restart.unit),
+                ));
             }
+            placed.extend(ops.into_iter().map(|op| (unit.path.clone(), op)));
         }
         for group in self
             .plan_vanished_removes(&prior, &desired.scroll, &units)
@@ -438,12 +445,21 @@ impl Foreman {
         };
         let planned: Vec<PlannedOp> = placed
             .iter()
-            .map(|(unit_path, op)| {
+            .enumerate()
+            .flat_map(|(index, (unit_path, op))| {
                 let planned_op = PlannedOp::of(unit_path, op);
-                match &observations {
-                    Some(observations) => planned_op.observed_as(observations.get(&op.key())),
+                let planned_op = match &observations {
+                    Some(observations) => planned_op
+                        .observed_as(observations.get(&op.key()))
+                        .started_if_declared_service_is_down(op),
                     None => planned_op,
-                }
+                };
+                std::iter::once(planned_op).chain(
+                    restarts_after
+                        .iter()
+                        .filter(move |(after, _)| *after == index)
+                        .map(|(_, restart)| restart.clone()),
+                )
             })
             .collect();
         let reality = observations.as_ref().map(|_| Reality::over(&planned));
@@ -666,6 +682,8 @@ impl Foreman {
         let batch_installed: Mutex<std::collections::HashSet<String>> = Mutex::new(batch_installed);
         let succeeded: Mutex<std::collections::HashSet<(String, ContentId)>> =
             Mutex::new(std::collections::HashSet::new());
+        let converge_claimed: Mutex<std::collections::HashSet<String>> =
+            Mutex::new(std::collections::HashSet::new());
         let results: Mutex<Vec<Option<UnitReport>>> =
             Mutex::new((0..units.len()).map(|_| None).collect());
         let queue = AtomicU64::new(0);
@@ -687,6 +705,7 @@ impl Foreman {
                         &shared[idx],
                         &succeeded,
                         &batch_installed,
+                        &converge_claimed,
                         &prior,
                         &unit.path,
                         &effective,
@@ -721,6 +740,7 @@ impl Foreman {
                     &shared,
                     &succeeded,
                     &batch_installed,
+                    &converge_claimed,
                     &prior,
                     &group.unit_path,
                     &effective,
@@ -918,6 +938,7 @@ impl Foreman {
         shared: &[bool],
         succeeded: &Mutex<std::collections::HashSet<(String, ContentId)>>,
         batch_installed: &Mutex<std::collections::HashSet<String>>,
+        converge_claimed: &Mutex<std::collections::HashSet<String>>,
         prior: &[Outcome],
         unit_path: &[String],
         retry: &RetryConfig,
@@ -929,26 +950,46 @@ impl Foreman {
         // interleave their reservations (ADR 0034 §3). The WAL grouping predicates
         // (`has_terminal`/`next_reversible`/`reversed_after`, `wal::cancelled_dones`)
         // key on `(step_ord, action)` and depend on it.
-        let base_ord = next_ord.fetch_add(ops.len() as u64, Ordering::SeqCst);
-        let mut classes: Vec<StepClass> = Vec::with_capacity(ops.len());
-        for (offset, op) in ops.iter().enumerate() {
-            let class = self.enact_or_credit(
-                reconcile_id,
-                base_ord + offset as u64,
-                op,
-                shared[offset],
-                succeeded,
-                batch_installed,
-                prior,
-                unit_path,
-                1,
-            )?;
-            classes.push(class);
+        let mut restarts = declared_restarts(ops);
+        let restart_count = restarts.len();
+        let base_ord = next_ord.fetch_add((ops.len() + 2 * restart_count) as u64, Ordering::SeqCst);
+        let restart_ord = |k: usize| base_ord + (ops.len() + k) as u64;
+        let restored_ord = |k: usize| base_ord + (ops.len() + restart_count + k) as u64;
+        let schedule = unit_schedule(ops.len(), &restarts);
+        let mut classes: Vec<StepClass> = vec![StepClass::Ok; ops.len()];
+        for step in &schedule {
+            match *step {
+                UnitStep::Glyph(offset) => {
+                    classes[offset] = self.enact_or_credit(
+                        reconcile_id,
+                        base_ord + offset as u64,
+                        &ops[offset],
+                        shared[offset],
+                        succeeded,
+                        batch_installed,
+                        converge_claimed,
+                        prior,
+                        unit_path,
+                        1,
+                    )?;
+                }
+                UnitStep::Restart(k) => {
+                    restarts[k].class = self.enact_declared_restart(
+                        reconcile_id,
+                        restart_ord(k),
+                        &restarts[k].unit,
+                        &classes[restarts[k].service_offset],
+                        unit_path,
+                        1,
+                    )?;
+                }
+            }
         }
         let mut round = 1u32;
         loop {
             let remaining = remaining_ops(ops, &classes);
-            if remaining.is_empty() {
+            let remaining_restarts = remaining_restarts(&restarts, &remaining);
+            if remaining.is_empty() && remaining_restarts.is_empty() {
                 break;
             }
             if round + 1 > retry.max_attempts {
@@ -971,25 +1012,48 @@ impl Foreman {
                 self.progress
                     .set_retry(reconcile_id, &ops[*offset as usize].key(), delay);
             }
+            for k in &remaining_restarts {
+                self.progress
+                    .set_retry(reconcile_id, &restart_key(&restarts[*k].unit), delay);
+            }
             std::thread::sleep(delay);
             round += 1;
-            for offset in remaining {
-                let op = &ops[offset as usize];
-                self.progress.clear_retry(reconcile_id, &op.key());
-                classes[offset as usize] = self.enact_or_credit(
-                    reconcile_id,
-                    base_ord + offset,
-                    op,
-                    shared[offset as usize],
-                    succeeded,
-                    batch_installed,
-                    prior,
-                    unit_path,
-                    round,
-                )?;
+            for step in &schedule {
+                match *step {
+                    UnitStep::Glyph(offset) if remaining.contains(&(offset as u64)) => {
+                        let op = &ops[offset];
+                        self.progress.clear_retry(reconcile_id, &op.key());
+                        classes[offset] = self.enact_or_credit(
+                            reconcile_id,
+                            base_ord + offset as u64,
+                            op,
+                            shared[offset],
+                            succeeded,
+                            batch_installed,
+                            converge_claimed,
+                            prior,
+                            unit_path,
+                            round,
+                        )?;
+                    }
+                    UnitStep::Restart(k) if remaining_restarts.contains(&k) => {
+                        self.progress
+                            .clear_retry(reconcile_id, &restart_key(&restarts[k].unit));
+                        restarts[k].class = self.enact_declared_restart(
+                            reconcile_id,
+                            restart_ord(k),
+                            &restarts[k].unit,
+                            &classes[restarts[k].service_offset],
+                            unit_path,
+                            round,
+                        )?;
+                    }
+                    _ => {}
+                }
             }
         }
         let mut failures = unit_failures(ops, &classes, unit_path, round);
+        failures.extend(restart_failures(&restarts, unit_path, round));
         for f in &mut failures {
             error!(
                 glyph_key = %f.glyph_key,
@@ -1000,13 +1064,40 @@ impl Foreman {
             );
             if let Some(op) = ops.iter().find(|o| o.key() == f.glyph_key) {
                 f.details = self.reconciler.diagnose(op.glyph());
+            } else if let Some(restart) = restarts
+                .iter()
+                .find(|r| restart_key(&r.unit) == f.glyph_key)
+            {
+                f.details = self.reconciler.diagnose(&Glyph::SystemdService {
+                    unit: restart.unit.clone(),
+                });
             }
         }
         let has_failures = !failures.is_empty();
         let rolled_back = has_failures && retry.on_exhaust == OnExhaustConfig::Rollback;
+        let mut restored = Vec::new();
         if rolled_back {
             self.rollback_unit(reconcile_id, unit_path)?;
+            let steps: Vec<WalStep> = self
+                .planroom
+                .wal_steps_for(reconcile_id)?
+                .into_iter()
+                .filter(|s| s.unit_path == unit_path)
+                .collect();
+            restored = self.restart_onto_restored_config(reconcile_id, &steps, |_, unit| {
+                restored_ord(
+                    restarts
+                        .iter()
+                        .position(|restart| restart.unit == unit)
+                        .expect("a unit restored after rollback is one this leaf restarted"),
+                )
+            })?;
         }
+        failures.extend(
+            restored
+                .iter()
+                .filter_map(|restart| restart.failure_in(unit_path)),
+        );
         let outcome = if !has_failures {
             UnitOutcome::Settled
         } else if rolled_back {
@@ -1014,7 +1105,18 @@ impl Foreman {
         } else {
             UnitOutcome::Partial
         };
-        let glyphs = glyph_lines(ops, &classes, rolled_back, round);
+        let mut op_lines = glyph_lines(ops, &classes, rolled_back, round).into_iter();
+        let glyphs = schedule
+            .iter()
+            .filter_map(|step| match *step {
+                UnitStep::Glyph(_) => op_lines.next(),
+                UnitStep::Restart(k) => restarts[k]
+                    .class
+                    .as_ref()
+                    .map(|class| restart_line(&restarts[k].unit, class, round)),
+            })
+            .chain(restored.iter().map(RestoredRestart::line))
+            .collect();
         Ok(UnitResult {
             unit_path: unit_path.to_vec(),
             glyphs,
@@ -1027,6 +1129,133 @@ impl Foreman {
                 .collect(),
             outcome,
         })
+    }
+
+    fn enact_declared_restart(
+        &self,
+        reconcile_id: u64,
+        ord: u64,
+        unit: &str,
+        service: &StepClass,
+        unit_path: &[String],
+        round: u32,
+    ) -> Result<Option<StepClass>> {
+        if matches!(service, StepClass::Failed(..)) {
+            return Ok(None);
+        }
+        let steps = self.planroom.wal_steps_for(reconcile_id)?;
+        let cancelled = crate::wal::cancelled_dones(&steps);
+        let config_changed = steps.iter().any(|step| {
+            step.unit_path == unit_path
+                && step.action == WalAction::Apply
+                && step.state == WalStepState::Done
+                && step.changed == Some(true)
+                && !cancelled.contains(&step.seq)
+                && configured_unit(&step.op).as_deref() == Some(unit)
+        });
+        if !config_changed {
+            return Ok(None);
+        }
+        let key = restart_key(unit);
+        info!(unit = %unit, "restart onto changed config");
+        self.progress.record(
+            reconcile_id,
+            EventLevel::Info,
+            unit_path,
+            &key,
+            &format!("restart {unit}"),
+        );
+        let class = match self.journaled_restart(reconcile_id, ord, &key, unit, unit_path)? {
+            Ok(()) => StepClass::Ok,
+            Err(e) => {
+                let class = classify(e);
+                log_step_failure(&key, round, &class);
+                self.record_failure(reconcile_id, unit_path, &key, &class);
+                class
+            }
+        };
+        Ok(Some(class))
+    }
+
+    fn journaled_restart(
+        &self,
+        reconcile_id: u64,
+        ord: u64,
+        key: &str,
+        unit: &str,
+        unit_path: &[String],
+    ) -> Result<crate::reconciler::EnactResult<()>> {
+        let op = restart_op(unit);
+        self.planroom.append_wal_step(
+            reconcile_id,
+            ord,
+            key,
+            WalAction::Restart,
+            WalStepState::Intended,
+            &op,
+            Some(&Inverse::Nothing),
+            None,
+            unit_path,
+        )?;
+        let restarted = self.reconciler.restart_unit(unit);
+        let state = match restarted {
+            Ok(()) => WalStepState::Done,
+            Err(_) => WalStepState::Failed,
+        };
+        self.planroom.append_wal_step(
+            reconcile_id,
+            ord,
+            key,
+            WalAction::Restart,
+            state,
+            &op,
+            Some(&Inverse::Nothing),
+            Some(false),
+            unit_path,
+        )?;
+        Ok(restarted)
+    }
+
+    fn restart_onto_restored_config(
+        &self,
+        reconcile_id: u64,
+        steps: &[WalStep],
+        ord_of: impl Fn(usize, &str) -> u64,
+    ) -> Result<Vec<RestoredRestart>> {
+        let mut restored = Vec::new();
+        for (n, (unit_path, unit)) in restarts_onto_restored_config(steps).into_iter().enumerate() {
+            let key = restored_restart_key(&unit);
+            let restarted =
+                self.journaled_restart(reconcile_id, ord_of(n, &unit), &key, &unit, &unit_path)?;
+            let failure = match restarted {
+                Ok(()) => {
+                    info!(unit = %unit, "restart onto restored config");
+                    self.progress.record(
+                        reconcile_id,
+                        EventLevel::Info,
+                        &unit_path,
+                        &key,
+                        &format!("restart {unit} onto restored config"),
+                    );
+                    None
+                }
+                Err(EnactError::Fatal(reason)) | Err(EnactError::Retryable(reason)) => {
+                    let message =
+                        format!("could not restart {unit} onto the restored config: {reason}");
+                    error!(unit = %unit, reason = %reason, "restart onto restored config failed");
+                    self.progress.record(
+                        reconcile_id,
+                        EventLevel::Error,
+                        &unit_path,
+                        &key,
+                        &message,
+                    );
+                    Some(message)
+                }
+            };
+            restored.push(RestoredRestart { unit, failure });
+        }
+        Ok(restored)
     }
 
     /// Route one op down exactly one of four branches, tried in this order — the
@@ -1079,10 +1308,23 @@ impl Foreman {
         shared: bool,
         succeeded: &Mutex<std::collections::HashSet<(String, ContentId)>>,
         batch_installed: &Mutex<std::collections::HashSet<String>>,
+        converge_claimed: &Mutex<std::collections::HashSet<String>>,
         prior: &[Outcome],
         unit_path: &[String],
         round: u32,
     ) -> Result<StepClass> {
+        if let GlyphOp::Noop {
+            glyph: Glyph::SystemdService { unit },
+            ..
+        } = op
+        {
+            let is_first_declarer =
+                round > 1 || converge_claimed.lock().unwrap().insert(unit.clone());
+            if !is_first_declarer {
+                debug!(key = %op.key(), "noop; another unit converges this service");
+                return Ok(StepClass::Ok);
+            }
+        }
         if matches!(op, GlyphOp::Noop { .. }) {
             return self.enact_one(reconcile_id, ord, op, prior, unit_path, round);
         }
@@ -1227,6 +1469,10 @@ impl Foreman {
         round: u32,
     ) -> Result<StepClass> {
         match op {
+            GlyphOp::Noop {
+                glyph: Glyph::SystemdService { unit },
+                ..
+            } => self.enact_converge(reconcile_id, ord, op, unit, unit_path, round),
             GlyphOp::Noop { .. } => {
                 debug!(key = %op.key(), "noop");
                 Ok(StepClass::Ok)
@@ -1367,6 +1613,76 @@ impl Foreman {
         }
     }
 
+    fn enact_converge(
+        &self,
+        reconcile_id: u64,
+        ord: u64,
+        op: &GlyphOp,
+        unit: &str,
+        unit_path: &[String],
+        round: u32,
+    ) -> Result<StepClass> {
+        let key = format!("converge:{unit}");
+        let service_key = op.key();
+        let mut sink = |level: EventLevel, line: &str| {
+            self.progress.record_kind(
+                reconcile_id,
+                level,
+                EventKind::Cmd,
+                unit_path,
+                &service_key,
+                line,
+            );
+        };
+        let converged = self.reconciler.converge_service(unit, &mut sink);
+        if let Ok(false) = converged {
+            debug!(key = %op.key(), "noop");
+            return Ok(StepClass::Ok);
+        }
+        self.planroom.append_wal_step(
+            reconcile_id,
+            ord,
+            &key,
+            WalAction::Converge,
+            WalStepState::Intended,
+            op,
+            Some(&Inverse::Nothing),
+            None,
+            unit_path,
+        )?;
+        let (state, class) = match converged {
+            Ok(_) => {
+                info!(key = %op.key(), "start");
+                self.progress.record(
+                    reconcile_id,
+                    EventLevel::Info,
+                    unit_path,
+                    &service_key,
+                    &format!("start {service_key}"),
+                );
+                (WalStepState::Done, StepClass::Started)
+            }
+            Err(e) => {
+                let class = classify(e);
+                log_step_failure(&service_key, round, &class);
+                self.record_failure(reconcile_id, unit_path, &service_key, &class);
+                (WalStepState::Failed, class)
+            }
+        };
+        self.planroom.append_wal_step(
+            reconcile_id,
+            ord,
+            &key,
+            WalAction::Converge,
+            state,
+            op,
+            Some(&Inverse::Nothing),
+            Some(false),
+            unit_path,
+        )?;
+        Ok(class)
+    }
+
     /// One bracketed `reverse`: append `Intended` carrying the prior outcome's
     /// inverse (the state to restore), reverse **once**, then append
     /// `Done`/`Failed`. Same intent-before ordering, single call, and immediate
@@ -1442,7 +1758,9 @@ impl Foreman {
         let (level, reason) = match class {
             StepClass::Failed(RetryClass::Retryable, m) => (EventLevel::Warn, m.clone()),
             StepClass::Failed(RetryClass::Fatal, m) => (EventLevel::Error, m.clone()),
-            StepClass::Ok | StepClass::Credited => (EventLevel::Info, String::new()),
+            StepClass::Ok | StepClass::Credited | StepClass::Started => {
+                (EventLevel::Info, String::new())
+            }
         };
         self.progress
             .record(reconcile_id, level, unit_path, glyph_key, &reason);
@@ -1523,6 +1841,7 @@ impl Foreman {
         let steps = self.planroom.wal_steps_for(reconcile_id)?;
         let cancelled = crate::wal::cancelled_dones(&steps);
         let notifies_by_path = desired.notifies_by_path();
+        let handled_in_unit = declared_services_by_leaf(desired);
         let mut structural: Vec<(String, String)> = Vec::new();
         let mut notified: Vec<(String, String)> = Vec::new();
         for step in &steps {
@@ -1530,8 +1849,11 @@ impl Foreman {
                 continue;
             }
             if !cancelled.contains(&step.seq) {
-                if let Some(unit) =
-                    changed_file_path(&step.op).and_then(|path| unit_for_config_file(&path))
+                if let Some(unit) = changed_file_path(&step.op)
+                    .and_then(|path| unit_for_config_file(&path))
+                    .filter(|unit| {
+                        !handled_in_unit.contains(&(step.unit_path.clone(), unit.clone()))
+                    })
                 {
                     structural.push((unit, step.glyph_key.clone()));
                 }
@@ -1572,7 +1894,7 @@ impl Foreman {
         let mut failures: Vec<GlyphFailure> = Vec::new();
         for (n, reload) in reloads.into_iter().enumerate() {
             let (action, key) = match reload.kind {
-                ReloadKind::Restart => (WalAction::Restart, format!("restart:{}", reload.unit)),
+                ReloadKind::Restart => (WalAction::Restart, restart_key(&reload.unit)),
                 ReloadKind::ReloadOrRestart => {
                     (WalAction::Reload, format!("reload:{}", reload.unit))
                 }
@@ -1740,8 +2062,8 @@ impl Foreman {
         let undone = match target.action {
             WalAction::Apply => self.reconciler.reverse(&outcome),
             WalAction::Reverse => self.reconciler.apply(target.op.glyph(), cid).map(|_| ()),
-            WalAction::Restart | WalAction::Reload => {
-                unreachable!("a Restart or Reload step is never reversible")
+            WalAction::Restart | WalAction::Reload | WalAction::Converge => {
+                unreachable!("a Restart, Reload, or Converge step is never reversible")
             }
         };
         if let Err(e) = undone {
@@ -1813,6 +2135,11 @@ impl Foreman {
         }
         self.redrive_intended(&attempt)?;
         self.rollback_attempt(attempt.reconcile_id)?;
+        let steps = self.planroom.wal_steps_for(attempt.reconcile_id)?;
+        let next_ord = steps.iter().map(|s| s.step_ord + 1).max().unwrap_or(0);
+        self.restart_onto_restored_config(attempt.reconcile_id, &steps, |n, _| {
+            next_ord + n as u64
+        })?;
         self.planroom
             .set_attempt_phase(attempt.reconcile_id, AttemptPhase::RolledBack)?;
         self.cache_applied_state()
@@ -1846,6 +2173,9 @@ impl Foreman {
                     };
                     self.reconciler.reverse(&outcome).map(|_| None)
                 }
+                WalAction::Restart if is_in_unit_restart(step) => Err(EnactError::Fatal(
+                    "interrupted; recovery rolls the unit back instead".to_string(),
+                )),
                 WalAction::Restart => match step.op.glyph() {
                     Glyph::SystemdService { unit } => {
                         self.reconciler.restart_unit(unit).map(|_| None)
@@ -1855,6 +2185,15 @@ impl Foreman {
                 WalAction::Reload => match step.op.glyph() {
                     Glyph::SystemdService { unit } => {
                         self.reconciler.try_reload_or_restart(unit).map(|_| None)
+                    }
+                    _ => Ok(None),
+                },
+                WalAction::Converge => match step.op.glyph() {
+                    Glyph::SystemdService { unit } => {
+                        let mut discard = |_: EventLevel, _: &str| {};
+                        self.reconciler
+                            .converge_service(unit, &mut discard)
+                            .map(|_| None)
                     }
                     _ => Ok(None),
                 },
@@ -1869,7 +2208,9 @@ impl Foreman {
                         WalAction::Reverse => {
                             (step.inverse.clone().unwrap_or(Inverse::Nothing), true)
                         }
-                        WalAction::Restart | WalAction::Reload => (Inverse::Nothing, false),
+                        WalAction::Restart | WalAction::Reload | WalAction::Converge => {
+                            (Inverse::Nothing, false)
+                        }
                     };
                     self.planroom.append_wal_step(
                         attempt.reconcile_id,
@@ -2369,7 +2710,12 @@ fn glyph_lines(
     ops.iter()
         .zip(classes.iter())
         .map(|(op, class)| {
-            let action = glyph_action_of(op);
+            let action = match (op, class) {
+                (_, StepClass::Started) | (GlyphOp::Noop { .. }, StepClass::Failed(..)) => {
+                    GlyphAction::Start
+                }
+                _ => glyph_action_of(op),
+            };
             let (outcome, attempts, message) = match (class, action) {
                 (StepClass::Failed(retry_class, msg), _) => {
                     let attempts = match retry_class {
@@ -2383,6 +2729,7 @@ fn glyph_lines(
                 (StepClass::Ok, _) => (GlyphOutcome::Applied, 1, None),
                 (StepClass::Credited, _) if rolled_back => (GlyphOutcome::RolledBack, 1, None),
                 (StepClass::Credited, _) => (GlyphOutcome::Credited, 1, None),
+                (StepClass::Started, _) => (GlyphOutcome::Applied, 1, None),
             };
             GlyphLine {
                 glyph_key: op.key(),
@@ -2438,7 +2785,7 @@ fn log_step_failure(glyph_key: &str, round: u32, class: &StepClass) {
         StepClass::Failed(RetryClass::Fatal, msg) => {
             error!(glyph_key, round, class = "fatal", reason = %msg, "enact failed; not retryable");
         }
-        StepClass::Ok | StepClass::Credited => {}
+        StepClass::Ok | StepClass::Credited | StepClass::Started => {}
     }
 }
 
@@ -2542,7 +2889,9 @@ fn applied_cid_of(op: &GlyphOp, action: WalAction) -> ContentId {
             new_cid, old_cid, ..
         } => match action {
             WalAction::Reverse => *old_cid,
-            WalAction::Apply | WalAction::Restart | WalAction::Reload => *new_cid,
+            WalAction::Apply | WalAction::Restart | WalAction::Reload | WalAction::Converge => {
+                *new_cid
+            }
         },
     }
 }
@@ -2627,6 +2976,257 @@ pub(crate) fn resolve_retry(
         }
     }
     cfg
+}
+
+struct DeclaredRestart {
+    unit: String,
+    service_offset: usize,
+    configured_by: Vec<usize>,
+    class: Option<StepClass>,
+}
+
+impl DeclaredRestart {
+    fn runs_after(&self) -> usize {
+        self.configured_by
+            .iter()
+            .copied()
+            .fold(self.service_offset, usize::max)
+    }
+
+    fn depends_on(&self) -> impl Iterator<Item = usize> + '_ {
+        std::iter::once(self.service_offset).chain(self.configured_by.iter().copied())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum UnitStep {
+    Glyph(usize),
+    Restart(usize),
+}
+
+fn declared_restarts(ops: &[GlyphOp]) -> Vec<DeclaredRestart> {
+    let mut restarts: Vec<DeclaredRestart> = Vec::new();
+    for (service_offset, op) in ops.iter().enumerate() {
+        let Glyph::SystemdService { unit } = op.glyph() else {
+            continue;
+        };
+        if matches!(op, GlyphOp::Remove { .. }) || restarts.iter().any(|r| &r.unit == unit) {
+            continue;
+        }
+        let configured_by: Vec<usize> = ops
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| configured_unit(candidate).as_deref() == Some(unit.as_str()))
+            .map(|(offset, _)| offset)
+            .collect();
+        if configured_by.is_empty() {
+            continue;
+        }
+        restarts.push(DeclaredRestart {
+            unit: unit.clone(),
+            service_offset,
+            configured_by,
+            class: None,
+        });
+    }
+    restarts
+}
+
+fn configured_unit(op: &GlyphOp) -> Option<String> {
+    match op {
+        GlyphOp::Install { .. } | GlyphOp::Replace { .. } => {
+            changed_file_path(op).and_then(|path| unit_for_config_file(&path))
+        }
+        GlyphOp::Remove { .. } | GlyphOp::Noop { .. } => None,
+    }
+}
+
+fn unit_schedule(op_count: usize, restarts: &[DeclaredRestart]) -> Vec<UnitStep> {
+    let mut schedule = Vec::with_capacity(op_count + restarts.len());
+    for offset in 0..op_count {
+        schedule.push(UnitStep::Glyph(offset));
+        schedule.extend(
+            restarts
+                .iter()
+                .enumerate()
+                .filter(|(_, restart)| restart.runs_after() == offset)
+                .map(|(k, _)| UnitStep::Restart(k)),
+        );
+    }
+    schedule
+}
+
+fn remaining_restarts(restarts: &[DeclaredRestart], remaining_ops: &[u64]) -> Vec<usize> {
+    restarts
+        .iter()
+        .enumerate()
+        .filter(|(_, restart)| {
+            matches!(
+                restart.class,
+                Some(StepClass::Failed(RetryClass::Retryable, _))
+            ) || restart
+                .depends_on()
+                .any(|offset| remaining_ops.contains(&(offset as u64)))
+        })
+        .map(|(k, _)| k)
+        .collect()
+}
+
+fn restart_failures(
+    restarts: &[DeclaredRestart],
+    unit_path: &[String],
+    rounds: u32,
+) -> Vec<UnitFailure> {
+    restarts
+        .iter()
+        .filter_map(|restart| {
+            let Some(StepClass::Failed(retry_class, message)) = &restart.class else {
+                return None;
+            };
+            let (class, attempts) = match retry_class {
+                RetryClass::Fatal => (FailClass::Fatal, 1),
+                RetryClass::Retryable => (FailClass::RetriesExhausted, rounds),
+            };
+            Some(UnitFailure {
+                glyph_key: restart_key(&restart.unit),
+                unit_path: unit_path.to_vec(),
+                phase: Phase::Enact,
+                class,
+                attempts,
+                message: message.clone(),
+                rolled_back: false,
+                details: None,
+            })
+        })
+        .collect()
+}
+
+fn restart_line(unit: &str, class: &StepClass, rounds: u32) -> GlyphLine {
+    let (outcome, attempts, message) = match class {
+        StepClass::Failed(RetryClass::Fatal, message) => {
+            (GlyphOutcome::Failed, 1, Some(message.clone()))
+        }
+        StepClass::Failed(RetryClass::Retryable, message) => {
+            (GlyphOutcome::Failed, rounds, Some(message.clone()))
+        }
+        StepClass::Ok | StepClass::Credited | StepClass::Started => {
+            (GlyphOutcome::Applied, 1, None)
+        }
+    };
+    GlyphLine {
+        glyph_key: restart_key(unit),
+        action: GlyphAction::Restart,
+        outcome,
+        attempts,
+        message,
+    }
+}
+
+struct RestoredRestart {
+    unit: String,
+    failure: Option<String>,
+}
+
+impl RestoredRestart {
+    fn line(&self) -> GlyphLine {
+        GlyphLine {
+            glyph_key: restored_restart_key(&self.unit),
+            action: GlyphAction::Restart,
+            outcome: match self.failure {
+                None => GlyphOutcome::Applied,
+                Some(_) => GlyphOutcome::Failed,
+            },
+            attempts: 1,
+            message: self.failure.clone(),
+        }
+    }
+
+    fn failure_in(&self, unit_path: &[String]) -> Option<UnitFailure> {
+        self.failure.as_ref().map(|message| UnitFailure {
+            glyph_key: restored_restart_key(&self.unit),
+            unit_path: unit_path.to_vec(),
+            phase: Phase::Reverse,
+            class: FailClass::Fatal,
+            attempts: 1,
+            message: message.clone(),
+            rolled_back: true,
+            details: None,
+        })
+    }
+}
+
+fn restored_restart_key(unit: &str) -> String {
+    format!("restart-restored:{unit}")
+}
+
+pub(crate) fn restart_key(unit: &str) -> String {
+    format!("restart:{unit}")
+}
+
+fn restart_op(unit: &str) -> GlyphOp {
+    let glyph = Glyph::SystemdService {
+        unit: unit.to_string(),
+    };
+    GlyphOp::Noop {
+        cid: scroll_format::content_id_of_glyph(&glyph),
+        glyph,
+    }
+}
+
+fn declared_services_by_leaf(
+    desired: &Scroll,
+) -> std::collections::BTreeSet<(Vec<String>, String)> {
+    desired
+        .leaf_units()
+        .into_iter()
+        .flat_map(|leaf| {
+            leaf.glyphs
+                .iter()
+                .filter_map(|glyph| match glyph {
+                    Glyph::SystemdService { unit } => Some((leaf.path.clone(), unit.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn is_in_unit_restart(step: &WalStep) -> bool {
+    step.action == WalAction::Restart
+        && step.unit_path.last().map(String::as_str) != Some(RELOADS_SEGMENT)
+}
+
+fn restarted_in_unit(steps: &[WalStep]) -> std::collections::BTreeSet<(Vec<String>, String)> {
+    steps
+        .iter()
+        .filter(|step| is_in_unit_restart(step))
+        .filter_map(|step| match step.op.glyph() {
+            Glyph::SystemdService { unit } => Some((step.unit_path.clone(), unit.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn restarts_onto_restored_config(
+    steps: &[WalStep],
+) -> std::collections::BTreeSet<(Vec<String>, String)> {
+    restarted_in_unit(steps)
+        .into_iter()
+        .filter(|(unit_path, unit)| {
+            steps.iter().any(|step| {
+                &step.unit_path == unit_path
+                    && step.action == WalAction::Apply
+                    && step.state == WalStepState::Reversed
+                    && configured_unit(&step.op).as_deref() == Some(unit.as_str())
+            }) && !steps.iter().any(|step| {
+                &step.unit_path == unit_path
+                    && step.action == WalAction::Apply
+                    && step.state == WalStepState::Reversed
+                    && matches!(step.op, GlyphOp::Install { .. })
+                    && unit_defined_by(step.op.glyph()).as_deref() == Some(unit.as_str())
+            })
+        })
+        .collect()
 }
 
 fn changed_file_path(op: &GlyphOp) -> Option<String> {
@@ -2778,6 +3378,7 @@ fn merge_reloads(
 /// them, so a teardown plan never predicts a restart of the unit it is deleting.
 fn predicted_reloads(desired: &Scroll, placed: &[(Vec<String>, GlyphOp)]) -> Vec<PredictedReload> {
     let notifies_by_path = desired.notifies_by_path();
+    let handled_in_unit = declared_services_by_leaf(desired);
     let mut structural: Vec<(String, String)> = Vec::new();
     let mut notified: Vec<(String, String)> = Vec::new();
     let mut gone: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -2788,7 +3389,10 @@ fn predicted_reloads(desired: &Scroll, placed: &[(Vec<String>, GlyphOp)]) -> Vec
         if matches!(op, GlyphOp::Remove { .. }) {
             gone.extend(unit_defined_by(op.glyph()));
         }
-        if let Some(unit) = changed_file_path(op).and_then(|path| unit_for_config_file(&path)) {
+        if let Some(unit) = changed_file_path(op)
+            .and_then(|path| unit_for_config_file(&path))
+            .filter(|unit| !handled_in_unit.contains(&(unit_path.clone(), unit.clone())))
+        {
             structural.push((unit, op.key()));
         }
         for unit in notified_units(&notifies_by_path, unit_path) {
@@ -2812,6 +3416,7 @@ mod tests {
     use crate::reconciler::EnactResult;
     use crate::report::{FailClassReport, TopOutcome, UnitOutcome};
     use crate::secrets::Keyring;
+    use scroll_format::testing::{apt, branch, directory, file, leaf, manifest_of};
     use scroll_format::{Glyph, Manifest, OnExhaust, Policy};
     use std::collections::BTreeMap;
     use std::sync::atomic::AtomicUsize;
@@ -3138,77 +3743,6 @@ mod tests {
         f.rec.present_keys()
     }
 
-    fn apt(name: &str) -> Glyph {
-        Glyph::AptPackage { name: name.into() }
-    }
-
-    fn unit_file(path: &str, contents: &str) -> Glyph {
-        Glyph::Filesystem {
-            path: path.into(),
-            entry: Entry::File {
-                contents: contents.into(),
-                perms: scroll_format::Perms {
-                    mode: 0o644,
-                    owner: None,
-                    group: None,
-                },
-            },
-        }
-    }
-
-    fn directory(path: &str) -> Glyph {
-        Glyph::Filesystem {
-            path: path.into(),
-            entry: Entry::Directory {
-                perms: scroll_format::Perms {
-                    mode: 0o755,
-                    owner: None,
-                    group: None,
-                },
-            },
-        }
-    }
-
-    fn manifest(scrolls: Vec<Scroll>) -> Vec<u8> {
-        scroll_format::to_bytes(&Manifest::from_scrolls(scrolls, "test"))
-    }
-
-    fn scroll(host: &str, glyphs: Vec<Glyph>) -> Scroll {
-        Scroll {
-            name: host.into(),
-            policy: None,
-            notifies: vec![],
-            contents: Contents::Glyphs(glyphs),
-        }
-    }
-
-    fn leaf_scroll(name: &str, glyphs: Vec<Glyph>) -> Scroll {
-        Scroll {
-            name: name.into(),
-            policy: None,
-            notifies: vec![],
-            contents: Contents::Glyphs(glyphs),
-        }
-    }
-
-    fn leaf_scroll_with_policy(name: &str, policy: Policy, glyphs: Vec<Glyph>) -> Scroll {
-        Scroll {
-            name: name.into(),
-            policy: Some(policy),
-            notifies: vec![],
-            contents: Contents::Glyphs(glyphs),
-        }
-    }
-
-    fn branch_scroll(name: &str, groups: Vec<Scroll>) -> Scroll {
-        Scroll {
-            name: name.into(),
-            policy: None,
-            notifies: vec![],
-            contents: Contents::Groups(groups),
-        }
-    }
-
     // --- Task 4: best-effort within a unit; sibling isolation ---
 
     #[test]
@@ -3219,7 +3753,7 @@ mod tests {
             base_delay_ms: 0,
             ..Default::default()
         });
-        let scroll = leaf_scroll("unit", vec![apt("bad"), apt("good")]);
+        let scroll = leaf("unit", vec![apt("bad"), apt("good")]);
         let report = foreman.apply_scroll(scroll).unwrap();
         assert_eq!(report.units.len(), 1);
         assert_eq!(report.units[0].failures.len(), 1);
@@ -3231,11 +3765,11 @@ mod tests {
     fn one_unit_failing_leaves_a_sibling_unit_settled() {
         let reconciler = ScriptedReconciler::new().fatal_on("apt:bad").ok_default();
         let foreman = foreman_with(reconciler);
-        let scroll = branch_scroll(
+        let scroll = branch(
             "host",
             vec![
-                leaf_scroll("broken", vec![apt("bad")]),
-                leaf_scroll("healthy", vec![apt("good")]),
+                leaf("broken", vec![apt("bad")]),
+                leaf("healthy", vec![apt("good")]),
             ],
         );
         let report = foreman.apply_scroll(scroll).unwrap();
@@ -3252,12 +3786,9 @@ mod tests {
     fn prepare_runs_once_before_any_unit_enact() {
         let reconciler = ScriptedReconciler::new().ok_default();
         let foreman = foreman_with(reconciler);
-        let scroll = branch_scroll(
+        let scroll = branch(
             "host",
-            vec![
-                leaf_scroll("a", vec![apt("podman")]),
-                leaf_scroll("b", vec![apt("htop")]),
-            ],
+            vec![leaf("a", vec![apt("podman")]), leaf("b", vec![apt("htop")])],
         );
         foreman.apply_scroll(scroll).unwrap();
         let events = foreman.rec.events();
@@ -3290,9 +3821,7 @@ mod tests {
             jitter_fraction: 0.0,
             ..Default::default()
         });
-        let report = foreman
-            .apply_scroll(leaf_scroll("u", vec![apt("flaky")]))
-            .unwrap();
+        let report = foreman.apply_scroll(leaf("u", vec![apt("flaky")])).unwrap();
         assert!(report.units[0].failures.is_empty());
         assert!(applied_keys(&foreman).contains(&"apt:flaky".to_string()));
     }
@@ -3326,7 +3855,7 @@ mod tests {
             ..Default::default()
         });
         let report = foreman
-            .apply_scroll(leaf_scroll("u", vec![apt("doomed")]))
+            .apply_scroll(leaf("u", vec![apt("doomed")]))
             .unwrap();
         assert_eq!(report.units[0].failures.len(), 1);
         assert_eq!(
@@ -3342,11 +3871,11 @@ mod tests {
     fn a_units_rollback_undoes_only_its_own_glyphs() {
         let reconciler = ScriptedReconciler::new().fatal_on("apt:bad").ok_default();
         let foreman = foreman_with(reconciler);
-        let scroll = branch_scroll(
+        let scroll = branch(
             "host",
             vec![
-                leaf_scroll("broken", vec![apt("good-in-broken"), apt("bad")]),
-                leaf_scroll("healthy", vec![apt("healthy-pkg")]),
+                leaf("broken", vec![apt("good-in-broken"), apt("bad")]),
+                leaf("healthy", vec![apt("healthy-pkg")]),
             ],
         );
         let report = foreman.apply_scroll(scroll).unwrap();
@@ -3364,17 +3893,11 @@ mod tests {
     fn a_keep_unit_leaves_its_applied_glyphs() {
         let reconciler = ScriptedReconciler::new().fatal_on("apt:bad").ok_default();
         let foreman = foreman_with(reconciler);
-        let leaf = leaf_scroll_with_policy(
-            "u",
-            Policy {
-                on_exhaust: Some(OnExhaust::Keep),
-                ..Default::default()
-            },
-            vec![apt("kept"), apt("bad")],
-        );
-        let report = foreman
-            .apply_scroll(branch_scroll("host", vec![leaf]))
-            .unwrap();
+        let leaf = leaf("u", vec![apt("kept"), apt("bad")]).with_policy(Policy {
+            on_exhaust: Some(OnExhaust::Keep),
+            ..Default::default()
+        });
+        let report = foreman.apply_scroll(branch("host", vec![leaf])).unwrap();
         assert_eq!(report.units[0].outcome, UnitOutcome::Partial);
         assert!(applied_keys(&foreman).contains(&"apt:kept".to_string()));
         assert!(report.units[0].failures.iter().all(|f| !f.rolled_back));
@@ -3396,19 +3919,17 @@ mod tests {
             on_exhaust: OnExhaustConfig::Rollback,
             ..Default::default()
         });
-        let leaf = leaf_scroll(
+        let leaf = leaf(
             "unit",
             vec![
                 apt("podman"),
-                unit_file("/etc/containers/systemd/fishnet.container", "v1"),
+                file("/etc/containers/systemd/fishnet.container", "v1"),
                 Glyph::SystemdService {
                     unit: "fishnet.service".into(),
                 },
             ],
         );
-        let report = foreman
-            .apply_scroll(branch_scroll("host", vec![leaf]))
-            .unwrap();
+        let report = foreman.apply_scroll(branch("host", vec![leaf])).unwrap();
         let unit = report
             .units
             .iter()
@@ -3451,7 +3972,7 @@ mod tests {
         use crate::report::GlyphOutcome;
         let reconciler = ScriptedReconciler::new().ok_default();
         let foreman = foreman_with(reconciler);
-        let scroll = leaf_scroll("host", vec![apt("podman"), apt("fishnet")]);
+        let scroll = leaf("host", vec![apt("podman"), apt("fishnet")]);
         foreman.apply_scroll(scroll.clone()).unwrap();
         let report = foreman.apply_scroll(scroll).unwrap();
         assert_eq!(report.units.len(), 1);
@@ -3467,12 +3988,9 @@ mod tests {
     fn apply_manifest_returns_a_report_with_units_in_source_order() {
         let reconciler = ScriptedReconciler::new().ok_default();
         let foreman = foreman_with(reconciler);
-        let scroll = branch_scroll(
+        let scroll = branch(
             "host",
-            vec![
-                leaf_scroll("a", vec![apt("one")]),
-                leaf_scroll("b", vec![apt("two")]),
-            ],
+            vec![leaf("a", vec![apt("one")]), leaf("b", vec![apt("two")])],
         );
         let report = foreman.apply_scroll(scroll).unwrap();
         assert_eq!(report.outcome, TopOutcome::Settled);
@@ -3496,13 +4014,7 @@ mod tests {
     #[test]
     fn an_apply_emits_progress_events_for_each_installed_glyph() {
         let f = foreman_with(ScriptedReconciler::new().ok_default());
-        let scroll = Scroll {
-            name: "host".into(),
-            policy: None,
-            notifies: vec![],
-            contents: Contents::Glyphs(vec![apt("nginx"), apt("pg")]),
-        };
-        let bytes = scroll_format::to_bytes(&Manifest::from_scrolls(vec![scroll], "test"));
+        let bytes = manifest_of(vec![leaf("host", vec![apt("nginx"), apt("pg")])]);
         let (id, sel) = f.foreman.ingest(&bytes).unwrap();
         f.foreman.run_reconcile(id, sel).unwrap();
         let events = f.foreman.progress().events_after(id, 0);
@@ -3515,13 +4027,7 @@ mod tests {
     #[test]
     fn a_second_ingest_while_unsettled_is_reconcile_in_progress() {
         let f = foreman_with(ScriptedReconciler::new().ok_default());
-        let scroll = Scroll {
-            name: "host".into(),
-            policy: None,
-            notifies: vec![],
-            contents: Contents::Glyphs(vec![apt("nginx")]),
-        };
-        let bytes = scroll_format::to_bytes(&Manifest::from_scrolls(vec![scroll], "test"));
+        let bytes = manifest_of(vec![leaf("host", vec![apt("nginx")])]);
         let (id, _sel) = f.foreman.ingest(&bytes).unwrap();
         assert_eq!(id, 1);
         let err = f.foreman.ingest(&bytes).unwrap_err();
@@ -3536,12 +4042,9 @@ mod tests {
     fn enacting_one_unit_does_not_remove_a_sibling_units_applied_glyph() {
         let reconciler = ScriptedReconciler::new().ok_default();
         let foreman = foreman_with(reconciler);
-        let scroll = branch_scroll(
+        let scroll = branch(
             "host",
-            vec![
-                leaf_scroll("a", vec![apt("a-pkg")]),
-                leaf_scroll("b", vec![apt("b-pkg")]),
-            ],
+            vec![leaf("a", vec![apt("a-pkg")]), leaf("b", vec![apt("b-pkg")])],
         );
         foreman.apply_scroll(scroll.clone()).unwrap();
         assert!(applied_keys(&foreman).contains(&"apt:b-pkg".to_string()));
@@ -3561,17 +4064,17 @@ mod tests {
     fn a_vanished_unit_glyph_is_removed_under_a_surviving_ancestor() {
         let reconciler = ScriptedReconciler::new().ok_default();
         let foreman = foreman_with(reconciler);
-        let before = branch_scroll(
+        let before = branch(
             "host",
             vec![
-                leaf_scroll("keep", vec![apt("stays")]),
-                leaf_scroll("gone", vec![apt("removed")]),
+                leaf("keep", vec![apt("stays")]),
+                leaf("gone", vec![apt("removed")]),
             ],
         );
         foreman.apply_scroll(before).unwrap();
         assert!(applied_keys(&foreman).contains(&"apt:removed".to_string()));
 
-        let after = branch_scroll("host", vec![leaf_scroll("keep", vec![apt("stays")])]);
+        let after = branch("host", vec![leaf("keep", vec![apt("stays")])]);
         let report = foreman.apply_scroll(after).unwrap();
         assert_eq!(report.outcome, TopOutcome::Settled);
         assert!(!applied_keys(&foreman).contains(&"apt:removed".to_string()));
@@ -3594,16 +4097,16 @@ mod tests {
     #[test]
     fn a_directory_remove_waits_for_a_file_another_unit_left_inside_it() {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
-        let before = branch_scroll(
+        let before = branch(
             "host",
             vec![
-                leaf_scroll("extra", vec![unit_file("/etc/app.d/extra.conf", "v1")]),
-                leaf_scroll("base", vec![directory("/etc/app.d")]),
+                leaf("extra", vec![file("/etc/app.d/extra.conf", "v1")]),
+                leaf("base", vec![directory("/etc/app.d")]),
             ],
         );
         foreman.apply_scroll(before).unwrap();
 
-        let after = branch_scroll("host", vec![leaf_scroll("base", vec![])]);
+        let after = branch("host", vec![leaf("base", vec![])]);
         let report = foreman.apply_scroll(after).unwrap();
 
         assert_eq!(
@@ -3624,16 +4127,16 @@ mod tests {
     #[test]
     fn nested_directory_removes_enact_deepest_first_across_units() {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
-        let before = branch_scroll(
+        let before = branch(
             "host",
             vec![
-                leaf_scroll("inner", vec![directory("/etc/app.d/conf.d")]),
-                leaf_scroll("outer", vec![directory("/etc/app.d")]),
+                leaf("inner", vec![directory("/etc/app.d/conf.d")]),
+                leaf("outer", vec![directory("/etc/app.d")]),
             ],
         );
         foreman.apply_scroll(before).unwrap();
 
-        let after = branch_scroll("host", vec![leaf_scroll("outer", vec![])]);
+        let after = branch("host", vec![leaf("outer", vec![])]);
         foreman.apply_scroll(after).unwrap();
 
         assert_eq!(
@@ -3654,19 +4157,16 @@ mod tests {
     #[test]
     fn a_plan_renders_removes_in_the_order_enact_will_run_them() {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
-        let before = branch_scroll(
+        let before = branch(
             "host",
             vec![
-                leaf_scroll("extra", vec![unit_file("/etc/app.d/extra.conf", "v1")]),
-                leaf_scroll("base", vec![directory("/etc/app.d")]),
+                leaf("extra", vec![file("/etc/app.d/extra.conf", "v1")]),
+                leaf("base", vec![directory("/etc/app.d")]),
             ],
         );
         foreman.apply_scroll(before).unwrap();
 
-        let after = manifest(vec![branch_scroll(
-            "host",
-            vec![leaf_scroll("base", vec![])],
-        )]);
+        let after = manifest_of(vec![branch("host", vec![leaf("base", vec![])])]);
         let planned = foreman.foreman.plan_manifest(&after).unwrap();
         foreman.foreman.apply_manifest(&after).unwrap();
 
@@ -3718,12 +4218,12 @@ mod tests {
             ..Default::default()
         });
         foreman
-            .apply_scroll(leaf_scroll("host", vec![apt("goes")]))
+            .apply_scroll(leaf("host", vec![apt("goes")]))
             .unwrap();
         assert!(applied_keys(&foreman).contains(&"apt:goes".to_string()));
 
         let report = foreman
-            .apply_scroll(leaf_scroll("host", vec![apt("stays")]))
+            .apply_scroll(leaf("host", vec![apt("stays")]))
             .unwrap();
         let removes = report
             .units
@@ -3748,22 +4248,19 @@ mod tests {
             ..Default::default()
         });
         let kept = "file:/etc/app/kept.conf".to_string();
-        let before = branch_scroll(
+        let before = branch(
             "host",
-            vec![leaf_scroll(
+            vec![leaf(
                 "b",
-                vec![unit_file("/etc/app/kept.conf", "v1"), apt("dropped")],
+                vec![file("/etc/app/kept.conf", "v1"), apt("dropped")],
             )],
         );
         foreman.apply_scroll(before).unwrap();
         assert!(applied_keys(&foreman).contains(&kept));
 
-        let after = branch_scroll(
+        let after = branch(
             "host",
-            vec![leaf_scroll(
-                "b",
-                vec![unit_file("/etc/app/kept.conf", "v2")],
-            )],
+            vec![leaf("b", vec![file("/etc/app/kept.conf", "v2")])],
         );
         foreman.apply_scroll(after).unwrap();
         assert!(
@@ -3789,11 +4286,11 @@ mod tests {
                 on_exhaust: OnExhaustConfig::Keep,
             })
             .with_enact_config(EnactConfig { workers: 1 });
-        let scroll = branch_scroll(
+        let scroll = branch(
             "host",
             vec![
-                leaf_scroll("first", vec![apt("one")]),
-                leaf_scroll("second", vec![apt("two")]),
+                leaf("first", vec![apt("one")]),
+                leaf("second", vec![apt("two")]),
             ],
         );
         let report = foreman.apply_scroll(scroll).unwrap();
@@ -3829,7 +4326,7 @@ mod tests {
             on_exhaust: OnExhaustConfig::Rollback,
             ..Default::default()
         });
-        let leaf = leaf_scroll(
+        let leaf = leaf(
             "unit",
             vec![
                 apt("podman"),
@@ -3838,9 +4335,7 @@ mod tests {
                 },
             ],
         );
-        let report = foreman
-            .apply_scroll(branch_scroll("host", vec![leaf]))
-            .unwrap();
+        let report = foreman.apply_scroll(branch("host", vec![leaf])).unwrap();
         let unit = report
             .units
             .iter()
@@ -3885,11 +4380,11 @@ mod tests {
             max_elapsed_ms: 0,
             on_exhaust: OnExhaustConfig::Keep,
         });
-        let scroll = branch_scroll(
+        let scroll = branch(
             "host",
             vec![
-                leaf_scroll("first", vec![apt("one")]),
-                leaf_scroll("second", vec![apt("two")]),
+                leaf("first", vec![apt("one")]),
+                leaf("second", vec![apt("two")]),
             ],
         );
         let report = foreman.apply_scroll(scroll).unwrap();
@@ -3908,16 +4403,14 @@ mod tests {
     fn a_rolled_back_config_file_is_not_restarted_on_settle() {
         let reconciler = ScriptedReconciler::new().fatal_on("apt:bad").ok_default();
         let foreman = foreman_with(reconciler);
-        let leaf = leaf_scroll(
+        let leaf = leaf(
             "unit",
             vec![
-                unit_file("/etc/containers/systemd/registry.container", "v1"),
+                file("/etc/containers/systemd/registry.container", "v1"),
                 apt("bad"),
             ],
         );
-        let report = foreman
-            .apply_scroll(branch_scroll("host", vec![leaf]))
-            .unwrap();
+        let report = foreman.apply_scroll(branch("host", vec![leaf])).unwrap();
         assert_eq!(report.units[0].outcome, UnitOutcome::RolledBack);
         assert!(
             foreman.rec.restarts().is_empty(),
@@ -3945,12 +4438,10 @@ mod tests {
     fn a_notifying_leaf_reloads_its_units_once_a_glyph_changed() {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
         let leaf = notifying(
-            leaf_scroll("nginx", vec![unit_file("/etc/nginx/nginx.conf", "v1")]),
+            leaf("nginx", vec![file("/etc/nginx/nginx.conf", "v1")]),
             &["nginx.service"],
         );
-        foreman
-            .apply_scroll(branch_scroll("host", vec![leaf]))
-            .unwrap();
+        foreman.apply_scroll(branch("host", vec![leaf])).unwrap();
         assert_eq!(foreman.rec.reloads(), vec!["nginx.service".to_string()]);
         assert!(
             foreman.rec.restarts().is_empty(),
@@ -3962,16 +4453,14 @@ mod tests {
     fn a_notifying_leaf_that_changed_nothing_reloads_nothing() {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
         let leaf = notifying(
-            leaf_scroll("nginx", vec![unit_file("/etc/nginx/nginx.conf", "v1")]),
+            leaf("nginx", vec![file("/etc/nginx/nginx.conf", "v1")]),
             &["nginx.service"],
         );
         foreman
-            .apply_scroll(branch_scroll("host", vec![leaf.clone()]))
+            .apply_scroll(branch("host", vec![leaf.clone()]))
             .unwrap();
         foreman.rec.reloads.lock().unwrap().clear();
-        foreman
-            .apply_scroll(branch_scroll("host", vec![leaf]))
-            .unwrap();
+        foreman.apply_scroll(branch("host", vec![leaf])).unwrap();
         assert!(
             foreman.rec.reloads().is_empty(),
             "an all-Noop apply changed nothing, so nothing is notified"
@@ -3981,19 +4470,17 @@ mod tests {
     #[test]
     fn a_branch_notifies_union_down_and_coalesce_to_one_reload() {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
-        let branch = notifying(
-            branch_scroll(
+        let web = notifying(
+            branch(
                 "web",
                 vec![
-                    leaf_scroll("a", vec![unit_file("/etc/nginx/a.conf", "v1")]),
-                    leaf_scroll("b", vec![unit_file("/etc/nginx/b.conf", "v1")]),
+                    leaf("a", vec![file("/etc/nginx/a.conf", "v1")]),
+                    leaf("b", vec![file("/etc/nginx/b.conf", "v1")]),
                 ],
             ),
             &["nginx.service"],
         );
-        foreman
-            .apply_scroll(branch_scroll("host", vec![branch]))
-            .unwrap();
+        foreman.apply_scroll(branch("host", vec![web])).unwrap();
         assert_eq!(
             foreman.rec.reloads(),
             vec!["nginx.service".to_string()],
@@ -4005,15 +4492,10 @@ mod tests {
     fn a_unit_named_by_both_the_heuristic_and_a_notify_is_restarted_not_reloaded() {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
         let leaf = notifying(
-            leaf_scroll(
-                "api",
-                vec![unit_file("/etc/systemd/system/api.service", "v1")],
-            ),
+            leaf("api", vec![file("/etc/systemd/system/api.service", "v1")]),
             &["api.service"],
         );
-        foreman
-            .apply_scroll(branch_scroll("host", vec![leaf]))
-            .unwrap();
+        foreman.apply_scroll(branch("host", vec![leaf])).unwrap();
         assert_eq!(foreman.rec.restarts(), vec!["api.service".to_string()]);
         assert!(
             foreman.rec.reloads().is_empty(),
@@ -4025,12 +4507,10 @@ mod tests {
     fn the_reload_set_is_enacted_in_unit_name_order() {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
         let leaf = notifying(
-            leaf_scroll("app", vec![unit_file("/etc/app/app.conf", "v1")]),
+            leaf("app", vec![file("/etc/app/app.conf", "v1")]),
             &["zebra.service", "middle.service", "alpha.service"],
         );
-        foreman
-            .apply_scroll(branch_scroll("host", vec![leaf]))
-            .unwrap();
+        foreman.apply_scroll(branch("host", vec![leaf])).unwrap();
         assert_eq!(
             foreman.rec.reloads(),
             vec![
@@ -4046,15 +4526,10 @@ mod tests {
     fn reload_brackets_are_reported_under_the_reloads_group_and_never_join_the_applied_set() {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
         let leaf = notifying(
-            leaf_scroll(
-                "nginx",
-                vec![unit_file("/etc/systemd/system/api.service", "v1")],
-            ),
+            leaf("nginx", vec![file("/etc/systemd/system/api.service", "v1")]),
             &["nginx.service"],
         );
-        foreman
-            .apply_scroll(branch_scroll("host", vec![leaf]))
-            .unwrap();
+        foreman.apply_scroll(branch("host", vec![leaf])).unwrap();
         assert_eq!(
             reloads_group(&foreman),
             vec![
@@ -4109,12 +4584,10 @@ mod tests {
         let foreman = foreman_with(ScriptedReconciler::new().failing_reload("nginx.service"))
             .with_enact_config(EnactConfig { workers: 1 });
         let leaf = notifying(
-            leaf_scroll("nginx", vec![unit_file("/etc/nginx/nginx.conf", "v1")]),
+            leaf("nginx", vec![file("/etc/nginx/nginx.conf", "v1")]),
             &["nginx.service"],
         );
-        let cached = foreman
-            .apply_scroll(branch_scroll("host", vec![leaf]))
-            .unwrap();
+        let cached = foreman.apply_scroll(branch("host", vec![leaf])).unwrap();
 
         let reloads = cached.units.last().unwrap();
         assert_eq!(
@@ -4156,12 +4629,10 @@ mod tests {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default())
             .with_enact_config(EnactConfig { workers: 1 });
         let leaf = notifying(
-            leaf_scroll("nginx", vec![unit_file("/etc/nginx/nginx.conf", "v1")]),
+            leaf("nginx", vec![file("/etc/nginx/nginx.conf", "v1")]),
             &["nginx.service"],
         );
-        let cached = foreman
-            .apply_scroll(branch_scroll("host", vec![leaf]))
-            .unwrap();
+        let cached = foreman.apply_scroll(branch("host", vec![leaf])).unwrap();
         assert_eq!(cached.outcome, TopOutcome::Settled);
 
         let id = foreman.foreman.latest_reconcile_id().unwrap().unwrap();
@@ -4181,15 +4652,13 @@ mod tests {
         let reconciler = ScriptedReconciler::new().fatal_on("apt:bad").ok_default();
         let foreman = foreman_with(reconciler);
         let leaf = notifying(
-            leaf_scroll(
+            leaf(
                 "nginx",
-                vec![unit_file("/etc/nginx/nginx.conf", "v1"), apt("bad")],
+                vec![file("/etc/nginx/nginx.conf", "v1"), apt("bad")],
             ),
             &["nginx.service"],
         );
-        let report = foreman
-            .apply_scroll(branch_scroll("host", vec![leaf]))
-            .unwrap();
+        let report = foreman.apply_scroll(branch("host", vec![leaf])).unwrap();
         assert_eq!(report.units[0].outcome, UnitOutcome::RolledBack);
         assert_eq!(
             foreman.rec.reloads(),
@@ -4202,32 +4671,22 @@ mod tests {
     fn a_vanished_units_removes_notify_its_surviving_ancestor() {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
         let before = notifying(
-            branch_scroll(
+            branch(
                 "web",
-                vec![leaf_scroll(
-                    "old",
-                    vec![unit_file("/etc/nginx/old.conf", "v1")],
-                )],
+                vec![leaf("old", vec![file("/etc/nginx/old.conf", "v1")])],
             ),
             &["nginx.service"],
         );
-        foreman
-            .apply_scroll(branch_scroll("host", vec![before]))
-            .unwrap();
+        foreman.apply_scroll(branch("host", vec![before])).unwrap();
         foreman.rec.reloads.lock().unwrap().clear();
         let after = notifying(
-            branch_scroll(
+            branch(
                 "web",
-                vec![leaf_scroll(
-                    "new",
-                    vec![unit_file("/etc/nginx/new.conf", "v1")],
-                )],
+                vec![leaf("new", vec![file("/etc/nginx/new.conf", "v1")])],
             ),
             &["nginx.service"],
         );
-        foreman
-            .apply_scroll(branch_scroll("host", vec![after]))
-            .unwrap();
+        foreman.apply_scroll(branch("host", vec![after])).unwrap();
         assert_eq!(foreman.rec.reloads(), vec!["nginx.service".to_string()]);
     }
 
@@ -4311,17 +4770,17 @@ mod tests {
         })
         .with_enact_config(EnactConfig { workers: 2 });
         let scroll = {
-            let mut s = branch_scroll(
+            let mut s = branch(
                 "host",
                 vec![
-                    leaf_scroll("a", vec![apt("latch-a")]),
-                    leaf_scroll("b", vec![apt("latch-b")]),
+                    leaf("a", vec![apt("latch-a")]),
+                    leaf("b", vec![apt("latch-b")]),
                 ],
             );
             s.name = "host".into();
             s
         };
-        let bytes = manifest(vec![scroll]);
+        let bytes = manifest_of(vec![scroll]);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(f.apply_manifest(&bytes).map(|_| ()));
@@ -4397,15 +4856,15 @@ mod tests {
             ..Default::default()
         })
         .with_enact_config(EnactConfig { workers: 1 });
-        let scroll = branch_scroll(
+        let scroll = branch(
             "host",
             vec![
-                leaf_scroll("a", vec![apt("latch-a")]),
-                leaf_scroll("b", vec![apt("latch-b")]),
-                leaf_scroll("c", vec![apt("latch-c")]),
+                leaf("a", vec![apt("latch-a")]),
+                leaf("b", vec![apt("latch-b")]),
+                leaf("c", vec![apt("latch-c")]),
             ],
         );
-        let report = f.apply_manifest(&manifest(vec![scroll])).unwrap();
+        let report = f.apply_manifest(&manifest_of(vec![scroll])).unwrap();
         assert_eq!(report.units.len(), 3, "every unit still settles serially");
         assert_eq!(
             max.load(std::sync::atomic::Ordering::SeqCst),
@@ -4487,14 +4946,14 @@ mod tests {
             ..Default::default()
         })
         .with_enact_config(EnactConfig { workers: 2 });
-        let scroll = branch_scroll(
+        let scroll = branch(
             "host",
             vec![
-                leaf_scroll("bunit", vec![apt("b-slow")]),
-                leaf_scroll("aunit", vec![apt("a-good"), apt("a-bad")]),
+                leaf("bunit", vec![apt("b-slow")]),
+                leaf("aunit", vec![apt("a-good"), apt("a-bad")]),
             ],
         );
-        let bytes = manifest(vec![scroll]);
+        let bytes = manifest_of(vec![scroll]);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(f.apply_manifest(&bytes));
@@ -4538,9 +4997,9 @@ mod tests {
     fn applies_only_this_hosts_scroll() {
         let rec = Arc::new(Recorder::default());
         let f = foreman("h1", Box::new(rec.clone()));
-        let bytes = manifest(vec![
-            scroll("h1", vec![apt("nginx")]),
-            scroll("h2", vec![apt("other")]),
+        let bytes = manifest_of(vec![
+            leaf("h1", vec![apt("nginx")]),
+            leaf("h2", vec![apt("other")]),
         ]);
         let report = f.apply_manifest(&bytes).unwrap();
 
@@ -4553,7 +5012,7 @@ mod tests {
     fn missing_host_scroll_is_empty_reconcile() {
         let rec = Arc::new(Recorder::default());
         let f = foreman("h1", Box::new(rec.clone()));
-        let bytes = manifest(vec![scroll("h2", vec![apt("other")])]);
+        let bytes = manifest_of(vec![leaf("h2", vec![apt("other")])]);
         f.apply_manifest(&bytes).unwrap();
         assert!(rec.calls().is_empty());
     }
@@ -4562,7 +5021,7 @@ mod tests {
     fn reapplying_same_scroll_is_noop_but_still_journals() {
         let rec = Arc::new(Recorder::default());
         let f = foreman("h1", Box::new(rec.clone()));
-        let bytes = manifest(vec![scroll("h1", vec![apt("nginx")])]);
+        let bytes = manifest_of(vec![leaf("h1", vec![apt("nginx")])]);
         f.apply_manifest(&bytes).unwrap();
         rec.calls.lock().unwrap().clear();
         f.apply_manifest(&bytes).unwrap();
@@ -4574,10 +5033,13 @@ mod tests {
     fn removed_glyph_is_reversed() {
         let rec = Arc::new(Recorder::default());
         let f = foreman("h1", Box::new(rec.clone()));
-        f.apply_manifest(&manifest(vec![scroll("h1", vec![apt("nginx"), apt("pg")])]))
-            .unwrap();
+        f.apply_manifest(&manifest_of(vec![leaf(
+            "h1",
+            vec![apt("nginx"), apt("pg")],
+        )]))
+        .unwrap();
         rec.calls.lock().unwrap().clear();
-        f.apply_manifest(&manifest(vec![scroll("h1", vec![apt("nginx")])]))
+        f.apply_manifest(&manifest_of(vec![leaf("h1", vec![apt("nginx")])]))
             .unwrap();
         assert!(rec.calls().contains(&"reverse apt:pg".to_string()));
     }
@@ -4586,10 +5048,10 @@ mod tests {
     fn empty_scroll_removes_everything() {
         let rec = Arc::new(Recorder::default());
         let f = foreman("h1", Box::new(rec.clone()));
-        f.apply_manifest(&manifest(vec![scroll("h1", vec![apt("nginx")])]))
+        f.apply_manifest(&manifest_of(vec![leaf("h1", vec![apt("nginx")])]))
             .unwrap();
         rec.calls.lock().unwrap().clear();
-        f.apply_manifest(&manifest(vec![scroll("h1", vec![])]))
+        f.apply_manifest(&manifest_of(vec![leaf("h1", vec![])]))
             .unwrap();
         assert_eq!(rec.calls(), vec!["reverse apt:nginx"]);
         assert!(f.applied_state().unwrap().unwrap().outcomes.is_empty());
@@ -4599,7 +5061,7 @@ mod tests {
     fn retryable_failures_are_retried_until_success() {
         let flaky = Arc::new(FlakyThenOk::new(2));
         let f = foreman("h1", Box::new(flaky.clone()));
-        f.apply_manifest(&manifest(vec![scroll("h1", vec![apt("app")])]))
+        f.apply_manifest(&manifest_of(vec![leaf("h1", vec![apt("app")])]))
             .unwrap();
         assert_eq!(*flaky.calls.lock().unwrap(), 3);
     }
@@ -4614,7 +5076,7 @@ mod tests {
         )
         .with_retry_config(retry_config(1));
         let report = f
-            .apply_manifest(&manifest(vec![scroll("h1", vec![apt("app")])]))
+            .apply_manifest(&manifest_of(vec![leaf("h1", vec![apt("app")])]))
             .unwrap();
         assert_eq!(report.outcome, TopOutcome::RolledBack);
         assert_eq!(failing.calls(), 1);
@@ -4625,7 +5087,7 @@ mod tests {
         let failing = Arc::new(Failing::new(EnactError::Retryable));
         let f = foreman("h1", Box::new(failing.clone()));
         let report = f
-            .apply_manifest(&manifest(vec![scroll("h1", vec![apt("app")])]))
+            .apply_manifest(&manifest_of(vec![leaf("h1", vec![apt("app")])]))
             .unwrap();
         assert_eq!(report.outcome, TopOutcome::RolledBack);
         assert_eq!(
@@ -4642,7 +5104,7 @@ mod tests {
         let failing = Arc::new(Failing::new(EnactError::Fatal));
         let f = foreman("h1", Box::new(failing.clone()));
         let report = f
-            .apply_manifest(&manifest(vec![scroll("h1", vec![apt("app")])]))
+            .apply_manifest(&manifest_of(vec![leaf("h1", vec![apt("app")])]))
             .unwrap();
         assert_eq!(report.outcome, TopOutcome::RolledBack);
         assert_eq!(report.units[0].failures[0].class, FailClassReport::Fatal);
@@ -4707,7 +5169,7 @@ mod tests {
         let host = Arc::new(HostModel::new());
         let f = foreman("h1", Box::new(host.clone()));
 
-        let s = manifest(vec![scroll("h1", vec![apt("nginx")])]);
+        let s = manifest_of(vec![leaf("h1", vec![apt("nginx")])]);
         f.apply_manifest(&s).unwrap();
         f.apply_manifest(&s).unwrap();
 
@@ -4725,7 +5187,7 @@ mod tests {
             "re-apply must not overwrite the real inverse with Nothing"
         );
 
-        f.apply_manifest(&manifest(vec![scroll("h1", vec![])]))
+        f.apply_manifest(&manifest_of(vec![leaf("h1", vec![])]))
             .unwrap();
 
         assert!(
@@ -4798,14 +5260,14 @@ mod tests {
             ..Default::default()
         })
         .with_enact_config(EnactConfig { workers: 1 });
-        let scroll = branch_scroll(
+        let scroll = branch(
             "host",
             vec![
-                leaf_scroll("first", vec![apt("shared")]),
-                leaf_scroll("second", vec![apt("shared")]),
+                leaf("first", vec![apt("shared")]),
+                leaf("second", vec![apt("shared")]),
             ],
         );
-        let bytes = manifest(vec![scroll]);
+        let bytes = manifest_of(vec![scroll]);
         f.apply_manifest(&bytes).unwrap();
 
         assert!(
@@ -4846,11 +5308,11 @@ mod tests {
     fn a_shared_key_across_units_enacts_once_and_credits_the_rest() {
         let reconciler = ScriptedReconciler::new().ok_default();
         let foreman = foreman_with(reconciler).with_enact_config(EnactConfig { workers: 1 });
-        let scroll = branch_scroll(
+        let scroll = branch(
             "host",
             vec![
-                leaf_scroll("first", vec![apt("podman"), apt("only-first")]),
-                leaf_scroll("second", vec![apt("podman"), apt("only-second")]),
+                leaf("first", vec![apt("podman"), apt("only-first")]),
+                leaf("second", vec![apt("podman"), apt("only-second")]),
             ],
         );
         let report = foreman.apply_scroll(scroll).unwrap();
@@ -4888,11 +5350,11 @@ mod tests {
     fn the_projection_marks_a_shared_duplicate_and_names_its_owner() {
         let reconciler = ScriptedReconciler::new().ok_default();
         let foreman = foreman_with(reconciler).with_enact_config(EnactConfig { workers: 1 });
-        let scroll = branch_scroll(
+        let scroll = branch(
             "host",
             vec![
-                leaf_scroll("first", vec![apt("podman")]),
-                leaf_scroll("second", vec![apt("podman")]),
+                leaf("first", vec![apt("podman")]),
+                leaf("second", vec![apt("podman")]),
             ],
         );
         foreman.apply_scroll(scroll).unwrap();
@@ -4937,11 +5399,11 @@ mod tests {
     fn a_credited_duplicate_projects_the_credited_state() {
         let reconciler = ScriptedReconciler::new().ok_default();
         let foreman = foreman_with(reconciler).with_enact_config(EnactConfig { workers: 1 });
-        let scroll = branch_scroll(
+        let scroll = branch(
             "host",
             vec![
-                leaf_scroll("first", vec![apt("podman")]),
-                leaf_scroll("second", vec![apt("podman")]),
+                leaf("first", vec![apt("podman")]),
+                leaf("second", vec![apt("podman")]),
             ],
         );
         foreman.apply_scroll(scroll).unwrap();
@@ -5076,14 +5538,14 @@ mod tests {
                 })
                 .with_enact_config(EnactConfig { workers: 1 }),
         );
-        let scroll = branch_scroll(
+        let scroll = branch(
             "host",
             vec![
-                leaf_scroll("first", vec![apt("podman")]),
-                leaf_scroll("second", vec![apt("podman")]),
+                leaf("first", vec![apt("podman")]),
+                leaf("second", vec![apt("podman")]),
             ],
         );
-        let bytes = manifest(vec![scroll]);
+        let bytes = manifest_of(vec![scroll]);
         let f = foreman.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -5133,11 +5595,11 @@ mod tests {
     fn a_credited_duplicate_reports_the_credited_outcome() {
         let reconciler = ScriptedReconciler::new().ok_default();
         let foreman = foreman_with(reconciler).with_enact_config(EnactConfig { workers: 1 });
-        let scroll = branch_scroll(
+        let scroll = branch(
             "host",
             vec![
-                leaf_scroll("first", vec![apt("podman")]),
-                leaf_scroll("second", vec![apt("podman")]),
+                leaf("first", vec![apt("podman")]),
+                leaf("second", vec![apt("podman")]),
             ],
         );
         let report = foreman.apply_scroll(scroll).unwrap();
@@ -5162,11 +5624,11 @@ mod tests {
     fn only_the_enacting_unit_rollback_removes_a_shared_glyph() {
         let reconciler = ScriptedReconciler::new().fatal_on("apt:bad").ok_default();
         let foreman = foreman_with(reconciler).with_enact_config(EnactConfig { workers: 1 });
-        let scroll = branch_scroll(
+        let scroll = branch(
             "host",
             vec![
-                leaf_scroll("second", vec![apt("shared"), apt("bad")]),
-                leaf_scroll("later", vec![apt("shared")]),
+                leaf("second", vec![apt("shared"), apt("bad")]),
+                leaf("later", vec![apt("shared")]),
             ],
         );
         let report = foreman.apply_scroll(scroll).unwrap();
@@ -5200,17 +5662,13 @@ mod tests {
     fn a_keep_unit_crediting_a_shared_glyph_stays_partial() {
         let reconciler = ScriptedReconciler::new().fatal_on("apt:down").ok_default();
         let foreman = foreman_with(reconciler).with_enact_config(EnactConfig { workers: 1 });
-        let enacting = leaf_scroll("base", vec![apt("shared")]);
-        let canary = leaf_scroll_with_policy(
-            "canary",
-            Policy {
-                on_exhaust: Some(OnExhaust::Keep),
-                ..Default::default()
-            },
-            vec![apt("shared"), apt("down")],
-        );
+        let enacting = leaf("base", vec![apt("shared")]);
+        let canary = leaf("canary", vec![apt("shared"), apt("down")]).with_policy(Policy {
+            on_exhaust: Some(OnExhaust::Keep),
+            ..Default::default()
+        });
         let report = foreman
-            .apply_scroll(branch_scroll("host", vec![enacting, canary]))
+            .apply_scroll(branch("host", vec![enacting, canary]))
             .unwrap();
         let base = report
             .units
@@ -5276,13 +5734,10 @@ mod tests {
             ..Default::default()
         })
         .with_enact_config(EnactConfig { workers: 1 });
-        let canary = leaf_scroll("canary", vec![apt("shared")]);
-        let sibling = leaf_scroll("sibling", vec![apt("shared")]);
+        let canary = leaf("canary", vec![apt("shared")]);
+        let sibling = leaf("sibling", vec![apt("shared")]);
         let report = f
-            .apply_manifest(&manifest(vec![branch_scroll(
-                "host",
-                vec![canary, sibling],
-            )]))
+            .apply_manifest(&manifest_of(vec![branch("host", vec![canary, sibling])]))
             .unwrap();
         let canary_u = report
             .units
@@ -5316,7 +5771,7 @@ mod tests {
         let foreman = foreman_with(reconciler).with_enact_config(EnactConfig { workers: 1 });
 
         // Attempt 1: only "first" declares apt:shared — a real Install.
-        let attempt1 = branch_scroll("host", vec![leaf_scroll("first", vec![apt("shared")])]);
+        let attempt1 = branch("host", vec![leaf("first", vec![apt("shared")])]);
         foreman.apply_scroll(attempt1).unwrap();
         let steps = foreman.foreman.planroom.wal_steps().unwrap();
         let real_dones: Vec<&WalStep> = steps
@@ -5335,11 +5790,11 @@ mod tests {
 
         // Attempt 2: both "first" and "second" declare apt:shared at the same
         // cid — both plan a Noop against the fold from attempt 1.
-        let attempt2 = branch_scroll(
+        let attempt2 = branch(
             "host",
             vec![
-                leaf_scroll("first", vec![apt("shared")]),
-                leaf_scroll("second", vec![apt("shared")]),
+                leaf("first", vec![apt("shared")]),
+                leaf("second", vec![apt("shared")]),
             ],
         );
         foreman.apply_scroll(attempt2).unwrap();
@@ -5382,10 +5837,7 @@ mod tests {
 
         // Attempt 3: drop apt:shared everywhere — Remove folds the latest
         // inverse and must reverse the real one, not Inverse::Nothing.
-        let attempt3 = branch_scroll(
-            "host",
-            vec![leaf_scroll("first", vec![]), leaf_scroll("second", vec![])],
-        );
+        let attempt3 = branch("host", vec![leaf("first", vec![]), leaf("second", vec![])]);
         foreman.apply_scroll(attempt3).unwrap();
 
         assert!(
@@ -5467,7 +5919,7 @@ mod tests {
         });
         let f = foreman("h1", Box::new(rec.clone()));
         let report = f
-            .apply_manifest(&manifest(vec![scroll("h1", vec![apt("a"), apt("b")])]))
+            .apply_manifest(&manifest_of(vec![leaf("h1", vec![apt("a"), apt("b")])]))
             .unwrap();
         assert_eq!(report.outcome, TopOutcome::RolledBack);
         assert_eq!(*rec.reversed.lock().unwrap(), vec!["apt:a".to_string()]);
@@ -5584,7 +6036,7 @@ mod tests {
             base_delay_ms: 0,
             ..Default::default()
         });
-        let scroll = scroll(
+        let scroll = leaf(
             "host",
             vec![
                 apt("podman"),
@@ -5593,7 +6045,7 @@ mod tests {
                 },
             ],
         );
-        let report = f.apply_manifest(&manifest(vec![scroll])).unwrap();
+        let report = f.apply_manifest(&manifest_of(vec![scroll])).unwrap();
 
         assert_eq!(report.outcome, TopOutcome::RolledBack);
         assert!(
@@ -5626,14 +6078,14 @@ mod tests {
             ..Default::default()
         })
         .with_enact_config(EnactConfig { workers: 1 });
-        let scroll = branch_scroll(
+        let scroll = branch(
             "host",
             vec![
-                leaf_scroll("first", vec![apt("podman")]),
-                leaf_scroll("second", vec![apt("podman")]),
+                leaf("first", vec![apt("podman")]),
+                leaf("second", vec![apt("podman")]),
             ],
         );
-        f.apply_manifest(&manifest(vec![scroll])).unwrap();
+        f.apply_manifest(&manifest_of(vec![scroll])).unwrap();
 
         let steps = f.planroom.wal_steps().unwrap();
         let dones: Vec<&WalStep> = steps
@@ -5758,8 +6210,8 @@ mod tests {
             base_delay_ms: 0,
             ..Default::default()
         });
-        let scroll = scroll("host", vec![apt("podman"), apt("nope")]);
-        f.apply_manifest(&manifest(vec![scroll])).unwrap();
+        let scroll = leaf("host", vec![apt("podman"), apt("nope")]);
+        f.apply_manifest(&manifest_of(vec![scroll])).unwrap();
 
         assert!(
             host.applies.lock().unwrap().iter().any(|k| k == "apt:nope"),
@@ -5879,7 +6331,7 @@ mod tests {
             base_delay_ms: 0,
             ..Default::default()
         });
-        let scroll = scroll(
+        let scroll = leaf(
             "host",
             vec![
                 apt("podman"),
@@ -5888,7 +6340,7 @@ mod tests {
                 },
             ],
         );
-        let report = f.apply_manifest(&manifest(vec![scroll])).unwrap();
+        let report = f.apply_manifest(&manifest_of(vec![scroll])).unwrap();
 
         assert_eq!(report.outcome, TopOutcome::RolledBack);
         assert!(
@@ -5921,7 +6373,7 @@ mod tests {
     #[test]
     fn a_plan_against_an_empty_wal_is_all_installs_in_source_order() {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
-        let bytes = manifest(vec![scroll("host", vec![apt("nginx"), apt("curl")])]);
+        let bytes = manifest_of(vec![leaf("host", vec![apt("nginx"), apt("curl")])]);
 
         let report = foreman.foreman.plan_manifest(&bytes).unwrap();
 
@@ -5954,20 +6406,20 @@ mod tests {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
         foreman
             .foreman
-            .apply_manifest(&manifest(vec![branch_scroll(
+            .apply_manifest(&manifest_of(vec![branch(
                 "host",
                 vec![
-                    leaf_scroll("web", vec![apt("nginx"), unit_file("/etc/motd", "old")]),
-                    leaf_scroll("legacy", vec![apt("telnetd")]),
+                    leaf("web", vec![apt("nginx"), file("/etc/motd", "old")]),
+                    leaf("legacy", vec![apt("telnetd")]),
                 ],
             )]))
             .unwrap();
 
-        let bytes = manifest(vec![branch_scroll(
+        let bytes = manifest_of(vec![branch(
             "host",
-            vec![leaf_scroll(
+            vec![leaf(
                 "web",
-                vec![apt("nginx"), unit_file("/etc/motd", "new"), apt("curl")],
+                vec![apt("nginx"), file("/etc/motd", "new"), apt("curl")],
             )],
         )]);
         let report = foreman.foreman.plan_manifest(&bytes).unwrap();
@@ -6006,22 +6458,22 @@ mod tests {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
         foreman
             .foreman
-            .apply_manifest(&manifest(vec![scroll(
+            .apply_manifest(&manifest_of(vec![leaf(
                 "host",
                 vec![
-                    unit_file("/etc/systemd/system/quiet.service", "same"),
-                    unit_file("/etc/systemd/system/loud.service", "old"),
+                    file("/etc/systemd/system/quiet.service", "same"),
+                    file("/etc/systemd/system/loud.service", "old"),
                 ],
             )]))
             .unwrap();
 
-        let bytes = manifest(vec![scroll(
+        let bytes = manifest_of(vec![leaf(
             "host",
             vec![
-                unit_file("/etc/systemd/system/quiet.service", "same"),
-                unit_file("/etc/systemd/system/loud.service", "new"),
-                unit_file("/etc/systemd/system/fresh.service", "brand new"),
-                unit_file("/etc/motd", "not a unit file"),
+                file("/etc/systemd/system/quiet.service", "same"),
+                file("/etc/systemd/system/loud.service", "new"),
+                file("/etc/systemd/system/fresh.service", "brand new"),
+                file("/etc/motd", "not a unit file"),
             ],
         )]);
         let report = foreman.foreman.plan_manifest(&bytes).unwrap();
@@ -6051,10 +6503,10 @@ mod tests {
     #[test]
     fn a_plan_predicts_a_reload_or_restart_for_every_notified_unit() {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
-        let bytes = manifest(vec![branch_scroll(
+        let bytes = manifest_of(vec![branch(
             "host",
             vec![notifying(
-                leaf_scroll("nginx", vec![unit_file("/etc/nginx/nginx.conf", "v1")]),
+                leaf("nginx", vec![file("/etc/nginx/nginx.conf", "v1")]),
                 &["nginx.service"],
             )],
         )]);
@@ -6076,13 +6528,10 @@ mod tests {
     #[test]
     fn a_plan_predicts_a_restart_where_a_notify_and_the_heuristic_name_one_unit() {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
-        let bytes = manifest(vec![branch_scroll(
+        let bytes = manifest_of(vec![branch(
             "host",
             vec![notifying(
-                leaf_scroll(
-                    "api",
-                    vec![unit_file("/etc/systemd/system/api.service", "v1")],
-                ),
+                leaf("api", vec![file("/etc/systemd/system/api.service", "v1")]),
                 &["api.service"],
             )],
         )]);
@@ -6094,11 +6543,11 @@ mod tests {
     #[test]
     fn a_plan_that_removes_a_unit_predicts_no_reload_for_it() {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
-        let leaf = notifying(
-            leaf_scroll(
+        let api = notifying(
+            leaf(
                 "api",
                 vec![
-                    unit_file("/etc/systemd/system/api.service", "v1"),
+                    file("/etc/systemd/system/api.service", "v1"),
                     Glyph::SystemdService {
                         unit: "api.service".into(),
                     },
@@ -6106,13 +6555,11 @@ mod tests {
             ),
             &["api.service"],
         );
-        foreman
-            .apply_scroll(branch_scroll("host", vec![leaf]))
-            .unwrap();
+        foreman.apply_scroll(branch("host", vec![api])).unwrap();
 
         let report = foreman
             .foreman
-            .plan_manifest(&manifest(vec![scroll("host", vec![])]))
+            .plan_manifest(&manifest_of(vec![leaf("host", vec![])]))
             .unwrap();
 
         assert!(
@@ -6132,9 +6579,9 @@ mod tests {
     fn removing_a_drop_in_still_restarts_the_unit_it_configures() {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
         foreman
-            .apply_scroll(scroll(
+            .apply_scroll(leaf(
                 "host",
-                vec![unit_file(
+                vec![file(
                     "/etc/systemd/system/api.service.d/override.conf",
                     "v1",
                 )],
@@ -6142,7 +6589,7 @@ mod tests {
             .unwrap();
         foreman.rec.restarts.lock().unwrap().clear();
 
-        foreman.apply_scroll(scroll("host", vec![])).unwrap();
+        foreman.apply_scroll(leaf("host", vec![])).unwrap();
 
         assert_eq!(
             foreman.rec.restarts(),
@@ -6155,10 +6602,10 @@ mod tests {
     #[test]
     fn a_no_change_plan_predicts_no_reloads() {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
-        let bytes = manifest(vec![branch_scroll(
+        let bytes = manifest_of(vec![branch(
             "host",
             vec![notifying(
-                leaf_scroll("nginx", vec![unit_file("/etc/nginx/nginx.conf", "v1")]),
+                leaf("nginx", vec![file("/etc/nginx/nginx.conf", "v1")]),
                 &["nginx.service"],
             )],
         )]);
@@ -6175,14 +6622,14 @@ mod tests {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
         foreman
             .foreman
-            .apply_manifest(&manifest(vec![scroll("host", vec![apt("nginx")])]))
+            .apply_manifest(&manifest_of(vec![leaf("host", vec![apt("nginx")])]))
             .unwrap();
         let steps_before = foreman.foreman.planroom.wal_steps().unwrap().len();
         let attempts_before = foreman.foreman.planroom.attempts().unwrap().len();
         let revisions_before = foreman.foreman.revisions().unwrap().len();
         let events_before = foreman.rec.events().len();
 
-        let bytes = manifest(vec![scroll("host", vec![apt("nginx"), apt("curl")])]);
+        let bytes = manifest_of(vec![leaf("host", vec![apt("nginx"), apt("curl")])]);
         foreman.foreman.plan_manifest(&bytes).unwrap();
         foreman.foreman.plan_manifest(&bytes).unwrap();
 
@@ -6235,7 +6682,7 @@ mod tests {
     fn a_journal_only_plan_never_calls_observe() {
         let counter = Arc::new(ObserveCounter::default());
         let foreman = foreman("host", Box::new(counter.clone()));
-        let bytes = manifest(vec![scroll("host", vec![apt("nginx")])]);
+        let bytes = manifest_of(vec![leaf("host", vec![apt("nginx")])]);
 
         foreman
             .plan_manifest_scoped(&bytes, PlanScope::JournalOnly)
@@ -6251,7 +6698,7 @@ mod tests {
         let nginx_cid = crate::reconcile::glyph_content_id(&nginx);
         let fake = FakeReconciler::new().preexisting(&nginx.key(), nginx_cid);
         let foreman = foreman("host", Box::new(fake));
-        let bytes = manifest(vec![scroll("host", vec![nginx, curl])]);
+        let bytes = manifest_of(vec![leaf("host", vec![nginx, curl])]);
 
         let report = foreman
             .plan_manifest_scoped(&bytes, PlanScope::JournalAndHost)
@@ -6278,12 +6725,12 @@ mod tests {
         let counter = Arc::new(ObserveCounter::default());
         let foreman = foreman("host", Box::new(counter.clone()));
         foreman
-            .apply_manifest(&manifest(vec![scroll("host", vec![apt("legacy")])]))
+            .apply_manifest(&manifest_of(vec![leaf("host", vec![apt("legacy")])]))
             .unwrap();
 
-        let bytes = manifest(vec![branch_scroll(
+        let bytes = manifest_of(vec![branch(
             "host",
-            vec![leaf_scroll("web", vec![apt("nginx"), apt("curl")])],
+            vec![leaf("web", vec![apt("nginx"), apt("curl")])],
         )]);
 
         foreman
@@ -6299,12 +6746,12 @@ mod tests {
         let cid = crate::reconcile::glyph_content_id(&shared);
         let fake = FakeReconciler::new().preexisting(&shared.key(), cid);
         let foreman = foreman("host", Box::new(fake));
-        let bytes = manifest(vec![branch_scroll(
+        let bytes = manifest_of(vec![branch(
             "host",
             vec![
-                leaf_scroll("a", vec![shared.clone()]),
-                leaf_scroll("b", vec![shared.clone()]),
-                leaf_scroll("c", vec![shared.clone()]),
+                leaf("a", vec![shared.clone()]),
+                leaf("b", vec![shared.clone()]),
+                leaf("c", vec![shared.clone()]),
             ],
         )]);
 
@@ -6326,13 +6773,13 @@ mod tests {
         let telnetd = apt("telnetd");
         let room = Arc::new(MemoryPlanRoom::new());
         foreman_sharing(room.clone(), Box::new(FakeReconciler::new()))
-            .apply_manifest(&manifest(vec![scroll("host", vec![telnetd.clone()])]))
+            .apply_manifest(&manifest_of(vec![leaf("host", vec![telnetd.clone()])]))
             .unwrap();
         let foreman = foreman_sharing(room, Box::new(FakeReconciler::new()));
 
         let report = foreman
             .plan_manifest_scoped(
-                &manifest(vec![scroll("host", vec![])]),
+                &manifest_of(vec![leaf("host", vec![])]),
                 PlanScope::JournalAndHost,
             )
             .unwrap();
@@ -6348,7 +6795,7 @@ mod tests {
         let cid = crate::reconcile::glyph_content_id(&telnetd);
         let room = Arc::new(MemoryPlanRoom::new());
         foreman_sharing(room.clone(), Box::new(FakeReconciler::new()))
-            .apply_manifest(&manifest(vec![scroll("host", vec![telnetd.clone()])]))
+            .apply_manifest(&manifest_of(vec![leaf("host", vec![telnetd.clone()])]))
             .unwrap();
         let foreman = foreman_sharing(
             room,
@@ -6357,7 +6804,7 @@ mod tests {
 
         let report = foreman
             .plan_manifest_scoped(
-                &manifest(vec![scroll("host", vec![])]),
+                &manifest_of(vec![leaf("host", vec![])]),
                 PlanScope::JournalAndHost,
             )
             .unwrap();
@@ -6369,12 +6816,12 @@ mod tests {
 
     #[test]
     fn a_host_that_already_holds_every_glyph_reports_host_already_matches() {
-        let glyphs = vec![apt("nginx"), apt("curl"), unit_file("/etc/motd", "hello")];
+        let glyphs = vec![apt("nginx"), apt("curl"), file("/etc/motd", "hello")];
         let fake = glyphs.iter().fold(FakeReconciler::new(), |f, g| {
             f.preexisting(&g.key(), crate::reconcile::glyph_content_id(g))
         });
         let foreman = foreman("host", Box::new(fake));
-        let bytes = manifest(vec![scroll("host", glyphs)]);
+        let bytes = manifest_of(vec![leaf("host", glyphs)]);
 
         let report = foreman
             .plan_manifest_scoped(&bytes, PlanScope::JournalAndHost)
@@ -6420,7 +6867,7 @@ mod tests {
             .preexisting(&nginx.key(), nginx_cid)
             .preexisting(&curl.key(), curl_cid);
         let foreman = foreman("host", Box::new(fake));
-        let bytes = manifest(vec![scroll("host", vec![nginx, curl, sealed])]);
+        let bytes = manifest_of(vec![leaf("host", vec![nginx, curl, sealed])]);
 
         let report = foreman
             .plan_manifest_scoped(&bytes, PlanScope::JournalAndHost)
@@ -6440,7 +6887,7 @@ mod tests {
         let telnetd_cid = crate::reconcile::glyph_content_id(&telnetd);
         let room = Arc::new(MemoryPlanRoom::new());
         foreman_sharing(room.clone(), Box::new(FakeReconciler::new()))
-            .apply_manifest(&manifest(vec![scroll(
+            .apply_manifest(&manifest_of(vec![leaf(
                 "host",
                 vec![nginx.clone(), telnetd.clone()],
             )]))
@@ -6452,7 +6899,7 @@ mod tests {
 
         let report = foreman
             .plan_manifest_scoped(
-                &manifest(vec![scroll("host", vec![nginx])]),
+                &manifest_of(vec![leaf("host", vec![nginx])]),
                 PlanScope::JournalAndHost,
             )
             .unwrap();
@@ -6466,7 +6913,7 @@ mod tests {
     #[test]
     fn an_empty_scroll_does_not_report_host_already_matches() {
         let foreman = foreman("host", Box::new(FakeReconciler::new()));
-        let bytes = manifest(vec![scroll("host", vec![])]);
+        let bytes = manifest_of(vec![leaf("host", vec![])]);
 
         let report = foreman
             .plan_manifest_scoped(&bytes, PlanScope::JournalAndHost)
@@ -6482,14 +6929,14 @@ mod tests {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
         foreman
             .foreman
-            .apply_manifest(&manifest(vec![scroll("host", vec![apt("nginx")])]))
+            .apply_manifest(&manifest_of(vec![leaf("host", vec![apt("nginx")])]))
             .unwrap();
         let steps_before = foreman.foreman.planroom.wal_steps().unwrap().len();
         let attempts_before = foreman.foreman.planroom.attempts().unwrap().len();
         let revisions_before = foreman.foreman.revisions().unwrap().len();
         let events_before = foreman.rec.events().len();
 
-        let bytes = manifest(vec![scroll("host", vec![apt("nginx"), apt("curl")])]);
+        let bytes = manifest_of(vec![leaf("host", vec![apt("nginx"), apt("curl")])]);
         foreman
             .foreman
             .plan_manifest_scoped(&bytes, PlanScope::JournalAndHost)
@@ -6520,15 +6967,15 @@ mod tests {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
         foreman
             .foreman
-            .apply_manifest(&manifest(vec![scroll(
+            .apply_manifest(&manifest_of(vec![leaf(
                 "host",
-                vec![unit_file("/etc/systemd/system/loud.service", "old")],
+                vec![file("/etc/systemd/system/loud.service", "old")],
             )]))
             .unwrap();
 
-        let bytes = manifest(vec![scroll(
+        let bytes = manifest_of(vec![leaf(
             "host",
-            vec![unit_file("/etc/systemd/system/loud.service", "new")],
+            vec![file("/etc/systemd/system/loud.service", "new")],
         )]);
 
         let journal_only = foreman.foreman.plan_manifest(&bytes).unwrap();
@@ -6558,11 +7005,11 @@ mod tests {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
         foreman
             .foreman
-            .apply_manifest(&manifest(vec![scroll("host", vec![apt("base")])]))
+            .apply_manifest(&manifest_of(vec![leaf("host", vec![apt("base")])]))
             .unwrap();
         let committed_revision = foreman.foreman.latest_revision_id().unwrap();
 
-        let bytes = manifest(vec![scroll(
+        let bytes = manifest_of(vec![leaf(
             "host",
             vec![apt("base"), apt("nginx"), apt("curl")],
         )]);
@@ -6706,7 +7153,7 @@ mod tests {
                 release: Mutex::new(release_rx),
             }),
         ));
-        let bytes = manifest(vec![scroll("host", vec![apt("nginx")])]);
+        let bytes = manifest_of(vec![leaf("host", vec![apt("nginx")])]);
         let f = foreman.clone();
         let apply_bytes = bytes.clone();
         let handle = std::thread::spawn(move || f.apply_manifest(&apply_bytes));
@@ -6743,7 +7190,7 @@ mod tests {
                 release: Mutex::new(release_rx),
             }),
         ));
-        let bytes = manifest(vec![scroll("host", vec![apt("nginx")])]);
+        let bytes = manifest_of(vec![leaf("host", vec![apt("nginx")])]);
         let f = foreman.clone();
         let apply_bytes = bytes.clone();
         let handle = std::thread::spawn(move || f.apply_manifest(&apply_bytes));
@@ -6833,7 +7280,7 @@ mod tests {
     fn a_probes_recheck_catches_an_apply_that_starts_and_finishes_during_the_probe() {
         let (reconciler, entered_rx, release_tx) = GatedObserve::new();
         let foreman = Arc::new(foreman("host", Box::new(reconciler)));
-        let bytes = manifest(vec![scroll("host", vec![apt("nginx")])]);
+        let bytes = manifest_of(vec![leaf("host", vec![apt("nginx")])]);
 
         let f = foreman.clone();
         let probe_bytes = bytes.clone();
@@ -6874,7 +7321,7 @@ mod tests {
     fn a_probe_does_not_block_a_concurrent_apply() {
         let (reconciler, entered_rx, release_tx) = GatedObserve::new();
         let foreman = Arc::new(foreman("host", Box::new(reconciler)));
-        let bytes = manifest(vec![scroll("host", vec![apt("nginx")])]);
+        let bytes = manifest_of(vec![leaf("host", vec![apt("nginx")])]);
 
         let f = foreman.clone();
         let probe_bytes = bytes.clone();
@@ -6912,7 +7359,7 @@ mod tests {
     fn two_concurrent_host_plans_do_not_exclude_each_other() {
         let (reconciler, entered_rx, release_tx) = GatedObserve::new();
         let foreman = Arc::new(foreman("host", Box::new(reconciler)));
-        let bytes = manifest(vec![scroll("host", vec![apt("nginx")])]);
+        let bytes = manifest_of(vec![leaf("host", vec![apt("nginx")])]);
 
         let f = foreman.clone();
         let first_bytes = bytes.clone();
@@ -7096,7 +7543,7 @@ mod tests {
         // its own two write-lock acquisitions the NOTE above `ingest`
         // documents. The lock is free here; the attempt is not.
         let foreman = foreman("host", Box::new(ScriptedReconciler::new().ok_default()));
-        let bytes = manifest(vec![scroll("host", vec![apt("nginx")])]);
+        let bytes = manifest_of(vec![leaf("host", vec![apt("nginx")])]);
         let (_reconcile_id, _selected) = foreman.ingest(&bytes).unwrap();
 
         let err = foreman
@@ -7108,7 +7555,7 @@ mod tests {
     #[test]
     fn a_host_plan_succeeds_and_produces_reality_when_nothing_is_in_flight() {
         let foreman = foreman("host", Box::new(ScriptedReconciler::new().ok_default()));
-        let bytes = manifest(vec![scroll("host", vec![apt("nginx")])]);
+        let bytes = manifest_of(vec![leaf("host", vec![apt("nginx")])]);
 
         let report = foreman
             .plan_manifest_scoped(&bytes, PlanScope::JournalAndHost)
@@ -7210,7 +7657,7 @@ mod tests {
             Box::new(planroom.clone()),
             Box::new(ScriptedReconciler::new().ok_default()),
         );
-        let bytes = manifest(vec![scroll("host", vec![apt("nginx")])]);
+        let bytes = manifest_of(vec![leaf("host", vec![apt("nginx")])]);
         foreman.apply_manifest(&bytes).unwrap();
         let before = foreman.latest_revision_id().unwrap();
 
@@ -7329,7 +7776,7 @@ mod tests {
             Box::new(planroom.clone()),
             Box::new(ScriptedReconciler::new().ok_default()),
         );
-        let bytes = manifest(vec![scroll("host", vec![apt("nginx")])]);
+        let bytes = manifest_of(vec![leaf("host", vec![apt("nginx")])]);
 
         planroom.arm();
         let err = foreman
@@ -7357,10 +7804,10 @@ mod tests {
         let foreman = foreman_with(ScriptedReconciler::new().ok_default());
         foreman
             .foreman
-            .apply_manifest(&manifest(vec![scroll("host", vec![apt("nginx")])]))
+            .apply_manifest(&manifest_of(vec![leaf("host", vec![apt("nginx")])]))
             .unwrap();
 
-        let bytes = manifest(vec![scroll("other", vec![apt("nginx")])]);
+        let bytes = manifest_of(vec![leaf("other", vec![apt("nginx")])]);
         let report = foreman.foreman.plan_manifest(&bytes).unwrap();
 
         assert_eq!(

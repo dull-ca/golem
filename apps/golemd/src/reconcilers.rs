@@ -254,6 +254,21 @@ impl<R: CommandRunner> HostReconciler<R> {
         if prior_enabled && prior_active {
             return Ok(outcome(glyph, cid, Inverse::Nothing, false));
         }
+        let started_only = self.bring_up(unit, sink)?;
+        Ok(outcome(
+            glyph,
+            cid,
+            Inverse::DisableSystemdService {
+                unit: unit.to_string(),
+                prior_enabled,
+                prior_active,
+                started_only,
+            },
+            true,
+        ))
+    }
+
+    fn bring_up(&self, unit: &str, sink: &mut CommandSink<'_>) -> EnactResult<bool> {
         if self.systemd_failed(unit)? {
             self.clear_failed_latch(unit, sink);
         }
@@ -290,17 +305,7 @@ impl<R: CommandRunner> HostReconciler<R> {
                 enabled.stderr
             )));
         };
-        Ok(outcome(
-            glyph,
-            cid,
-            Inverse::DisableSystemdService {
-                unit: unit.to_string(),
-                prior_enabled,
-                prior_active,
-                started_only,
-            },
-            true,
-        ))
+        Ok(started_only)
     }
 
     /// The raw `is-enabled` output, factored out so [`Self::systemd_enabled`]
@@ -750,6 +755,14 @@ impl<R: CommandRunner> Reconciler for HostReconciler<R> {
 
     fn restart_unit(&self, unit: &str) -> EnactResult<()> {
         self.try_restart(unit)
+    }
+
+    fn converge_service(&self, unit: &str, sink: &mut CommandSink<'_>) -> EnactResult<bool> {
+        if self.systemd_enabled(unit)? && self.systemd_active(unit)? {
+            return Ok(false);
+        }
+        self.bring_up(unit, sink)?;
+        Ok(true)
     }
 
     // NOTE: no `daemon-reload` here, unlike `try_restart` above, and the
@@ -2241,6 +2254,40 @@ mod tests {
 
     fn runner_of<R: CommandRunner>(rec: &HostReconciler<R>) -> &R {
         &rec.runner
+    }
+
+    fn converge(rec: &HostReconciler<FakeCommandRunner>, unit: &str) -> EnactResult<bool> {
+        let mut sink = |_lvl: EventLevel, _line: &str| {};
+        rec.converge_service(unit, &mut sink)
+    }
+
+    #[test]
+    fn converge_is_probe_only_for_a_running_unit() {
+        let rec = HostReconciler::with_runner(FakeCommandRunner::with_service("app", true, true));
+
+        assert!(!converge(&rec, "app").unwrap());
+
+        assert_eq!(
+            runner_of(&rec).log(),
+            vec!["systemctl is-enabled app", "systemctl is-active app"]
+        );
+    }
+
+    #[test]
+    fn converge_clears_a_latched_failure_first() {
+        let rec = HostReconciler::with_runner(
+            FakeCommandRunner::with_service("app", true, false).latched_failed("app"),
+        );
+
+        assert!(converge(&rec, "app").unwrap());
+
+        let log = runner_of(&rec).log();
+        let reset = log.iter().position(|c| c == "systemctl reset-failed app");
+        let enable = log.iter().position(|c| c == "systemctl enable --now app");
+        assert!(
+            reset.is_some() && reset < enable,
+            "reset-failed must precede enable --now, log was {log:?}"
+        );
     }
 
     #[test]

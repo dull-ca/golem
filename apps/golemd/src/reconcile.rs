@@ -69,52 +69,7 @@ pub fn plan(prior: &[Outcome], desired: &Scroll) -> Vec<GlyphOp> {
 mod tests {
     use super::*;
     use crate::journal::Inverse;
-
-    fn apt(name: &str) -> Glyph {
-        Glyph::AptPackage { name: name.into() }
-    }
-
-    fn file(path: &str, contents: &str) -> Glyph {
-        Glyph::Filesystem {
-            path: path.into(),
-            entry: scroll_format::Entry::File {
-                contents: contents.into(),
-                perms: scroll_format::Perms {
-                    mode: 0o644,
-                    owner: None,
-                    group: None,
-                },
-            },
-        }
-    }
-
-    fn scroll(glyphs: Vec<Glyph>) -> Scroll {
-        Scroll {
-            name: "h1".into(),
-            policy: None,
-            notifies: vec![],
-            contents: scroll_format::Contents::Glyphs(glyphs),
-        }
-    }
-
-    fn nested(children: Vec<(&str, Vec<Glyph>)>) -> Scroll {
-        Scroll {
-            name: "host".into(),
-            policy: None,
-            notifies: vec![],
-            contents: scroll_format::Contents::Groups(
-                children
-                    .into_iter()
-                    .map(|(name, glyphs)| Scroll {
-                        name: name.into(),
-                        policy: None,
-                        notifies: vec![],
-                        contents: scroll_format::Contents::Glyphs(glyphs),
-                    })
-                    .collect(),
-            ),
-        }
-    }
+    use scroll_format::testing::{apt, branch, file, leaf};
 
     fn applied(glyph: Glyph) -> Outcome {
         Outcome {
@@ -130,7 +85,7 @@ mod tests {
 
     #[test]
     fn new_glyph_against_empty_prior_is_install() {
-        let ops = plan(&[], &scroll(vec![apt("nginx")]));
+        let ops = plan(&[], &leaf("h1", vec![apt("nginx")]));
         assert_eq!(
             ops,
             vec![GlyphOp::Install {
@@ -142,7 +97,7 @@ mod tests {
 
     #[test]
     fn unchanged_glyph_is_noop() {
-        let ops = plan(&[applied(apt("nginx"))], &scroll(vec![apt("nginx")]));
+        let ops = plan(&[applied(apt("nginx"))], &leaf("h1", vec![apt("nginx")]));
         assert_eq!(
             ops,
             vec![GlyphOp::Noop {
@@ -155,7 +110,7 @@ mod tests {
     #[test]
     fn same_key_changed_contents_is_replace() {
         let prior = vec![applied(file("/etc/app.conf", "old"))];
-        let ops = plan(&prior, &scroll(vec![file("/etc/app.conf", "new")]));
+        let ops = plan(&prior, &leaf("h1", vec![file("/etc/app.conf", "new")]));
         assert_eq!(
             ops,
             vec![GlyphOp::Replace {
@@ -168,7 +123,7 @@ mod tests {
 
     #[test]
     fn glyph_only_in_prior_is_remove() {
-        let ops = plan(&[applied(apt("nginx"))], &scroll(vec![]));
+        let ops = plan(&[applied(apt("nginx"))], &leaf("h1", vec![]));
         assert_eq!(
             ops,
             vec![GlyphOp::Remove {
@@ -180,7 +135,10 @@ mod tests {
 
     #[test]
     fn plan_flattens_nested_leaves_in_source_order() {
-        let desired = nested(vec![("a", vec![apt("one")]), ("b", vec![apt("two")])]);
+        let desired = branch(
+            "host",
+            vec![leaf("a", vec![apt("one")]), leaf("b", vec![apt("two")])],
+        );
         let ops = plan(&[], &desired);
         assert_eq!(
             ops,
@@ -204,7 +162,7 @@ mod tests {
             applied(apt("second")),
             applied(apt("third")),
         ];
-        let ops = plan(&prior, &scroll(vec![]));
+        let ops = plan(&prior, &leaf("h1", vec![]));
         assert_eq!(
             ops,
             vec![
@@ -227,7 +185,7 @@ mod tests {
     #[test]
     fn installs_precede_removes_and_follow_desired_order() {
         let prior = vec![applied(apt("old"))];
-        let ops = plan(&prior, &scroll(vec![apt("a"), apt("b")]));
+        let ops = plan(&prior, &leaf("h1", vec![apt("a"), apt("b")]));
         assert_eq!(
             ops,
             vec![

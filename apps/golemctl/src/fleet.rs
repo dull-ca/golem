@@ -983,6 +983,7 @@ pub fn status_json(readings: &[(Target, Result<HostReading, String>)]) -> serde_
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scroll_format::testing::{apt, leaf, manifest_of};
 
     fn settled() -> HostOutcome {
         outcome_of(Some(serde_json::json!({
@@ -1038,18 +1039,12 @@ mod tests {
     }
 
     fn manifest_naming(hosts: &[&str]) -> Vec<u8> {
-        let scrolls = hosts
-            .iter()
-            .map(|host| scroll_format::Scroll {
-                name: host.to_string(),
-                policy: None,
-                notifies: vec![],
-                contents: scroll_format::Contents::Glyphs(vec![scroll_format::Glyph::AptPackage {
-                    name: "nginx".into(),
-                }]),
-            })
-            .collect();
-        scroll_format::to_bytes(&scroll_format::Manifest::from_scrolls(scrolls, "test"))
+        manifest_of(
+            hosts
+                .iter()
+                .map(|host| leaf(host, vec![apt("nginx")]))
+                .collect(),
+        )
     }
 
     #[test]

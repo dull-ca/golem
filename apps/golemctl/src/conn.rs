@@ -334,6 +334,7 @@ fn unauthorized_error() -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scroll_format::testing::{apt, leaf, manifest_bytes};
     use std::sync::{Arc, Mutex, MutexGuard};
 
     // The precedence tests set process-wide environment variables, so they hold
@@ -548,15 +549,7 @@ mod tests {
     }
 
     fn plan_manifest_bytes() -> Vec<u8> {
-        let host = scroll_format::Scroll {
-            name: "h1".into(),
-            policy: None,
-            notifies: vec![],
-            contents: scroll_format::Contents::Glyphs(vec![scroll_format::Glyph::AptPackage {
-                name: "ok".into(),
-            }]),
-        };
-        scroll_format::to_bytes(&scroll_format::Manifest::from_scrolls(vec![host], "test"))
+        manifest_bytes(leaf("h1", vec![apt("ok")]))
     }
 
     #[tokio::test]

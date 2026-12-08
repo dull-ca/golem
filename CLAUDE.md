@@ -59,6 +59,19 @@ skills and agents are Dr. Dub's own `/lw:*` set — route work through them
 Don't run gstack ceremony (telemetry, gbrain, decision briefs, codex gates)
 unless asked. Auto mode is on; prefer action over planning.
 
+## Tooling
+
+Every gate passes at every commit, on every branch. Run them in the dev shell
+(`devenv shell`):
+
+- `cargo fmt --all --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace`
+- `cargo hakari verify`
+- `nix flake check` (CI runs this; it includes all of the above)
+
+When a gate fails on main, fix it at once. Do not work around it.
+
 ## Git
 
 Commits are allowed without asking, provided the work runs through the

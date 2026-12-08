@@ -7,6 +7,7 @@ use golemd::foreman::Foreman;
 use golemd::journal::{AttemptPhase, GlyphOp, Outcome, WalAction, WalStepState};
 use golemd::planroom::{MemoryPlanRoom, PlanRoom, SqlitePlanRoom};
 use golemd::reconciler::{inverse_of, EnactError, EnactResult, Reconciler};
+use golemd::testing::{crashed_attempt, one_attempt_foreman_over};
 use scroll_format::{ContentId, Glyph, Manifest, Scroll};
 
 #[derive(Default)]
@@ -220,32 +221,19 @@ fn crash_between_intended_and_terminal_recovers_idempotently() {
 #[test]
 fn a_new_manifest_is_refused_while_an_attempt_is_unsettled() {
     let room = Arc::new(MemoryPlanRoom::new());
-    room.open_attempt(None).unwrap();
-    room.set_attempt_phase(1, AttemptPhase::Enacting).unwrap();
-    room.append_wal_step(
-        1,
+    crashed_attempt(&room, &leaf("h1", vec![apt("stuck")])).intended(
         0,
         "apt:stuck",
         WalAction::Apply,
-        WalStepState::Intended,
         &GlyphOp::Install {
             cid: scroll_format::content_id_of_glyph(&apt("stuck")),
             glyph: apt("stuck"),
         },
         None,
-        None,
         &[],
-    )
-    .unwrap();
-
-    let rec = Arc::new(NeverReconciler);
-    let f = Foreman::new("h1".into(), Box::new(room.clone()), Box::new(rec)).with_retry_config(
-        RetryConfig {
-            max_attempts: 1,
-            base_delay_ms: 0,
-            ..Default::default()
-        },
     );
+
+    let f = one_attempt_foreman_over(room.clone(), Arc::new(NeverReconciler));
     let _ = f;
     let settled = room.latest_attempt().unwrap().unwrap();
     assert!(

@@ -11,7 +11,7 @@
 //! the host was not asked, so a journal-only response stays byte-identical to
 //! what it was before this layer existed.
 
-use scroll_format::ContentId;
+use scroll_format::{ContentId, Glyph};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -150,6 +150,31 @@ impl PlannedOp {
         }
     }
 
+    pub fn restart_of(unit_path: &[String], unit: &str) -> Self {
+        let glyph = Glyph::SystemdService {
+            unit: unit.to_string(),
+        };
+        PlannedOp {
+            unit_path: unit_path.to_vec(),
+            glyph_key: crate::foreman::restart_key(unit),
+            action: GlyphAction::Restart,
+            old_cid: None,
+            new_cid: None,
+            describe: glyph.describe(),
+            observed: None,
+            unobservable: None,
+        }
+    }
+
+    pub fn started_if_declared_service_is_down(mut self, op: &GlyphOp) -> Self {
+        let is_down = matches!(self.observed, Some(Observed::Divergent | Observed::Absent));
+        let is_declared_service = matches!(op.glyph(), Glyph::SystemdService { .. });
+        if self.action == GlyphAction::Noop && is_declared_service && is_down {
+            self.action = GlyphAction::Start;
+        }
+        self
+    }
+
     pub fn observed_as(mut self, observation: Observation) -> Self {
         self.unobservable = match observation {
             Observation::Unknown(reason) => Some(match reason {
@@ -178,7 +203,7 @@ impl PlanSummary {
                 GlyphAction::Replace => summary.replace += 1,
                 GlyphAction::Remove => summary.remove += 1,
                 GlyphAction::Noop => summary.noop += 1,
-                GlyphAction::Restart | GlyphAction::Reload => {}
+                GlyphAction::Restart | GlyphAction::Reload | GlyphAction::Start => {}
             }
         }
         summary

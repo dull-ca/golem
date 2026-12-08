@@ -30,7 +30,9 @@ golemctl plan web.emet http://127.0.0.1:7474
 It answers with one collapsed line per action and a change count, diffed
 against golem's own journal — golem's record of what it has already applied.
 `--detail` expands every group to one glyph per line with content ids. A plan
-is safe to run while an apply is in flight.
+is safe to run while an apply is in flight. When a leaf changes the file of a
+unit that it also declares, the plan shows a `↻ restart` line for that unit
+under that leaf.
 
 ## Plan against the host, not just the journal
 
@@ -79,7 +81,8 @@ allowed to touch. It also surfaces drift the journal-only plan is blind to: a
 glyph whose content id hasn't moved is a silent `Noop` against the journal
 even if someone hand-edited the file since, or a unit was stopped by hand —
 the host block reports that row as disagreeing while the journal still says
-there is nothing to do. Anything golem can't read on the host — a file it
+there is nothing to do. A declared `systemdService` unit that is down shows
+as a `start` line, because the next apply starts it. Anything golem can't read on the host — a file it
 lacks permission for, a secret it has no key for — reports `unknown` rather
 than a guess, and an `unknown` never counts toward "already matches."
 
@@ -136,7 +139,8 @@ Then, detached:
 5. **Journal** the ordered outcomes as a `Reconcile` revision.
 
 Because the diff is content-addressed, re-applying an unchanged fleet is all
-no-ops. See [Reversible reconcile](/explanation/reversible-reconcile/) for the
+no-ops. One exception: each apply probes every declared `systemdService`
+unit and starts one that is down. The report shows a `start` line for it. See [Reversible reconcile](/explanation/reversible-reconcile/) for the
 mechanism.
 
 <Aside type="tip" title="A dropped connection is not a lost apply">

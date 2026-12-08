@@ -1,0 +1,368 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use scroll_format::testing::{branch, manifest_bytes};
+use scroll_format::{content_id, ContentId, Entry, Glyph, Perms, Scroll, Text};
+
+use crate::config::{OnExhaustConfig, RetryConfig};
+use crate::foreman::Foreman;
+use crate::journal::{AttemptPhase, GlyphOp, Inverse, Outcome, WalAction, WalStepState};
+use crate::planroom::{MemoryPlanRoom, PlanRoom};
+use crate::reconciler::{inverse_of, EnactError, EnactResult, Reconciler};
+use crate::report::{GlyphLine, ReconcileReport};
+
+pub fn foreman_over<R: Reconciler + 'static>(room: Arc<MemoryPlanRoom>, reconciler: R) -> Foreman {
+    Foreman::new("h1".into(), Box::new(room), Box::new(reconciler))
+        .with_retry_config(rollback_on_exhaust(2))
+}
+
+pub fn one_attempt_foreman_over<R: Reconciler + 'static>(
+    room: Arc<MemoryPlanRoom>,
+    reconciler: R,
+) -> Foreman {
+    foreman_over(room, reconciler).with_retry_config(rollback_on_exhaust(1))
+}
+
+pub fn rollback_on_exhaust(max_attempts: u32) -> RetryConfig {
+    RetryConfig {
+        max_attempts,
+        base_delay_ms: 0,
+        on_exhaust: OnExhaustConfig::Rollback,
+        ..Default::default()
+    }
+}
+
+pub fn h1_manifest(units: Vec<Scroll>) -> Vec<u8> {
+    manifest_bytes(branch("h1", units))
+}
+
+pub fn lines<'a, 'k>(
+    report: &'a ReconcileReport,
+    glyph_key: &'k str,
+) -> impl Iterator<Item = &'a GlyphLine> + use<'a, 'k> {
+    report
+        .units
+        .iter()
+        .flat_map(|u| u.glyphs.iter())
+        .filter(move |g| g.glyph_key == glyph_key)
+}
+
+pub fn line<'a>(report: &'a ReconcileReport, glyph_key: &str) -> &'a GlyphLine {
+    lines(report, glyph_key)
+        .next()
+        .unwrap_or_else(|| panic!("no report line for {glyph_key}"))
+}
+
+pub struct CrashedAttempt<'r> {
+    room: &'r MemoryPlanRoom,
+    pub reconcile_id: u64,
+}
+
+pub fn crashed_attempt<'r>(room: &'r MemoryPlanRoom, host: &Scroll) -> CrashedAttempt<'r> {
+    let reconcile_id = room
+        .open_attempt(Some(content_id(host)))
+        .unwrap()
+        .reconcile_id;
+    room.set_attempt_phase(reconcile_id, AttemptPhase::Enacting)
+        .unwrap();
+    CrashedAttempt { room, reconcile_id }
+}
+
+impl CrashedAttempt<'_> {
+    pub fn applied(
+        &self,
+        step_ord: u64,
+        op: &GlyphOp,
+        inverse: &Inverse,
+        unit_path: &[&str],
+    ) -> &Self {
+        for (state, changed) in [
+            (WalStepState::Intended, None),
+            (WalStepState::Done, Some(true)),
+        ] {
+            self.append(
+                step_ord,
+                &op.key(),
+                WalAction::Apply,
+                state,
+                op,
+                Some(inverse),
+                changed,
+                unit_path,
+            );
+        }
+        self
+    }
+
+    pub fn intended(
+        &self,
+        step_ord: u64,
+        glyph_key: &str,
+        action: WalAction,
+        op: &GlyphOp,
+        inverse: Option<&Inverse>,
+        unit_path: &[&str],
+    ) -> &Self {
+        self.append(
+            step_ord,
+            glyph_key,
+            action,
+            WalStepState::Intended,
+            op,
+            inverse,
+            None,
+            unit_path,
+        );
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append(
+        &self,
+        step_ord: u64,
+        glyph_key: &str,
+        action: WalAction,
+        state: WalStepState,
+        op: &GlyphOp,
+        inverse: Option<&Inverse>,
+        changed: Option<bool>,
+        unit_path: &[&str],
+    ) {
+        let unit_path: Vec<String> = unit_path
+            .iter()
+            .map(|segment| segment.to_string())
+            .collect();
+        self.room
+            .append_wal_step(
+                self.reconcile_id,
+                step_ord,
+                glyph_key,
+                action,
+                state,
+                op,
+                inverse,
+                changed,
+                &unit_path,
+            )
+            .unwrap();
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryFiles(Mutex<BTreeMap<String, String>>);
+
+impl MemoryFiles {
+    pub fn read(&self, path: &str) -> Option<String> {
+        self.0.lock().unwrap().get(path).cloned()
+    }
+
+    pub fn any_holds(&self, needle: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .values()
+            .any(|contents| contents.contains(needle))
+    }
+
+    pub fn snapshot(&self) -> BTreeMap<String, String> {
+        self.0.lock().unwrap().clone()
+    }
+
+    pub fn write(
+        &self,
+        path: &str,
+        contents: &Text,
+        perms: &Perms,
+    ) -> EnactResult<(Inverse, bool)> {
+        let written = contents
+            .plain()
+            .ok_or_else(|| EnactError::Fatal(format!("unresolved contents for {path}")))?
+            .to_string();
+        let prior = self
+            .0
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), written.clone());
+        let inverse = match prior {
+            Some(prior) if prior == written => return Ok((Inverse::Nothing, false)),
+            Some(prior) => Inverse::RestoreFile {
+                path: path.to_string(),
+                contents: prior.into(),
+                perms: perms.clone(),
+            },
+            None => Inverse::DeleteFile {
+                path: path.to_string(),
+            },
+        };
+        Ok((inverse, true))
+    }
+
+    pub fn reverse(&self, inverse: &Inverse) {
+        match inverse {
+            Inverse::RestoreFile { path, contents, .. } => {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(path.clone(), contents.to_string());
+            }
+            Inverse::DeleteFile { path } => {
+                self.0.lock().unwrap().remove(path);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A host model that applies files and services, remembers what is present so a
+/// re-apply reads back its real inverse, records every restart, and captures the
+/// inverse each `reverse` receives. A service key can be scripted to fail every
+/// apply so a `keep` unit is left with a failed service while its config file
+/// applied.
+#[derive(Default)]
+pub struct MemoryHost {
+    files: MemoryFiles,
+    services: Mutex<BTreeMap<String, ContentId>>,
+    restarts: Mutex<Vec<String>>,
+    files_at_each_restart: Mutex<Vec<BTreeMap<String, String>>>,
+    reversed: Mutex<Vec<(String, Inverse)>>,
+    failing_applies: Mutex<Vec<String>>,
+    failing_restarts: Mutex<BTreeMap<String, String>>,
+    crashing_restarts: Mutex<BTreeMap<String, String>>,
+}
+
+impl MemoryHost {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn file(&self, path: &str) -> Option<String> {
+        self.files.read(path)
+    }
+
+    pub fn restarts(&self) -> Vec<String> {
+        self.restarts.lock().unwrap().clone()
+    }
+
+    pub fn file_at_each_restart(&self, path: &str) -> Vec<Option<String>> {
+        self.files_at_each_restart
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|files| files.get(path).cloned())
+            .collect()
+    }
+
+    pub fn reversed_keys(&self) -> Vec<String> {
+        self.reversed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    pub fn reversed_inverse_of(&self, glyph_key: &str) -> Option<Inverse> {
+        self.reversed
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(key, _)| key == glyph_key)
+            .map(|(_, inverse)| inverse.clone())
+    }
+
+    pub fn fail_every_apply_of(&self, glyph_key: &str) {
+        self.failing_applies
+            .lock()
+            .unwrap()
+            .push(glyph_key.to_string());
+    }
+
+    pub fn fail_restart_of(&self, unit: &str, while_a_file_holds: &str) {
+        self.failing_restarts
+            .lock()
+            .unwrap()
+            .insert(unit.to_string(), while_a_file_holds.to_string());
+    }
+
+    pub fn crash_restart_of(&self, unit: &str, while_a_file_holds: &str) {
+        self.crashing_restarts
+            .lock()
+            .unwrap()
+            .insert(unit.to_string(), while_a_file_holds.to_string());
+    }
+
+    pub fn stop_crashing(&self) {
+        self.crashing_restarts.lock().unwrap().clear();
+    }
+
+    fn scripted_to_fail(&self, failing: &Mutex<BTreeMap<String, String>>, unit: &str) -> bool {
+        failing
+            .lock()
+            .unwrap()
+            .get(unit)
+            .is_some_and(|needle| self.files.any_holds(needle))
+    }
+
+    fn enable(&self, glyph: &Glyph, cid: ContentId) -> (Inverse, bool) {
+        let enabled_before = self.services.lock().unwrap().insert(glyph.key(), cid);
+        if enabled_before == Some(cid) {
+            (Inverse::Nothing, false)
+        } else {
+            (inverse_of(glyph), true)
+        }
+    }
+}
+
+impl Reconciler for MemoryHost {
+    fn apply(&self, glyph: &Glyph, cid: ContentId) -> EnactResult<Outcome> {
+        let key = glyph.key();
+        if self.failing_applies.lock().unwrap().contains(&key) {
+            return Err(EnactError::Retryable(format!("scripted fail for {key}")));
+        }
+        let (inverse, changed) = match glyph {
+            Glyph::Filesystem {
+                path,
+                entry: Entry::File { contents, perms },
+            } => self.files.write(path, contents, perms)?,
+            Glyph::SystemdService { .. } => self.enable(glyph, cid),
+            _ => (inverse_of(glyph), true),
+        };
+        Ok(Outcome {
+            op: GlyphOp::Install {
+                cid,
+                glyph: glyph.clone(),
+            },
+            cid,
+            inverse,
+            changed,
+        })
+    }
+
+    fn reverse(&self, outcome: &Outcome) -> EnactResult<()> {
+        let key = outcome.op.key();
+        self.reversed
+            .lock()
+            .unwrap()
+            .push((key.clone(), outcome.inverse.clone()));
+        self.services.lock().unwrap().remove(&key);
+        self.files.reverse(&outcome.inverse);
+        Ok(())
+    }
+
+    fn restart_unit(&self, unit: &str) -> EnactResult<()> {
+        if self.scripted_to_fail(&self.crashing_restarts, unit) {
+            panic!("golemd died restarting {unit}");
+        }
+        self.restarts.lock().unwrap().push(unit.to_string());
+        self.files_at_each_restart
+            .lock()
+            .unwrap()
+            .push(self.files.snapshot());
+        if self.scripted_to_fail(&self.failing_restarts, unit) {
+            return Err(EnactError::Retryable(format!(
+                "{unit} failed to start: image not found"
+            )));
+        }
+        Ok(())
+    }
+}
