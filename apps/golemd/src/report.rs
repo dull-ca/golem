@@ -8,6 +8,7 @@
 
 use serde::Serialize;
 
+use crate::image_tags::PushedPick;
 use crate::journal::Revision;
 
 /// The reconcile's rolled-up fate across all units (`roll_up`). Serializes
@@ -151,6 +152,8 @@ pub struct ImagePick {
     pub image: String,
     pub range: String,
     pub tag: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pushed: Option<PushedPick>,
 }
 
 impl ReconcileReport {

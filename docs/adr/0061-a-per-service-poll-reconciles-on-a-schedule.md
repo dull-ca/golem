@@ -12,6 +12,11 @@ one-attempt gate and its `409` `ReconcileInProgress`. Leaves room for ADR 0062,
 which queues units through the same `request_units`. Implementation lands on
 `feat/scheduled-reconcile`.
 
+Extended by
+[ADR 0062](0062-a-webhook-pushes-an-image-version.md)
+(2026-12-06). An accepted push calls `request_units`. The queue stays in
+memory; the pushed version is durable in the planroom.
+
 ## Context
 
 golem reconciles only when an operator runs apply. Between applies:
@@ -61,9 +66,10 @@ an op that is not `Noop`, or a declared service that is down (`Divergent` or
 **A held unit alone opens no attempt.** A unit is held when its image range
 does not resolve, for example when the registry is down. When held units are
 the only finding, golemd logs a warning for each, marks the due units polled,
-and writes nothing. The units try again at their next interval. A held unit
-with a declared service that is down still opens an attempt, and the attempt
-starts the service.
+and writes nothing. The units try again at their next interval. A unit that
+`request_units` queued tries again sooner, with backoff (ADR 0062). A held
+unit with a declared service that is down still opens an attempt, and the
+attempt starts the service.
 
 **A tick lists each image at most once.** The plan of the due units lists the
 tags of each image once, without the write lock. golemd keeps these listings,
@@ -106,7 +112,8 @@ hosts can briefly run different tags. Dr. Dub accepts this skew.
   declared service of a due unit. A tick that opens a reconcile costs no more
   listings.
 - A registry outage writes nothing. It logs one warning per held unit at each
-  interval.
+  interval. A held unit that `request_units` queued logs at each backed-off
+  retry (ADR 0062).
 - A new tag that fails to start rolls back to the old tag. The next poll
   resolves the same new tag and tries again. The result is one failed attempt
   per interval, while the old tag keeps running. The report names the tag.

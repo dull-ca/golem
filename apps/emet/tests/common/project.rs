@@ -32,6 +32,18 @@ impl Project {
         project
     }
 
+    pub fn with_library(self) -> Project {
+        let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lib");
+        self.write(
+            "emet.json",
+            &format!(
+                r#"{{ "source-directories": [{:?}] }}"#,
+                library.to_str().unwrap()
+            ),
+        );
+        self
+    }
+
     pub fn root(&self) -> &Path {
         self.root.path()
     }

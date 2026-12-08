@@ -5,10 +5,9 @@ use golemctl::file_diff::DiffRendering;
 use golemctl::inventory::{Endpoint, Target};
 use golemctl::plan::{self, Action, Observed, PlanResponse, RenderOptions};
 use golemd::fake_reconciler::FakeReconciler;
-use golemd::http;
 use golemd::planroom::MemoryPlanRoom;
 use golemd::secrets::Keyring;
-use golemd::testing::{foreman_over, one_attempt_foreman_over};
+use golemd::testing::{foreman_over, one_attempt_foreman_over, serve};
 use scroll_format::testing::{apt, file, leaf, manifest_bytes, perms};
 use scroll_format::{Chunk, Entry, Glyph, Perms, Secret, Text};
 
@@ -37,16 +36,7 @@ fn http_target(name: &str, url: String) -> Target {
 }
 
 async fn serve_sharing_journal(room: Arc<MemoryPlanRoom>, reconciler: FakeReconciler) -> String {
-    let app = http::router(http::AppState {
-        foreman: Arc::new(one_attempt_foreman_over(room, reconciler)),
-        required_token: None,
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    format!("http://{addr}")
+    serve(Arc::new(one_attempt_foreman_over(room, reconciler)), None).await
 }
 
 #[tokio::test]

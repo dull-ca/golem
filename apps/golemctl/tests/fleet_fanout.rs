@@ -10,9 +10,9 @@ use golemctl::plan::RenderOptions;
 use golemd::config::RetryConfig;
 use golemd::fake_reconciler::FakeReconciler;
 use golemd::foreman::Foreman;
-use golemd::http;
 use golemd::planroom::SqlitePlanRoom;
 use golemd::secrets::Keyring;
+use golemd::testing::serve as serve_golemd;
 use scroll_format::testing::{apt, leaf};
 use scroll_format::{Chunk, Entry, Glyph, Manifest, Perms, Scroll, Secret, Text};
 
@@ -63,16 +63,7 @@ async fn serve(host: &str, state_dir: &Path) -> String {
         base_delay_ms: 0,
         ..Default::default()
     });
-    let app = http::router(http::AppState {
-        foreman: Arc::new(foreman),
-        required_token: None,
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    format!("http://{addr}")
+    serve_golemd(Arc::new(foreman), None).await
 }
 
 async fn serve_gated(host: &str, state_dir: &Path, token: &str) -> String {
@@ -87,16 +78,7 @@ async fn serve_gated(host: &str, state_dir: &Path, token: &str) -> String {
         base_delay_ms: 0,
         ..Default::default()
     });
-    let app = http::router(http::AppState {
-        foreman: Arc::new(foreman),
-        required_token: Some(Arc::new(token.to_string())),
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    format!("http://{addr}")
+    serve_golemd(Arc::new(foreman), Some(token)).await
 }
 
 async fn serve_keyless(host: &str, state_dir: &Path) -> String {
@@ -111,16 +93,7 @@ async fn serve_keyless(host: &str, state_dir: &Path) -> String {
         base_delay_ms: 0,
         ..Default::default()
     });
-    let app = http::router(http::AppState {
-        foreman: Arc::new(foreman),
-        required_token: None,
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    format!("http://{addr}")
+    serve_golemd(Arc::new(foreman), None).await
 }
 
 fn sealed_scroll(host: &str) -> Scroll {

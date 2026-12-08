@@ -1072,11 +1072,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e629b9b98ef3dd8afe6ca2bd0f89306cec16d43d907889945bc5d6687f2f13c7"
 
 [[package]]
-name = "golemctl"
+name = "golem-hookd"
 version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
+ "clap",
+ "reqwest",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "workspace-hack",
+]
+
+[[package]]
+name = "golemctl"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
  "clap",
  "golemd",
  "iocraft",
@@ -3648,6 +3661,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 name = "workspace-hack"
 version = "0.1.0"
 dependencies = [
+ "bitflags 2.11.1",
  "crossterm",
  "crypto-common",
  "digest",
@@ -3676,7 +3690,7 @@ dependencies = [
  "regex-automata 0.4.16",
  "regex-syntax 0.8.11",
  "rustix",
- "serde_core",
+ "serde",
  "serde_json",
  "slab",
  "smallvec",

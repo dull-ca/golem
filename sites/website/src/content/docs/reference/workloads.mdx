@@ -35,6 +35,7 @@ range. `image`, `imageAt`, and `imageIn` take the three parts explicitly;
 image "docker.io/library" "registry" "2"      -- registry/library, :2 tag
 imageAt "docker.io" "app" "sha256:abc…"        -- digest-pinned
 imageIn "ghcr.io" "dull/app" "^1.4"            -- newest tag in ^1.4
+imagePushed "ghcr.io" "dull/app" "app" (Secretspec.get "APP_HOOK_TOKEN") "^1.4"   -- pushed tag in ^1.4
 imageRef "ghcr.io/dull/golem:v1"               -- parsed from one string
 ```
 
@@ -43,9 +44,10 @@ imageRef "ghcr.io/dull/golem:v1"               -- parsed from one string
 | `image` | `String -> String -> String -> Image` | a tagged image (`registry name tag`) |
 | `imageAt` | `String -> String -> String -> Image` | a digest-pinned image (`registry name digest`) |
 | `imageIn` | `String -> String -> String -> Image` | an image pinned to the newest tag in a semver range (`registry name range`) |
+| `imagePushed` | `String -> String -> String -> String -> String -> Image` | an image pinned to the version CI pushes, inside a semver range (`registry name hook token range`) |
 | `imageRef` | `String -> Image` | an `Image` parsed from a Docker reference string |
 
-`Ref` is the sum `Tag String` / `Digest String` / `Range String`. Because each
+`Ref` is the sum `Tag String` / `Digest String` / `Range String` / `Pushed`. Because each
 is a different constructor, `registry:2@sha256:…` is unwritable.
 Internally, `imageLine` renders an `Image` back to its `Image=` line —
 `registry/name:tag` or `registry/name@digest`.
@@ -68,6 +70,11 @@ image at a time, with a 30 s timeout per image. During that time, a second
 apply waits and a `plan --against-host` gets a `409`. A poll lists the tags
 before it takes the lock, once per image for each tick. Its reconcile uses
 those listings again.
+
+### `imagePushed` — a version that CI pushes
+
+`imagePushed` is `imageIn` plus a hook. The token must come from
+`Secretspec.get`. See [Deploying by push](/guides/deploy-by-push/).
 
 ### `imageRef` — parsing a reference string
 

@@ -288,8 +288,9 @@ new, a glyph changed, or a declared service is down, it reconciles only those
 units; otherwise it writes nothing. A poll never removes a glyph, and it waits
 for the next tick while an apply runs. When an image range does not resolve,
 the poll logs a warning and tries again at the next interval, but it still
-starts a declared service that is down. A tick lists the tags of each image
-once. Poll times are kept in memory. A unit
+starts a declared service that is down. A unit that a push queued tries again
+sooner, with backoff; see [Deploying by push](/guides/deploy-by-push/). A tick
+lists the tags of each image once. Poll times are kept in memory. A unit
 that `golemd` has not polled since it started polls on the next tick. So after
 a restart, every unit with a `poll` polls within about 30 seconds. A unit that
 an apply adds also polls on the next tick.

@@ -30,9 +30,10 @@
 //! choice (ADR 0014 §4).
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use scroll_format::ContentId;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -104,6 +105,22 @@ pub trait PlanRoom: Send + Sync {
     ) -> Result<WalStep>;
     fn wal_steps(&self) -> Result<Vec<WalStep>>;
     fn wal_steps_for(&self, reconcile_id: u64) -> Result<Vec<WalStep>>;
+
+    fn record_push(&self, hook: &str, version: &str, at: DateTime<Utc>) -> Result<()>;
+    fn recorded_push(&self, hook: &str) -> Result<Option<RecordedPush>>;
+    fn mark_push_deployed(&self, hook: &str, image: &str, version: &str, tag: &str) -> Result<()>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedPush {
+    pub version: String,
+    pub deployed_tags: BTreeMap<String, String>,
+}
+
+impl RecordedPush {
+    pub fn deployed_tag(&self, image: &str) -> Option<&str> {
+        self.deployed_tags.get(image).map(String::as_str)
+    }
 }
 
 impl<P: PlanRoom + ?Sized> PlanRoom for std::sync::Arc<P> {
@@ -166,6 +183,15 @@ impl<P: PlanRoom + ?Sized> PlanRoom for std::sync::Arc<P> {
     fn wal_steps_for(&self, reconcile_id: u64) -> Result<Vec<WalStep>> {
         (**self).wal_steps_for(reconcile_id)
     }
+    fn record_push(&self, hook: &str, version: &str, at: DateTime<Utc>) -> Result<()> {
+        (**self).record_push(hook, version, at)
+    }
+    fn recorded_push(&self, hook: &str) -> Result<Option<RecordedPush>> {
+        (**self).recorded_push(hook)
+    }
+    fn mark_push_deployed(&self, hook: &str, image: &str, version: &str, tag: &str) -> Result<()> {
+        (**self).mark_push_deployed(hook, image, version, tag)
+    }
 }
 
 /// The on-disk store: a WAL-mode sqlite file. `synchronous = FULL` fsyncs each
@@ -223,6 +249,18 @@ impl SqlitePlanRoom {
             );
             CREATE INDEX IF NOT EXISTS wal_step_by_attempt
                 ON wal_step(reconcile_id, step_ord, seq);
+            CREATE TABLE IF NOT EXISTS pushed_versions (
+                hook      TEXT PRIMARY KEY,
+                version   TEXT NOT NULL,
+                pushed_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS deployed_pushes (
+                hook    TEXT NOT NULL,
+                image   TEXT NOT NULL,
+                version TEXT NOT NULL,
+                tag     TEXT NOT NULL,
+                PRIMARY KEY (hook, image)
+            );
             "#,
         )?;
         add_wal_step_failure_column(&mut conn)?;
@@ -414,6 +452,60 @@ impl PlanRoom for SqlitePlanRoom {
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
+
+    fn record_push(&self, hook: &str, version: &str, at: DateTime<Utc>) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let recording = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        recording.execute(
+            "INSERT INTO pushed_versions(hook, version, pushed_at) VALUES(?1, ?2, ?3)
+             ON CONFLICT(hook) DO UPDATE SET
+                 version = excluded.version,
+                 pushed_at = excluded.pushed_at",
+            params![hook, version, at.to_rfc3339()],
+        )?;
+        recording.execute(
+            "DELETE FROM deployed_pushes WHERE hook = ?1 AND version <> ?2",
+            params![hook, version],
+        )?;
+        recording.commit()?;
+        Ok(())
+    }
+
+    fn recorded_push(&self, hook: &str) -> Result<Option<RecordedPush>> {
+        let conn = self.conn.lock().unwrap();
+        let Some(version) = conn
+            .query_row(
+                "SELECT version FROM pushed_versions WHERE hook = ?1",
+                params![hook],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let mut stmt = conn
+            .prepare("SELECT image, tag FROM deployed_pushes WHERE hook = ?1 AND version = ?2")?;
+        let deployed_tags = stmt
+            .query_map(params![hook, version], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<String, String>>>()?;
+        Ok(Some(RecordedPush {
+            version,
+            deployed_tags,
+        }))
+    }
+
+    fn mark_push_deployed(&self, hook: &str, image: &str, version: &str, tag: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO deployed_pushes(hook, image, version, tag)
+             SELECT hook, ?2, version, ?4 FROM pushed_versions WHERE hook = ?1 AND version = ?3
+             ON CONFLICT(hook, image) DO UPDATE SET
+                 version = excluded.version,
+                 tag = excluded.tag",
+            params![hook, image, version, tag],
+        )?;
+        Ok(())
+    }
 }
 
 fn ensure_failure_matches_state(state: WalStepState, failure: Option<&StepFailure>) -> Result<()> {
@@ -543,6 +635,7 @@ struct Inner {
     applied: Option<AppliedState>,
     attempts: Vec<ReconcileAttempt>,
     wal: Vec<WalStep>,
+    pushes: BTreeMap<String, RecordedPush>,
 }
 
 /// The in-memory plan room used by tests: the same behaviour as
@@ -677,6 +770,44 @@ impl PlanRoom for MemoryPlanRoom {
             .filter(|s| s.reconcile_id == reconcile_id)
             .cloned()
             .collect())
+    }
+
+    fn record_push(&self, hook: &str, version: &str, _at: DateTime<Utc>) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        let deployed_tags = inner
+            .pushes
+            .remove(hook)
+            .filter(|recorded| recorded.version == version)
+            .map(|recorded| recorded.deployed_tags)
+            .unwrap_or_default();
+        inner.pushes.insert(
+            hook.to_string(),
+            RecordedPush {
+                version: version.to_string(),
+                deployed_tags,
+            },
+        );
+        Ok(())
+    }
+
+    fn recorded_push(&self, hook: &str) -> Result<Option<RecordedPush>> {
+        Ok(self.inner.lock().unwrap().pushes.get(hook).cloned())
+    }
+
+    fn mark_push_deployed(&self, hook: &str, image: &str, version: &str, tag: &str) -> Result<()> {
+        if let Some(recorded) = self
+            .inner
+            .lock()
+            .unwrap()
+            .pushes
+            .get_mut(hook)
+            .filter(|recorded| recorded.version == version)
+        {
+            recorded
+                .deployed_tags
+                .insert(image.to_string(), tag.to_string());
+        }
+        Ok(())
     }
 }
 
@@ -1061,6 +1192,141 @@ mod tests {
                 migration.join().unwrap().unwrap();
             }
         }
+    }
+
+    fn deployed(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(image, tag)| (image.to_string(), tag.to_string()))
+            .collect()
+    }
+
+    fn deployed_pushes_roundtrip(room: &dyn PlanRoom) {
+        room.record_push("web-release", "3.1.0", Utc::now())
+            .unwrap();
+        room.record_push("app-release", "1.4.1", Utc::now())
+            .unwrap();
+        assert_eq!(
+            room.recorded_push("app-release").unwrap(),
+            Some(RecordedPush {
+                version: "1.4.1".to_string(),
+                deployed_tags: BTreeMap::new(),
+            })
+        );
+
+        room.mark_push_deployed("app-release", "reg/app", "1.4.1", "v1.4.1")
+            .unwrap();
+        room.mark_push_deployed("app-release", "reg/api", "1.4.1", "1.4.1")
+            .unwrap();
+        room.record_push("app-release", "1.4.1", Utc::now())
+            .unwrap();
+        let recorded = room.recorded_push("app-release").unwrap().unwrap();
+        assert_eq!(
+            recorded.deployed_tags,
+            deployed(&[("reg/api", "1.4.1"), ("reg/app", "v1.4.1")])
+        );
+        assert_eq!(recorded.deployed_tag("reg/app"), Some("v1.4.1"));
+        assert_eq!(recorded.deployed_tag("reg/web"), None);
+
+        room.record_push("app-release", "1.4.9", Utc::now())
+            .unwrap();
+        room.mark_push_deployed("app-release", "reg/app", "1.4.1", "v1.4.1")
+            .unwrap();
+        room.mark_push_deployed("api-release", "reg/api", "1.4.9", "1.4.9")
+            .unwrap();
+        assert_eq!(
+            room.recorded_push("app-release").unwrap(),
+            Some(RecordedPush {
+                version: "1.4.9".to_string(),
+                deployed_tags: BTreeMap::new(),
+            })
+        );
+        assert_eq!(room.recorded_push("api-release").unwrap(), None);
+
+        room.record_push("app-release", "1.4.1", Utc::now())
+            .unwrap();
+        assert_eq!(
+            room.recorded_push("app-release").unwrap(),
+            Some(RecordedPush {
+                version: "1.4.1".to_string(),
+                deployed_tags: BTreeMap::new(),
+            })
+        );
+        assert_eq!(
+            room.recorded_push("web-release").unwrap(),
+            Some(RecordedPush {
+                version: "3.1.0".to_string(),
+                deployed_tags: BTreeMap::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn sqlite_and_memory_mark_a_deployed_push_the_same() {
+        deployed_pushes_roundtrip(&MemoryPlanRoom::new());
+        deployed_pushes_roundtrip(&SqlitePlanRoom::open(Path::new(":memory:")).unwrap());
+    }
+
+    #[test]
+    fn a_deployed_push_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("planroom.db");
+        {
+            let room = SqlitePlanRoom::open(&path).unwrap();
+            room.record_push("app-release", "1.4.3", Utc::now())
+                .unwrap();
+            room.mark_push_deployed("app-release", "reg/app", "1.4.3", "v1.4.3")
+                .unwrap();
+        }
+
+        let reopened = SqlitePlanRoom::open(&path).unwrap();
+
+        assert_eq!(
+            reopened.recorded_push("app-release").unwrap(),
+            Some(RecordedPush {
+                version: "1.4.3".to_string(),
+                deployed_tags: deployed(&[("reg/app", "v1.4.3")]),
+            })
+        );
+    }
+
+    #[test]
+    fn a_database_from_before_deployed_pushes_opens_with_its_push_undeployed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("planroom.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pushed_versions (
+                 hook      TEXT PRIMARY KEY,
+                 version   TEXT NOT NULL,
+                 pushed_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pushed_versions(hook, version, pushed_at) VALUES('app-release', '1.4.3', ?1)",
+            params![Utc::now().to_rfc3339()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let room = SqlitePlanRoom::open(&path).unwrap();
+        assert!(room
+            .recorded_push("app-release")
+            .unwrap()
+            .unwrap()
+            .deployed_tags
+            .is_empty());
+        room.mark_push_deployed("app-release", "reg/app", "1.4.3", "1.4.3")
+            .unwrap();
+
+        assert_eq!(
+            room.recorded_push("app-release").unwrap(),
+            Some(RecordedPush {
+                version: "1.4.3".to_string(),
+                deployed_tags: deployed(&[("reg/app", "1.4.3")]),
+            })
+        );
     }
 
     #[test]

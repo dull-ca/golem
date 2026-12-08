@@ -39,7 +39,8 @@ use tracing::{debug, error, info, warn};
 use crate::config::{EnactConfig, OnExhaustConfig, RetryConfig};
 use crate::file_diff::{self, FileDiffs, OnHost};
 use crate::image_tags::{
-    resolve_scroll, resolve_scroll_reusing, NoPushes, NoRegistry, Pick, TagLister, TagListings,
+    resolve_scroll, resolve_scroll_reusing, NoRegistry, Pick, PlanroomPushes, PushedPick,
+    TagLister, TagListings,
 };
 use crate::journal::{
     AppliedState, AttemptPhase, GlyphOp, Inverse, Outcome, ReconcileAttempt, Revision, StepFailure,
@@ -54,12 +55,16 @@ use crate::planroom::PlanRoom;
 pub use crate::poll_clock::POLL_TICK;
 use crate::poll_clock::{DueUnits, PollClock};
 use crate::progress::{EventKind, EventLevel, ProgressRegistry};
+use crate::pushes::{
+    units_with_recorded_pushes, vet_push, AppliedScroll, PushRejected, UnusableHookWarnings,
+};
 use crate::reconcile::plan;
 use crate::reconciler::{EnactError, Reconciler};
 use crate::report::{
     FailClassReport, FailPhase, GlyphAction, GlyphFailure, GlyphLine, GlyphOutcome, ImagePick,
     ReconcileReport, UnitOutcome, UnitReport,
 };
+use crate::secrets::Keyring;
 use crate::wal::applied_outcomes;
 
 /// The retryability of one failed enact call, tracked in memory across a unit's
@@ -181,6 +186,8 @@ pub struct Foreman {
     reports: Mutex<std::collections::BTreeMap<u64, ReconcileReport>>,
     tags: Box<dyn TagLister>,
     poll_clock: Mutex<PollClock>,
+    keyring: Keyring,
+    unusable_hook_warnings: UnusableHookWarnings,
 }
 
 #[derive(Debug)]
@@ -264,11 +271,27 @@ impl Foreman {
             reports: Mutex::new(std::collections::BTreeMap::new()),
             tags: Box::new(NoRegistry::because("no tag lister configured")),
             poll_clock: Mutex::new(PollClock::default()),
+            keyring: Keyring::without_key(),
+            unusable_hook_warnings: UnusableHookWarnings::default(),
         };
         if let Err(e) = foreman.recover() {
             warn!(?e, "startup recovery failed");
         }
+        foreman.request_units_with_recorded_pushes();
         foreman
+    }
+
+    fn request_units_with_recorded_pushes(&self) {
+        match self.planroom.applied_state() {
+            Ok(Some(applied)) => self.request_units(units_with_recorded_pushes(
+                &applied.scroll,
+                &PlanroomPushes::over(self.planroom.as_ref()),
+            )),
+            Ok(None) => {}
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "recorded pushes not requested; the applied scroll is unreadable")
+            }
+        }
     }
 
     pub fn with_retry_config(mut self, cfg: RetryConfig) -> Self {
@@ -283,6 +306,11 @@ impl Foreman {
 
     pub fn with_tag_lister(mut self, tags: Box<dyn TagLister>) -> Self {
         self.tags = tags;
+        self
+    }
+
+    pub fn with_keyring(mut self, keyring: Keyring) -> Self {
+        self.keyring = keyring;
         self
     }
 
@@ -468,7 +496,11 @@ impl Foreman {
                 detail: e.to_string(),
             })?;
         let prior = applied_outcomes(&steps);
-        let resolved = resolve_scroll(&desired.scroll, self.tags.as_ref(), &NoPushes);
+        let resolved = resolve_scroll(
+            &desired.scroll,
+            self.tags.as_ref(),
+            &PlanroomPushes::over(self.planroom.as_ref()),
+        );
         let held = &resolved.failures;
         let units = resolved.scroll.leaf_units();
         let mut placed: Vec<(Vec<String>, GlyphOp)> = Vec::new();
@@ -704,8 +736,22 @@ impl Foreman {
         mut scope: ReconcileScope,
     ) -> Result<ReconcileReport, ForemanError> {
         let _w = self.write_guard();
+        let steps = self
+            .planroom
+            .wal_steps()
+            .map_err(|e| ForemanError::WalUnreadable {
+                detail: e.to_string(),
+            })?;
+        let prior = applied_outcomes(&steps);
         let resolved = match &mut scope {
-            ReconcileScope::All => resolve_scroll(&desired.scroll, self.tags.as_ref(), &NoPushes),
+            ReconcileScope::All => {
+                self.poll_clock().forget_held_retries();
+                resolve_scroll(
+                    &desired.scroll,
+                    self.tags.as_ref(),
+                    &PlanroomPushes::over(self.planroom.as_ref()),
+                )
+            }
             ReconcileScope::Units {
                 units,
                 listed_by_the_poll,
@@ -714,17 +760,10 @@ impl Foreman {
                     units.iter().any(|unit| unit == path)
                 }),
                 self.tags.as_ref(),
-                &NoPushes,
+                &PlanroomPushes::over(self.planroom.as_ref()),
                 listed_by_the_poll,
             ),
         };
-        let steps = self
-            .planroom
-            .wal_steps()
-            .map_err(|e| ForemanError::WalUnreadable {
-                detail: e.to_string(),
-            })?;
-        let prior = applied_outcomes(&steps);
         // NOTE: `retry_clock` is a Mutex, not a Cell, so the attempt-wide retry
         // budget survives units running concurrently (ADR 0034 §3). The clock is
         // started lazily on the first unit that actually retries and shared across
@@ -912,6 +951,7 @@ impl Foreman {
         let revision = self
             .settle(reconcile_id, kept_cache.as_ref().unwrap_or(&desired))
             .map_err(ForemanError::Internal)?;
+        self.mark_pushes_deployed(&resolved.picks, &unit_reports);
         let report = ReconcileReport::roll_up(revision, unit_reports).with_picks(
             resolved
                 .picks
@@ -978,8 +1018,63 @@ impl Foreman {
         }
     }
 
+    fn mark_pushes_deployed(&self, picks: &[Pick], unit_reports: &[UnitReport]) {
+        let settled = |unit_path: &[String]| {
+            unit_reports.iter().any(|report| {
+                report.unit_path == unit_path && report.outcome == UnitOutcome::Settled
+            })
+        };
+        for pick in picks.iter().filter(|pick| settled(&pick.unit_path)) {
+            if let Some(PushedPick {
+                hook,
+                recorded: Some(version),
+                used_recorded: true,
+            }) = &pick.pushed
+            {
+                if let Err(e) =
+                    self.planroom
+                        .mark_push_deployed(hook, &pick.image, version, &pick.tag)
+                {
+                    warn!(hook, image = %pick.image, version, tag = %pick.tag, error = %format!("{e:#}"), "deployed push not recorded; if the registry stops listing this tag, its unit is held");
+                }
+            }
+        }
+    }
+
     pub fn request_units(&self, units: Vec<Vec<String>>) {
         self.poll_clock().request(units);
+    }
+
+    pub fn accept_push(
+        &self,
+        hook: &str,
+        presented_token: &str,
+        version: &str,
+    ) -> Result<Vec<Vec<String>>, PushRejected> {
+        let applied = self.planroom.applied_state().map_err(|e| {
+            warn!(hook, error = %format!("{e:#}"), "push refused; the applied scroll is unreadable");
+            PushRejected::Unrecorded
+        })?;
+        let units = vet_push(
+            applied.as_ref().map(|state| AppliedScroll {
+                scroll: &state.scroll,
+                content_id: state.scroll_content_id,
+            }),
+            &self.keyring,
+            self.tags.as_ref(),
+            &self.unusable_hook_warnings,
+            hook,
+            presented_token,
+            version,
+        )?;
+        self.planroom
+            .record_push(hook, version, chrono::Utc::now())
+            .map_err(|e| {
+                warn!(hook, error = %format!("{e:#}"), "push refused; it could not be recorded");
+                PushRejected::Unrecorded
+            })?;
+        self.request_units(units.clone());
+        Ok(units)
     }
 
     pub fn poll_tick(&self, clock: &dyn Fn() -> Instant) -> Result<Option<u64>, ForemanError> {
@@ -1005,21 +1100,31 @@ impl Foreman {
                 "poll plan panicked; no attempt was opened"
             )))
         });
-        let (opened, picks, listed_by_the_poll) = match planned {
-            Ok(PollFinding { work: None, .. }) => {
-                self.poll_clock().mark_polled(&due, now);
+        let (opened, picks, held_units, listed_by_the_poll) = match planned {
+            Ok(PollFinding {
+                work: None,
+                held_units,
+                ..
+            }) => {
+                let mut poll_clock = self.poll_clock();
+                poll_clock.mark_polled(&due, now);
+                poll_clock.return_held_requests(&due, &held_units);
                 return Ok(None);
             }
             Ok(PollFinding {
                 work: Some(picks),
+                held_units,
                 listings,
             }) => (
                 self.open_poll_attempt(cached.scroll_content_id),
                 picks,
+                held_units,
                 listings,
             ),
-            Err(ForemanError::HostBusy(_)) => (Ok(None), Vec::new(), TagListings::default()),
-            Err(e) => (Err(e), Vec::new(), TagListings::default()),
+            Err(ForemanError::HostBusy(_)) => {
+                (Ok(None), Vec::new(), Vec::new(), TagListings::default())
+            }
+            Err(e) => (Err(e), Vec::new(), Vec::new(), TagListings::default()),
         };
         let reconcile_id = match opened {
             Ok(Some(reconcile_id)) => reconcile_id,
@@ -1044,6 +1149,9 @@ impl Foreman {
                 image = %pick.image,
                 range = %pick.range,
                 tag = %pick.tag,
+                hook = pick.pushed.as_ref().map(|pushed| pushed.hook.as_str()),
+                recorded_push = pick.pushed.as_ref().and_then(|pushed| pushed.recorded.as_deref()),
+                used_recorded_push = pick.pushed.as_ref().map(|pushed| pushed.used_recorded),
                 "poll picked image tag"
             );
         }
@@ -1056,7 +1164,10 @@ impl Foreman {
             listed_by_the_poll,
         };
         let settled = self.run_reconcile_contained(reconcile_id, selected, scope);
-        self.poll_clock().mark_polled(&due, clock());
+        let mut poll_clock = self.poll_clock();
+        poll_clock.mark_polled(&due, clock());
+        poll_clock.return_held_requests(&due, &held_units);
+        drop(poll_clock);
         match settled {
             Some(result) => result.map(|_| Some(reconcile_id)),
             None => Err(ForemanError::Internal(anyhow::anyhow!(
@@ -1084,8 +1195,12 @@ impl Foreman {
         let prior = applied_outcomes(&steps);
         let due_scroll = scroll_pruned_to_units(cached, |path| due.units.contains(path));
         let mut listings = TagListings::default();
-        let resolved =
-            resolve_scroll_reusing(&due_scroll, self.tags.as_ref(), &NoPushes, &mut listings);
+        let resolved = resolve_scroll_reusing(
+            &due_scroll,
+            self.tags.as_ref(),
+            &PlanroomPushes::over(self.planroom.as_ref()),
+            &mut listings,
+        );
         let held = &resolved.failures;
         let units = resolved.scroll.leaf_units();
         let placed: Vec<(&Vec<String>, GlyphOp)> = units
@@ -1109,17 +1224,24 @@ impl Foreman {
                 action != GlyphAction::Noop
             }
         });
+        let held_units = held
+            .keys()
+            .filter(|unit_path| !resolved.awaiting_a_new_push.contains(*unit_path))
+            .cloned()
+            .collect();
         if !has_work {
             for (unit_path, reason) in held {
                 warn!(unit = ?unit_path, reason = %reason, "poll skipped a held unit; image tag unresolved");
             }
             return Ok(PollFinding {
                 work: None,
+                held_units,
                 listings,
             });
         }
         Ok(PollFinding {
             work: Some(resolved.picks),
+            held_units,
             listings,
         })
     }
@@ -2941,6 +3063,7 @@ impl std::error::Error for ForemanError {}
 
 struct PollFinding {
     work: Option<Vec<Pick>>,
+    held_units: Vec<Vec<String>>,
     listings: TagListings,
 }
 
@@ -3037,6 +3160,7 @@ fn image_pick(pick: &Pick) -> ImagePick {
         image: pick.image.clone(),
         range: pick.range.clone(),
         tag: pick.tag.clone(),
+        pushed: pick.pushed.clone(),
     }
 }
 

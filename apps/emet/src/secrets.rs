@@ -11,6 +11,7 @@ use crate::ir::{Chunk, HostValue, Secret, TagSource, Text};
 pub const GET: &str = "Secretspec.get";
 pub const IS_SECRET: &str = "String.isSecret";
 pub const LATEST_TAG: &str = "Registry.latestTag";
+pub const PUSHED_TAG: &str = "Registry.pushedTag";
 
 const MANIFEST_FILE: &str = "secretspec.toml";
 
@@ -118,6 +119,20 @@ impl SecretText {
         Some(out)
     }
 
+    pub fn seal_whole(&self) -> Result<Secret, String> {
+        if let [TextPiece::Sealed(secret)] = &self.0[..] {
+            return Ok(secret.clone());
+        }
+        match self.plaintext() {
+            Some(plaintext) => seal(&plaintext),
+            None => Err(
+                "an already-sealed secret read back out of a glyph cannot be joined into a \
+                 larger secret"
+                    .to_string(),
+            ),
+        }
+    }
+
     pub fn seal(&self) -> Result<Text, String> {
         let mut chunks = Vec::with_capacity(self.0.len());
         for piece in &self.0 {
@@ -209,6 +224,23 @@ pub fn image_tag(
         range: range.to_string(),
         source,
     })
+}
+
+pub fn hook_segment(builtin: &str, hook: &str) -> Result<(), String> {
+    let is_one_segment = !hook.is_empty()
+        && hook != "."
+        && hook != ".."
+        && hook
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if is_one_segment {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{builtin}` needs a hook that is one URL path segment — non-empty, and only \
+             letters, digits, `.`, `_`, and `-` — but `{hook}` is not one"
+        ))
+    }
 }
 
 fn names_a_tag_or_digest(image: &str) -> bool {

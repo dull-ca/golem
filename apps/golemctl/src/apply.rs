@@ -150,13 +150,38 @@ fn pick_lines(report: &serde_json::Value) -> Vec<String> {
         .flatten()
         .map(|pick| {
             format!(
-                "  image {} {} → {}",
+                "  image {} {} → {}{}",
                 field(pick, "image"),
                 field(pick, "range"),
-                field(pick, "tag")
+                field(pick, "tag"),
+                push_provenance(pick.get("pushed"))
             )
         })
         .collect()
+}
+
+fn push_provenance(pushed: Option<&serde_json::Value>) -> String {
+    let Some(pushed) = pushed else {
+        return String::new();
+    };
+    let hook = pushed
+        .get("hook")
+        .and_then(|hook| hook.as_str())
+        .unwrap_or("?");
+    let used_recorded = pushed
+        .get("used_recorded")
+        .and_then(|used| used.as_bool())
+        .unwrap_or(false);
+    match pushed
+        .get("recorded")
+        .and_then(|recorded| recorded.as_str())
+    {
+        Some(_) if used_recorded => format!(" (pushed by {hook})"),
+        Some(recorded) => {
+            format!(" (push {recorded} to {hook} not usable; highest in range)")
+        }
+        None => format!(" (nothing pushed to {hook} yet; highest in range)"),
+    }
 }
 
 // `settled` and a settle with no report both exit 0; every other terminal
@@ -466,6 +491,33 @@ mod tests {
                 "apply settled — revision 4",
                 "  image reg/app ^1.3 → v1.4.3",
                 "  image reg/web ^3 → v3.2.0",
+            ]
+        );
+    }
+
+    #[test]
+    fn summarize_report_says_whether_a_picked_tag_came_from_a_push() {
+        let report = serde_json::json!({
+            "outcome": "settled",
+            "revision": { "id": 5 },
+            "units": [],
+            "picks": [
+                { "unit_path": ["h1", "app"], "image": "reg/app", "range": "^1.3", "tag": "v1.4.3",
+                  "pushed": { "hook": "deploy-app", "recorded": "1.4.3", "used_recorded": true } },
+                { "unit_path": ["h1", "api"], "image": "reg/api", "range": "^1.3", "tag": "v1.4.2",
+                  "pushed": { "hook": "deploy-api", "recorded": "1.5.0", "used_recorded": false } },
+                { "unit_path": ["h1", "jobs"], "image": "reg/jobs", "range": "^2", "tag": "v2.0.1",
+                  "pushed": { "hook": "deploy-jobs", "used_recorded": false } }
+            ]
+        });
+        let lines = summarize_report(&report);
+        assert_eq!(
+            lines,
+            vec![
+                "apply settled — revision 5",
+                "  image reg/app ^1.3 → v1.4.3 (pushed by deploy-app)",
+                "  image reg/api ^1.3 → v1.4.2 (push 1.5.0 to deploy-api not usable; highest in range)",
+                "  image reg/jobs ^2 → v2.0.1 (nothing pushed to deploy-jobs yet; highest in range)",
             ]
         );
     }

@@ -1,7 +1,6 @@
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::Arc;
 
-use golemd::foreman::{Foreman, ForemanError, HostBusyReason, PlanScope};
-use golemd::image_tags::{TagError, TagLister};
+use golemd::foreman::{Foreman, PlanScope};
 use golemd::journal::{WalAction, WalStepState};
 use golemd::plan_report::{Observed, Unobservable};
 use golemd::planroom::{MemoryPlanRoom, PlanRoom};
@@ -13,8 +12,8 @@ use golemd::testing::{
     rebuilt_latest_report, unit_path, unit_report, FakeRegistry, MemoryHost,
 };
 use scroll_format::testing::{
-    apt, branch, container_unit, image_tag, leaf, manifest_bytes, pin_line, quadlet, quadlet_path,
-    service,
+    apt, branch, container_unit, container_unit_from, image_tag, leaf, manifest_bytes, pin_line,
+    pushed_with_placeholder_token, quadlet, quadlet_path, service,
 };
 use scroll_format::{Glyph, Scroll};
 
@@ -382,45 +381,52 @@ fn a_held_unit_whose_start_fails_fails_retryably_in_every_view() {
     assert_the_rebuilt_report_and_the_progress_view_agree_with_the_live_report(&held);
 }
 
-struct LockProbe {
-    foreman: OnceLock<Weak<Foreman>>,
-    bytes: Vec<u8>,
-    saw: Mutex<Vec<String>>,
-}
-
-struct ProbingRegistry(Arc<LockProbe>);
-
-impl TagLister for ProbingRegistry {
-    fn list_tags(&self, _image: &str) -> Result<Vec<String>, TagError> {
-        if let Some(foreman) = self.0.foreman.get().and_then(Weak::upgrade) {
-            let verdict = match foreman
-                .plan_manifest_scoped(&self.0.bytes, PlanScope::JournalAndHost)
-            {
-                Err(ForemanError::HostBusy(HostBusyReason::LockHeld)) => "lock held",
-                Err(ForemanError::HostBusy(HostBusyReason::AttemptUnsettled { .. })) => "lock free",
-                _ => "unexpected",
-            };
-            self.0.saw.lock().unwrap().push(verdict.to_string());
-        }
-        Ok(vec!["v1.4.2".to_string()])
-    }
-}
-
 #[test]
 fn resolution_runs_under_the_write_lock() {
     let bytes = h1_manifest(vec![app_unit()]);
-    let probe = Arc::new(LockProbe {
-        foreman: OnceLock::new(),
-        bytes: bytes.clone(),
-        saw: Mutex::new(Vec::new()),
-    });
-    let f = Arc::new(foreman_with_registry(
-        MemoryHost::new(),
-        ProbingRegistry(probe.clone()),
-    ));
-    probe.foreman.set(Arc::downgrade(&f)).unwrap();
+    let registry = FakeRegistry::new();
+    registry.publish("reg/app", &["v1.4.2"]);
+    let f = Arc::new(foreman_with_registry(MemoryHost::new(), registry.clone()));
+    registry.probe_the_write_lock_of(&f, bytes.clone());
 
     f.apply_manifest(&bytes).unwrap();
 
-    assert_eq!(*probe.saw.lock().unwrap(), ["lock held"]);
+    assert_eq!(registry.listed(), ["reg/app"]);
+    assert_eq!(registry.listings_under_the_write_lock(), 1);
+}
+
+fn pushed_app_unit() -> Scroll {
+    container_unit_from(
+        "app",
+        "reg/app",
+        "^1.3",
+        pushed_with_placeholder_token("app-release"),
+    )
+}
+
+#[test]
+fn apply_and_plan_resolve_a_recorded_push() {
+    let rec = MemoryHost::new();
+    let registry = FakeRegistry::new();
+    registry.publish("reg/app", &["v1.3.0", "v1.4.2"]);
+    let room = Arc::new(MemoryPlanRoom::new());
+    room.record_push("app-release", "1.3.0", chrono::Utc::now())
+        .unwrap();
+    let f = foreman_with_registry_over(room, rec.clone(), registry);
+    let bytes = h1_manifest(vec![pushed_app_unit()]);
+
+    let plan = f.plan_manifest(&bytes).unwrap();
+    f.apply_manifest(&bytes).unwrap();
+
+    assert_eq!(
+        plan.picks
+            .iter()
+            .map(|p| p.tag.as_str())
+            .collect::<Vec<_>>(),
+        ["v1.3.0"]
+    );
+    assert_eq!(
+        rec.file(&quadlet_path("app")).as_deref(),
+        Some("Image=reg/app:v1.3.0")
+    );
 }

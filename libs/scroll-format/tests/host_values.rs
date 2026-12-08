@@ -1,5 +1,5 @@
 use proptest::prelude::*;
-use scroll_format::testing::{image_tag, pin_line};
+use scroll_format::testing::{image_tag, pin_line, pushed_image_tag};
 use scroll_format::{Chunk, HostValue, Secret, Text};
 
 fn app_tag() -> Chunk {
@@ -90,4 +90,26 @@ fn pins_that_differ_only_in_image_or_range_have_different_keys() {
     let base = pin("reg.example/app", "^1.3");
     assert_ne!(base, pin("reg.example/app", "^1.4"));
     assert_ne!(base, pin("reg.example/web", "^1.3"));
+}
+
+#[test]
+fn a_pushed_key_fragment_names_the_hook_and_never_the_token() {
+    let line = Text::composed(vec![
+        Chunk::Lit("Image=reg.example/app:".to_string()),
+        pushed_image_tag("reg.example/app", "^1.3", "app-release"),
+    ]);
+    assert_eq!(
+        line.key_fragment(),
+        "Image=reg.example/app:<tag:reg.example/app:^1.3:pushed:app-release>"
+    );
+}
+
+#[test]
+fn a_pushed_tag_displays_without_its_token() {
+    let Chunk::Resolve(pushed) = pushed_image_tag("reg.example/app", "^1.3", "app-release") else {
+        unreachable!("an image tag is a resolve chunk")
+    };
+    let shown = pushed.to_string();
+    assert!(!shown.contains("fleet-2026"), "{shown}");
+    assert!(!shown.contains("[1, 2, 3]"), "{shown}");
 }

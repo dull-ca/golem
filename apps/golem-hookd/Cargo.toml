@@ -1,0 +1,15 @@
+[package]
+name    = "golem-hookd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum         = { workspace = true }
+tokio        = { workspace = true }
+reqwest      = { workspace = true }
+clap         = { workspace = true }
+anyhow       = { workspace = true }
+tracing      = { workspace = true }
+tracing-subscriber = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../libs/workspace-hack" }

@@ -1,0 +1,37 @@
+[Unit]
+Description=Golem push webhook forwarder
+Documentation=https://github.com/dull-ca/golem
+After=network-online.target golemd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/golem-hookd \
+    --listen 127.0.0.1:7475 \
+    --golemd http://127.0.0.1:7474
+Restart=on-failure
+RestartSec=5s
+
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=yes
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_INET AF_INET6
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+RestrictNamespaces=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectProc=invisible
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

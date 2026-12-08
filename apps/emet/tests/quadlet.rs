@@ -1,5 +1,8 @@
 use emet::compile_file;
-use emet::ir::{Chunk, Entry, Glyph, HostValue, TagSource, Text};
+use emet::ir::{Chunk, Entry, Glyph, HostValue, Secret, TagSource, Text};
+
+mod common;
+use common::project::Project;
 
 fn fixtures_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/quadlet")
@@ -453,6 +456,92 @@ fn quadlet_image_in_emits_a_resolve_chunk_in_the_container_file() {
             source: TagSource::Registry,
         })
     );
+    let Chunk::Lit(before) = &chunks[resolve - 1] else {
+        panic!("expected a literal before the Resolve chunk");
+    };
+    assert!(
+        before.ends_with("Image=ghcr.io/dull/golem:"),
+        "got {before:?}"
+    );
+}
+
+const IMAGE_PUSHED_ENTRY: &str = r#"module Main exposing (..)
+
+import Quadlet exposing
+  ( imagePushed
+  , Restart(..)
+  , Expose(..)
+  , Workload(..)
+  , workloadGlyphs
+  )
+
+main : List Scroll
+main =
+  [ scroll
+      { name = "pushed"
+      , glyphs =
+          workloadGlyphs
+            (Workload
+              { name = "pushed"
+              , image = imagePushed "ghcr.io" "dull/golem" "golem-release" (Secretspec.get "HOOK_TOKEN") "^1.2"
+              , env = []
+              , envFiles = []
+              , labels = []
+              , ports = []
+              , networks = []
+              , volumes = []
+              , restart = Always
+              , expose = Unexposed
+              })
+      }
+  ]
+"#;
+
+fn compile_image_pushed_project() -> emet::Compiled {
+    let project = Project::declaring(
+        "HOOK_TOKEN = { description = \"the push hook token\" }\n",
+        "HOOK_TOKEN=\"push-s3cret\"\n",
+    )
+    .with_library();
+    let entry = project.write("Main.emet", IMAGE_PUSHED_ENTRY);
+    emet::compile_file_with(&entry, project.options())
+        .unwrap_or_else(|e| panic!("the imagePushed entry compiles: {}", e.msg))
+}
+
+#[test]
+fn image_pushed_emits_a_pushed_resolve_chunk() {
+    let c = compile_image_pushed_project();
+    let path = "/etc/containers/systemd/pushed.container";
+    let contents = scroll(&c, "pushed")
+        .glyphs()
+        .iter()
+        .find_map(|g| match g {
+            Glyph::Filesystem {
+                path: p,
+                entry: Entry::File { contents, .. },
+            } if p == path => Some(contents),
+            _ => None,
+        })
+        .expect("container file glyph");
+    let Text::Composed(chunks) = contents else {
+        panic!("expected composed contents, got {contents:?}");
+    };
+    let resolve = chunks
+        .iter()
+        .position(|chunk| matches!(chunk, Chunk::Resolve(_)))
+        .expect("a Resolve chunk");
+    let Chunk::Resolve(HostValue::ImageTag {
+        image,
+        range,
+        source: TagSource::Pushed { hook, token },
+    }) = &chunks[resolve]
+    else {
+        panic!("expected a pushed resolve chunk, got {:?}", chunks[resolve]);
+    };
+    assert_eq!(image, "ghcr.io/dull/golem");
+    assert_eq!(range, "^1.2");
+    assert_eq!(hook, "golem-release");
+    assert!(matches!(token, Secret::Sealed { .. }), "{token:?}");
     let Chunk::Lit(before) = &chunks[resolve - 1] else {
         panic!("expected a literal before the Resolve chunk");
     };

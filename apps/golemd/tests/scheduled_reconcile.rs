@@ -3,8 +3,15 @@ use std::time::{Duration, Instant};
 
 use golemd::fake_reconciler::FakeReconciler;
 use golemd::foreman::{Foreman, ForemanError};
-use golemd::testing::{foreman_with_registry, h1_manifest, unit_path, FakeRegistry, MemoryHost};
-use scroll_format::testing::{container_unit, leaf, quadlet_path, service};
+use golemd::planroom::{MemoryPlanRoom, PlanRoom};
+use golemd::report::UnitOutcome;
+use golemd::testing::{
+    foreman_with_registry, foreman_with_registry_over, h1_manifest, unit_path, FakeRegistry,
+    MemoryHost, Restart,
+};
+use scroll_format::testing::{
+    container_unit, container_unit_from, leaf, pushed_with_placeholder_token, quadlet_path, service,
+};
 use scroll_format::Scroll;
 
 fn app_unit() -> Scroll {
@@ -353,4 +360,70 @@ fn a_held_unit_with_a_stopped_service_still_opens_a_poll_attempt() {
 
     assert!(polled.is_some());
     assert!(fake.is_running("app.service"));
+}
+
+fn pushed_app_unit() -> Scroll {
+    container_unit_from(
+        "app",
+        "reg/app",
+        "^1.4",
+        pushed_with_placeholder_token("app-release"),
+    )
+}
+
+#[test]
+fn a_pushed_tag_that_fails_to_start_rolls_back_and_is_retried_next_poll() {
+    let rec = MemoryHost::new();
+    let registry = FakeRegistry::new();
+    registry.publish("reg/app", &["v1.4.2"]);
+    let room = Arc::new(MemoryPlanRoom::new());
+    let f = foreman_with_registry_over(room.clone(), rec.clone(), registry.clone());
+    f.apply_manifest(&h1_manifest(vec![pushed_app_unit().with_poll(60)]))
+        .unwrap();
+    let t0 = Instant::now();
+    first_tick(&f, t0);
+    let restarts_before_poll = rec.restart_attempts().len();
+    let one_poll_of_restarts = [
+        Restart::of("app.service", "Image=reg/app:v1.4.3", false),
+        Restart::of("app.service", "Image=reg/app:v1.4.3", false),
+        Restart::of("app.service", "Image=reg/app:v1.4.2", true),
+    ];
+
+    registry.publish("reg/app", &["v1.4.3"]);
+    room.record_push("app-release", "1.4.3", chrono::Utc::now())
+        .unwrap();
+    rec.fail_restart_of("app.service", "v1.4.3");
+    let first = f.poll_tick(&|| t0 + secs(61)).unwrap().unwrap();
+
+    let first_report = f
+        .progress_projection(first, 0)
+        .unwrap()
+        .unwrap()
+        .report
+        .unwrap();
+    assert_eq!(first_report.units[0].outcome, UnitOutcome::RolledBack);
+    assert_eq!(
+        rec.file(&quadlet_path("app")).as_deref(),
+        Some("Image=reg/app:v1.4.2")
+    );
+    assert_eq!(
+        rec.restart_attempts()[restarts_before_poll..],
+        one_poll_of_restarts
+    );
+    let recorded = room.recorded_push("app-release").unwrap().unwrap();
+    assert_eq!(recorded.version, "1.4.3");
+    assert!(recorded.deployed_tags.is_empty(), "{recorded:?}");
+    assert_eq!(f.poll_tick(&|| t0 + secs(90)).unwrap(), None);
+
+    let second = f.poll_tick(&|| t0 + secs(122)).unwrap();
+
+    assert!(second.is_some_and(|id| id > first));
+    assert_eq!(
+        rec.restart_attempts()[restarts_before_poll..],
+        [one_poll_of_restarts.clone(), one_poll_of_restarts].concat()
+    );
+    assert_eq!(
+        rec.file(&quadlet_path("app")).as_deref(),
+        Some("Image=reg/app:v1.4.2")
+    );
 }

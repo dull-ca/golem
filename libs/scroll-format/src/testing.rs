@@ -1,6 +1,6 @@
 use crate::{
-    to_bytes, Chunk, Contents, Entry, Glyph, HostValue, Manifest, Perms, Policy, Scroll, TagSource,
-    Text,
+    to_bytes, Chunk, Contents, Entry, Glyph, HostValue, Manifest, Perms, Policy, Scroll, Secret,
+    TagSource, Text,
 };
 
 pub fn service(unit: &str) -> Glyph {
@@ -60,22 +60,53 @@ pub fn sealed(plaintext: &str) -> crate::Secret {
 }
 
 pub fn image_tag(image: &str, range: &str) -> Chunk {
+    image_tag_from(image, range, TagSource::Registry)
+}
+
+pub fn pushed_image_tag(image: &str, range: &str, hook: &str) -> Chunk {
+    image_tag_from(image, range, pushed_with_placeholder_token(hook))
+}
+
+pub fn pushed_with_placeholder_token(hook: &str) -> TagSource {
+    let placeholder_token = Secret::Sealed {
+        key_id: "fleet-2026".into(),
+        ciphertext: vec![1, 2, 3],
+    };
+    pushed_by(hook, placeholder_token)
+}
+
+pub fn pushed_by(hook: &str, token: Secret) -> TagSource {
+    TagSource::Pushed {
+        hook: hook.into(),
+        token,
+    }
+}
+
+pub fn image_tag_from(image: &str, range: &str, source: TagSource) -> Chunk {
     Chunk::Resolve(HostValue::ImageTag {
         image: image.into(),
         range: range.into(),
-        source: TagSource::Registry,
+        source,
     })
 }
 
 pub fn image_line(image: &str, range: &str) -> Text {
+    image_line_from(image, range, TagSource::Registry)
+}
+
+pub fn image_line_from(image: &str, range: &str, source: TagSource) -> Text {
     Text::composed(vec![
         Chunk::Lit(format!("Image={image}:")),
-        image_tag(image, range),
+        image_tag_from(image, range, source),
     ])
 }
 
 pub fn quadlet(path: &str, image: &str, range: &str) -> Glyph {
-    file(path, image_line(image, range))
+    quadlet_from(path, image, range, TagSource::Registry)
+}
+
+pub fn quadlet_from(path: &str, image: &str, range: &str, source: TagSource) -> Glyph {
+    file(path, image_line_from(image, range, source))
 }
 
 pub fn quadlet_path(name: &str) -> String {
@@ -83,10 +114,14 @@ pub fn quadlet_path(name: &str) -> String {
 }
 
 pub fn container_unit(name: &str, image: &str, range: &str) -> Scroll {
+    container_unit_from(name, image, range, TagSource::Registry)
+}
+
+pub fn container_unit_from(name: &str, image: &str, range: &str, source: TagSource) -> Scroll {
     leaf(
         name,
         vec![
-            quadlet(&quadlet_path(name), image, range),
+            quadlet_from(&quadlet_path(name), image, range, source),
             service(&format!("{name}.service")),
         ],
     )

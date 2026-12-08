@@ -21,8 +21,8 @@
 
 use axum::{
     body::Bytes,
-    extract::{Path, Query, Request, State as AxState},
-    http::{header::AUTHORIZATION, StatusCode},
+    extract::{DefaultBodyLimit, Path, Query, Request, State as AxState},
+    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
     middleware::{from_fn_with_state, Next},
     response::{IntoResponse, Json},
     routing::{get, post},
@@ -31,8 +31,12 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+use crate::constant_time::token_matches;
 use crate::foreman::Foreman;
 use crate::journal::AppliedState;
+use crate::pushes::PushRejected;
+
+const PUSH_BODY_LIMIT: usize = 4 * 1024;
 
 /// What every handler shares: the foreman, and the secret a caller must present
 /// if one is configured. `None` is an ungated daemon.
@@ -60,30 +64,22 @@ pub fn router(app: AppState) -> Router {
         .route("/revisions", get(revisions))
         .route("/revisions/:id", get(revision))
         .route("/status", get(status))
-        .with_state(app);
-    if gate_state.required_token.is_some() {
+        .with_state(app.clone());
+    let gated = if gate_state.required_token.is_some() {
         router.layer(from_fn_with_state(gate_state, require_bearer))
     } else {
         router
-    }
+    };
+    gated.merge(push_router(app))
 }
 
-/// Compare in time that depends on the token's length but not its bytes: the
-/// fold reads every byte whatever the first mismatch is, so a caller cannot
-/// learn the secret one character at a time from response timing. Written by
-/// hand rather than pulled from a crate — it is five lines, and golem takes no
-/// dependency for it.
-///
-/// NOTE: the length guard leaks the secret's length before any comparison
-/// runs. That is accepted (ADR 0042): the token is 32 random bytes from the
-/// harness's `secrets.token_urlsafe`, and knowing how long it is buys an
-/// attacker nothing they could not already assume.
-fn token_matches(presented: &str, required: &str) -> bool {
-    let (p, r) = (presented.as_bytes(), required.as_bytes());
-    if p.len() != r.len() {
-        return false;
-    }
-    p.iter().zip(r).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+fn push_router(app: AppState) -> Router {
+    Router::new()
+        .route(
+            "/pushes/:hook",
+            post(accept_push).layer(DefaultBodyLimit::max(PUSH_BODY_LIMIT)),
+        )
+        .with_state(app)
 }
 
 /// Admit a request only when it presents the configured secret. A malformed,
@@ -101,15 +97,46 @@ async fn require_bearer(
     let Some(required) = &state.required_token else {
         return next.run(req).await;
     };
-    let presented = req
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    match presented {
+    match presented_bearer(req.headers()) {
         Some(token) if token_matches(token, required) => next.run(req).await,
         _ => ApiError::unauthorized().into_response(),
     }
+}
+
+fn presented_bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PushedVersion {
+    version: String,
+}
+
+#[derive(Serialize)]
+struct QueuedUnits {
+    units: Vec<Vec<String>>,
+}
+
+async fn accept_push(
+    AxState(s): AxState<AppState>,
+    Path(hook): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let PushedVersion { version } =
+        serde_json::from_slice(&body).map_err(|_| ApiError::malformed_push())?;
+    let presented = presented_bearer(&headers).unwrap_or_default().to_string();
+    let foreman = s.foreman.clone();
+    let units =
+        tokio::task::spawn_blocking(move || foreman.accept_push(&hook, &presented, &version))
+            .await
+            .map_err(|e| ApiError::internal(anyhow::anyhow!("task join: {e}")))?
+            .map_err(ApiError::from_push)?;
+    Ok((StatusCode::ACCEPTED, Json(QueuedUnits { units })))
 }
 
 /// Run a blocking foreman call off the async runtime and map its errors to an
@@ -329,6 +356,49 @@ impl ApiError {
             status: StatusCode::NOT_FOUND,
             kind: "not-found".to_string(),
             message,
+            reconcile_id: None,
+        }
+    }
+    fn from_push(rejected: PushRejected) -> Self {
+        let (status, kind, message) = match rejected {
+            PushRejected::UnknownHook => (
+                StatusCode::NOT_FOUND,
+                "not-found",
+                "no push hook by that name in the applied scroll".to_string(),
+            ),
+            PushRejected::BadToken => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "missing or invalid hook token — this route takes Authorization: Bearer <hook token>".to_string(),
+            ),
+            PushRejected::OutOfRange => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "version-out-of-range",
+                "the version is not semver or is outside the range of a hole that uses this hook".to_string(),
+            ),
+            PushRejected::NotInRegistry => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "version-not-in-registry",
+                "the registry does not list this version for every image that uses this hook".to_string(),
+            ),
+            PushRejected::Unrecorded => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "the push could not be recorded; see the golemd log".to_string(),
+            ),
+        };
+        Self {
+            status,
+            kind: kind.to_string(),
+            message,
+            reconcile_id: None,
+        }
+    }
+    fn malformed_push() -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            kind: "bad-request".to_string(),
+            message: r#"the body must be {"version":"<semver>"}"#.to_string(),
             reconcile_id: None,
         }
     }

@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use scroll_format::{Contents, Entry, Glyph, HostValue, Scroll, TagSource};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::host::CommandRunner;
+use crate::planroom::{PlanRoom, RecordedPush};
 use crate::reconciler::EnactError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,14 +39,32 @@ pub trait TagLister: Send + Sync {
 }
 
 pub trait PushedVersions: Send + Sync {
-    fn pushed_tag(&self, image: &str) -> Option<String>;
+    fn recorded_push(&self, hook: &str) -> Result<Option<RecordedPush>, String>;
 }
 
 pub struct NoPushes;
 
 impl PushedVersions for NoPushes {
-    fn pushed_tag(&self, _image: &str) -> Option<String> {
-        None
+    fn recorded_push(&self, _hook: &str) -> Result<Option<RecordedPush>, String> {
+        Ok(None)
+    }
+}
+
+pub struct PlanroomPushes<'a> {
+    room: &'a dyn PlanRoom,
+}
+
+impl<'a> PlanroomPushes<'a> {
+    pub fn over(room: &'a dyn PlanRoom) -> Self {
+        Self { room }
+    }
+}
+
+impl PushedVersions for PlanroomPushes<'_> {
+    fn recorded_push(&self, hook: &str) -> Result<Option<RecordedPush>, String> {
+        self.room
+            .recorded_push(hook)
+            .map_err(|error| format!("{error:#}"))
     }
 }
 
@@ -118,10 +137,14 @@ impl<R: CommandRunner> TagLister for SkopeoTags<R> {
     }
 }
 
+pub(crate) fn tag_version(tag: &str) -> Option<semver::Version> {
+    semver::Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
+}
+
 pub fn highest_in_range(range: &semver::VersionReq, tags: &[String]) -> Option<String> {
     tags.iter()
         .filter_map(|tag| {
-            let version = semver::Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()?;
+            let version = tag_version(tag)?;
             range.matches(&version).then_some((version, tag))
         })
         .max_by(|(left, left_tag), (right, right_tag)| {
@@ -136,12 +159,27 @@ pub struct Pick {
     pub image: String,
     pub range: String,
     pub tag: String,
+    pub pushed: Option<PushedPick>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PushedPick {
+    pub hook: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded: Option<String>,
+    pub used_recorded: bool,
+}
+
+struct TagChoice {
+    tag: String,
+    pushed: Option<PushedPick>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedScroll {
     pub scroll: Scroll,
     pub failures: BTreeMap<Vec<String>, String>,
+    pub awaiting_a_new_push: BTreeSet<Vec<String>>,
     pub picks: Vec<Pick>,
 }
 
@@ -180,6 +218,7 @@ pub fn resolve_scroll_reusing(
     let mut resolved = ResolvedScroll {
         scroll: scroll.clone(),
         failures: BTreeMap::new(),
+        awaiting_a_new_push: BTreeSet::new(),
         picks: Vec::new(),
     };
     resolve_level(
@@ -187,6 +226,7 @@ pub fn resolve_scroll_reusing(
         &mut Vec::new(),
         &mut resolver,
         &mut resolved.failures,
+        &mut resolved.awaiting_a_new_push,
         &mut resolved.picks,
     );
     resolved
@@ -197,6 +237,7 @@ fn resolve_level(
     path: &mut Vec<String>,
     resolver: &mut TagResolver<'_>,
     failures: &mut BTreeMap<Vec<String>, String>,
+    awaiting_a_new_push: &mut BTreeSet<Vec<String>>,
     picks: &mut Vec<Pick>,
 ) {
     path.push(scroll.name.clone());
@@ -206,24 +247,54 @@ fn resolve_level(
                 *glyphs = resolved_glyphs;
                 picks.extend(unit_picks);
             }
-            Err(failure) => {
-                failures.insert(path.clone(), failure);
+            Err(unresolved) => {
+                if matches!(unresolved.cause, Unresolvable::PushedTagUnlisted { .. }) {
+                    awaiting_a_new_push.insert(path.clone());
+                }
+                failures.insert(path.clone(), unresolved.reason);
             }
         },
         Contents::Groups(children) => {
             for child in children {
-                resolve_level(child, path, resolver, failures, picks);
+                resolve_level(child, path, resolver, failures, awaiting_a_new_push, picks);
             }
         }
     }
     path.pop();
 }
 
+struct UnresolvedUnit {
+    reason: String,
+    cause: Unresolvable,
+}
+
+#[derive(Debug, PartialEq)]
+enum Unresolvable {
+    Held(String),
+    PushedTagUnlisted { version: String },
+}
+
+impl Unresolvable {
+    fn reason_for(&self, source: &TagSource) -> String {
+        match (self, source) {
+            (Unresolvable::Held(reason), _) => reason.clone(),
+            (Unresolvable::PushedTagUnlisted { version, .. }, TagSource::Pushed { hook, .. }) => {
+                format!("the registry does not list {version}, the version pushed to hook {hook}")
+            }
+            (Unresolvable::PushedTagUnlisted { version, .. }, TagSource::Registry) => {
+                format!("the registry does not list {version}")
+            }
+        }
+    }
+}
+
+type ResolvedUnit = (Vec<Glyph>, Vec<Pick>);
+
 fn resolve_unit(
     glyphs: &[Glyph],
     unit_path: &[String],
     resolver: &mut TagResolver<'_>,
-) -> Result<(Vec<Glyph>, Vec<Pick>), String> {
+) -> Result<ResolvedUnit, UnresolvedUnit> {
     let mut unit_picks: Vec<Pick> = Vec::new();
     let mut resolve_value = |value: &HostValue| {
         let HostValue::ImageTag {
@@ -231,31 +302,39 @@ fn resolve_unit(
             range,
             source,
         } = value;
-        let tag = resolver
-            .tag_for(image, range, source)
-            .map_err(|reason| format!("cannot resolve {image} {range}: {reason}"))?;
+        let TagChoice { tag, pushed } =
+            resolver
+                .tag_for(range, image, source)
+                .map_err(|cause| UnresolvedUnit {
+                    reason: format!(
+                        "cannot resolve {image} {range}: {}",
+                        cause.reason_for(source)
+                    ),
+                    cause,
+                })?;
         let pick = Pick {
             unit_path: unit_path.to_vec(),
             image: image.clone(),
             range: range.clone(),
             tag: tag.clone(),
+            pushed,
         };
         if !unit_picks.contains(&pick) {
             unit_picks.push(pick);
         }
-        Ok::<String, String>(tag)
+        Ok::<String, UnresolvedUnit>(tag)
     };
     let resolved = glyphs
         .iter()
         .map(|glyph| resolve_glyph(glyph, &mut resolve_value))
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<Result<Vec<_>, UnresolvedUnit>>()?;
     Ok((resolved, unit_picks))
 }
 
-fn resolve_glyph(
+fn resolve_glyph<E>(
     glyph: &Glyph,
-    resolve_value: &mut impl FnMut(&HostValue) -> Result<String, String>,
-) -> Result<Glyph, String> {
+    resolve_value: &mut impl FnMut(&HostValue) -> Result<String, E>,
+) -> Result<Glyph, E> {
     Ok(match glyph {
         Glyph::Filesystem {
             path,
@@ -282,39 +361,91 @@ struct TagResolver<'a> {
 }
 
 impl TagResolver<'_> {
-    fn tag_for(&mut self, image: &str, range: &str, source: &TagSource) -> Result<String, String> {
-        let requirement =
-            semver::VersionReq::parse(range).map_err(|error| format!("invalid range: {error}"))?;
+    fn tag_for(
+        &mut self,
+        range: &str,
+        image: &str,
+        source: &TagSource,
+    ) -> Result<TagChoice, Unresolvable> {
+        let requirement = semver::VersionReq::parse(range)
+            .map_err(|error| Unresolvable::Held(format!("invalid range: {error}")))?;
         let listed = self
             .listings
             .of(self.tags, image)
             .as_ref()
-            .map_err(TagError::to_string)?;
-        pick_tag(source, &requirement, listed, image, self.pushed)
-            .ok_or_else(|| "no tag matches the range".to_string())
+            .map_err(|error| Unresolvable::Held(error.to_string()))?;
+        pick_tag(source, image, &requirement, listed, self.pushed)?
+            .ok_or_else(|| Unresolvable::Held("no tag matches the range".to_string()))
     }
 }
 
 fn pick_tag(
     source: &TagSource,
+    image: &str,
     requirement: &semver::VersionReq,
     listed: &[String],
-    _image: &str,
-    _pushed: &dyn PushedVersions,
-) -> Option<String> {
-    match source {
-        TagSource::Registry => highest_in_range(requirement, listed),
-    }
+    pushed: &dyn PushedVersions,
+) -> Result<Option<TagChoice>, Unresolvable> {
+    let (hook, recorded) = match source {
+        TagSource::Registry => (None, None),
+        TagSource::Pushed { hook, .. } => (
+            Some(hook),
+            pushed.recorded_push(hook).map_err(|reason| {
+                Unresolvable::Held(format!(
+                    "cannot read the pushed version of hook {hook}: {reason}"
+                ))
+            })?,
+        ),
+    };
+    let recorded_tag = recorded
+        .as_ref()
+        .filter(|recorded| {
+            tag_version(&recorded.version).is_some_and(|version| requirement.matches(&version))
+        })
+        .map(|recorded| tag_of_recorded_push(recorded, image, requirement, listed))
+        .transpose()?;
+    let provenance = hook.map(|hook| PushedPick {
+        hook: hook.clone(),
+        used_recorded: recorded_tag.is_some(),
+        recorded: recorded.map(|recorded| recorded.version),
+    });
+    Ok(recorded_tag
+        .or_else(|| highest_in_range(requirement, listed))
+        .map(|tag| TagChoice {
+            tag,
+            pushed: provenance,
+        }))
+}
+
+fn tag_of_recorded_push(
+    recorded: &RecordedPush,
+    image: &str,
+    requirement: &semver::VersionReq,
+    listed: &[String],
+) -> Result<String, Unresolvable> {
+    let version = tag_version(&recorded.version);
+    let listed_spellings: Vec<String> = listed
+        .iter()
+        .filter(|tag| tag_version(tag) == version)
+        .cloned()
+        .collect();
+    highest_in_range(requirement, &listed_spellings)
+        .or_else(|| recorded.deployed_tag(image).map(str::to_string))
+        .ok_or_else(|| Unresolvable::PushedTagUnlisted {
+            version: recorded.version.clone(),
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::host::CommandOutput;
+    use crate::planroom::{MemoryPlanRoom, PlanRoom};
     use crate::reconciler::{EnactError, EnactResult};
     use crate::testing::{unit_path, FakeRegistry};
     use proptest::prelude::*;
-    use scroll_format::testing::{branch, image_line, leaf, quadlet};
+    use scroll_format::testing::{branch, image_line, leaf, pushed_image_tag, quadlet};
+    use scroll_format::Text;
     use std::sync::Mutex;
 
     fn tags(list: &[&str]) -> Vec<String> {
@@ -536,5 +667,154 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![&unit_path("web")]
         );
+    }
+
+    fn pushed_unit(range: &str, hook: &str) -> Scroll {
+        branch(
+            "h1",
+            vec![leaf(
+                "web",
+                vec![Glyph::LineInFile {
+                    path: "/etc/golem/pins".to_string(),
+                    line: Text::composed(vec![pushed_image_tag("reg/app", range, hook)]),
+                }],
+            )],
+        )
+    }
+
+    fn pushed_pick(pushed: &dyn PushedVersions, range: &str, listed: &[&str]) -> String {
+        let registry = FakeRegistry::new();
+        registry.publish("reg/app", listed);
+        let resolved = resolve_scroll(&pushed_unit(range, "app-release"), &registry, pushed);
+        assert!(resolved.failures.is_empty(), "{:?}", resolved.failures);
+        resolved.picks[0].tag.clone()
+    }
+
+    fn room_with_push(version: &str) -> MemoryPlanRoom {
+        let room = MemoryPlanRoom::new();
+        room.record_push("app-release", version, chrono::Utc::now())
+            .unwrap();
+        room
+    }
+
+    #[test]
+    fn a_recorded_push_outside_a_narrowed_range_is_ignored() {
+        let room = room_with_push("1.3.0");
+        let pushes = PlanroomPushes::over(&room);
+        let listed = ["1.3.0", "v1.4.2"];
+
+        assert_eq!(pushed_pick(&pushes, "^1.4", &listed), "v1.4.2");
+        assert_eq!(pushed_pick(&pushes, "^1.3", &listed), "1.3.0");
+    }
+
+    #[test]
+    fn a_recorded_push_the_registry_does_not_list_holds_the_unit_naming_hook_and_tag() {
+        let room = room_with_push("1.3.5");
+        let registry = FakeRegistry::new();
+        registry.publish("reg/app", &["1.3.0", "v1.4.2"]);
+
+        let resolved = resolve_scroll(
+            &pushed_unit("^1.3", "app-release"),
+            &registry,
+            &PlanroomPushes::over(&room),
+        );
+
+        assert!(resolved.picks.is_empty());
+        let reason = &resolved.failures[&unit_path("web")];
+        assert!(
+            reason.contains("app-release") && reason.contains("1.3.5"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_recorded_push_names_the_tag_as_the_registry_lists_it() {
+        for (recorded, listed, picked) in [
+            ("1.4.3", &["v1.4.3", "1.4.4"][..], "v1.4.3"),
+            ("1.4.3", &["v1.4.3", "1.4.3", "1.4.4"][..], "1.4.3"),
+            ("1.4.3", &["1.4.3", "v1.4.3", "1.4.4"][..], "1.4.3"),
+            ("v1.4.3", &["1.4.3", "1.4.4"][..], "1.4.3"),
+        ] {
+            let room = room_with_push(recorded);
+            assert_eq!(
+                pushed_pick(&PlanroomPushes::over(&room), "^1.4", listed),
+                picked,
+                "{recorded} {listed:?}"
+            );
+        }
+    }
+
+    fn pushed_provenance(pushed: &dyn PushedVersions, range: &str) -> Option<PushedPick> {
+        let registry = FakeRegistry::new();
+        registry.publish("reg/app", &["1.3.0", "v1.4.2"]);
+        let resolved = resolve_scroll(&pushed_unit(range, "app-release"), &registry, pushed);
+        assert!(resolved.failures.is_empty(), "{:?}", resolved.failures);
+        resolved.picks[0].pushed.clone()
+    }
+
+    #[test]
+    fn a_pick_names_its_hook_and_whether_the_recorded_push_was_used() {
+        let room = room_with_push("1.3.0");
+        let pushes = PlanroomPushes::over(&room);
+        assert_eq!(
+            pushed_provenance(&pushes, "^1.3"),
+            Some(PushedPick {
+                hook: "app-release".to_string(),
+                recorded: Some("1.3.0".to_string()),
+                used_recorded: true,
+            })
+        );
+        assert_eq!(
+            pushed_provenance(&pushes, "^1.4"),
+            Some(PushedPick {
+                hook: "app-release".to_string(),
+                recorded: Some("1.3.0".to_string()),
+                used_recorded: false,
+            })
+        );
+        assert_eq!(
+            pushed_provenance(&NoPushes, "^1.3"),
+            Some(PushedPick {
+                hook: "app-release".to_string(),
+                recorded: None,
+                used_recorded: false,
+            })
+        );
+    }
+
+    struct UnreadablePushes;
+
+    impl PushedVersions for UnreadablePushes {
+        fn recorded_push(&self, _hook: &str) -> Result<Option<RecordedPush>, String> {
+            Err("planroom is locked".to_string())
+        }
+    }
+
+    #[test]
+    fn an_unreadable_push_record_fails_only_its_unit() {
+        let mut scroll = pushed_unit("^1.3", "app-release");
+        let Contents::Groups(units) = &mut scroll.contents else {
+            panic!("root is a branch");
+        };
+        units.push(leaf(
+            "api",
+            vec![quadlet("/etc/c.container", "reg/app", "^1.3")],
+        ));
+        let registry = FakeRegistry::new();
+        registry.publish("reg/app", &["1.3.0", "v1.4.2"]);
+
+        let resolved = resolve_scroll(&scroll, &registry, &UnreadablePushes);
+
+        assert_eq!(
+            resolved.failures.keys().cloned().collect::<Vec<_>>(),
+            vec![unit_path("web")]
+        );
+        let message = &resolved.failures[&unit_path("web")];
+        assert!(
+            message.contains("app-release") && message.contains("planroom is locked"),
+            "{message}"
+        );
+        assert!(!message.contains("fleet-2026"), "{message}");
+        assert_eq!(resolved.picks.len(), 1);
     }
 }
