@@ -59,30 +59,24 @@ fn read_request(stream: &mut TcpStream) -> String {
 }
 
 fn run_golemctl_apply(addr: &str, json: bool) -> std::process::Output {
-    let manifest_path = std::env::temp_dir().join(format!(
-        "golemctl-json-stdout-test-{}.bin",
-        std::process::id()
-    ));
-    std::fs::write(&manifest_path, b"\x00").unwrap();
+    let mut manifest = tempfile::NamedTempFile::new().unwrap();
+    manifest.write_all(b"\x00").unwrap();
 
     let mut argv = vec![
         "apply".to_string(),
-        manifest_path.display().to_string(),
+        manifest.path().display().to_string(),
         addr.to_string(),
     ];
     if json {
         argv.push("--json".to_string());
     }
 
-    let output = Command::new(env!("CARGO_BIN_EXE_golemctl"))
+    Command::new(env!("CARGO_BIN_EXE_golemctl"))
         .args(&argv)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .expect("spawn golemctl");
-
-    std::fs::remove_file(&manifest_path).ok();
-    output
+        .expect("spawn golemctl")
 }
 
 #[test]
