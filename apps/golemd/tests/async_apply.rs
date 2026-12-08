@@ -14,7 +14,9 @@ use golemd::report::{FailClassReport, FailPhase};
 use golemd::testing::{
     failed_units, foreman_over, keep_on_exhaust, rebuilt_latest_report, MemoryHost,
 };
-use scroll_format::testing::{apt, file, leaf, manifest_bytes as manifest_bytes_of, service};
+use scroll_format::testing::{
+    apt, file, leaf, manifest_bytes as manifest_bytes_of, quadlet_path, service,
+};
 use scroll_format::{ContentId, Contents, Glyph, Manifest, Scroll};
 
 fn quiet_retry() -> RetryConfig {
@@ -539,18 +541,18 @@ fn a_rebuilt_report_matches_the_live_one_for_a_failed_removal() {
     assert_eq!(failed_units(&rebuilt_latest_report(room)), live);
 }
 
-const APP_QUADLET: &str = "/etc/containers/systemd/app.container";
-const WEB_QUADLET: &str = "/etc/containers/systemd/web.container";
-
 fn app_running(image: &str) -> Vec<u8> {
     manifest_bytes_of(leaf(
         "h1",
-        vec![file(APP_QUADLET, image), service("app.service")],
+        vec![file(&quadlet_path("app"), image), service("app.service")],
     ))
 }
 
 fn web_without_its_service(image: &str) -> Vec<u8> {
-    manifest_bytes_of(leaf("h1", vec![file(WEB_QUADLET, image), apt("curl")]))
+    manifest_bytes_of(leaf(
+        "h1",
+        vec![file(&quadlet_path("web"), image), apt("curl")],
+    ))
 }
 
 struct FailedServiceCase {

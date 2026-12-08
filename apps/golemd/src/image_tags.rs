@@ -292,7 +292,7 @@ mod tests {
     use super::*;
     use crate::host::CommandOutput;
     use crate::reconciler::{EnactError, EnactResult};
-    use crate::testing::FakeRegistry;
+    use crate::testing::{unit_path, FakeRegistry};
     use scroll_format::testing::{branch, image_line, leaf, quadlet};
     use std::sync::Mutex;
 
@@ -413,14 +413,10 @@ mod tests {
         }
     }
 
-    fn unit_path(name: &str) -> Vec<String> {
-        vec!["host".to_string(), name.to_string()]
-    }
-
     #[test]
     fn one_listing_per_image_per_resolve() {
         let scroll = branch(
-            "host",
+            "h1",
             vec![
                 leaf(
                     "web",
@@ -451,10 +447,7 @@ mod tests {
             vec![quadlet("/etc/x.container", "reg/app", "not a range")],
         );
         let healthy = leaf("web", vec![quadlet("/etc/a.container", "reg/app", "^1.3")]);
-        let scroll = branch(
-            "host",
-            vec![unmatched.clone(), unparseable.clone(), healthy],
-        );
+        let scroll = branch("h1", vec![unmatched.clone(), unparseable.clone(), healthy]);
         let registry = FakeRegistry::new();
         registry.publish("reg/app", &["1.3.0"]);
         let resolved = resolve_scroll(&scroll, &registry, &NoPushes);

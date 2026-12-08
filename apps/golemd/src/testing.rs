@@ -64,7 +64,15 @@ pub fn foreman_with_registry<R: Reconciler + 'static>(
     reconciler: R,
     registry: impl TagLister + 'static,
 ) -> Foreman {
-    foreman_over(Arc::new(MemoryPlanRoom::new()), reconciler).with_tag_lister(Box::new(registry))
+    foreman_with_registry_over(Arc::new(MemoryPlanRoom::new()), reconciler, registry)
+}
+
+pub fn foreman_with_registry_over<R: Reconciler + 'static>(
+    room: Arc<MemoryPlanRoom>,
+    reconciler: R,
+    registry: impl TagLister + 'static,
+) -> Foreman {
+    foreman_over(room, reconciler).with_tag_lister(Box::new(registry))
 }
 
 pub fn h1_manifest(units: Vec<Scroll>) -> Vec<u8> {

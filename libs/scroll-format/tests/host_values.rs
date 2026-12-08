@@ -1,5 +1,5 @@
-use scroll_format::testing::{file, image_tag};
-use scroll_format::{content_id_of_glyph, Chunk, Glyph, Secret, Text};
+use scroll_format::testing::{file, image_tag, pin_line};
+use scroll_format::{content_id_of_glyph, Chunk, Secret, Text};
 
 const QUADLET_PATH: &str = "/etc/containers/systemd/app.container";
 
@@ -75,16 +75,7 @@ fn resolving_keeps_secret_holes_composed() {
 
 #[test]
 fn pins_that_differ_only_in_image_or_range_have_different_keys() {
-    let pin = |image: &str, range: &str| {
-        Glyph::LineInFile {
-            path: "/etc/golem/pins".to_string(),
-            line: Text::composed(vec![
-                Chunk::Lit("app=".to_string()),
-                image_tag(image, range),
-            ]),
-        }
-        .key()
-    };
+    let pin = |image: &str, range: &str| pin_line("app", image_tag(image, range)).key();
     let base = pin("reg.example/app", "^1.3");
     assert_ne!(base, pin("reg.example/app", "^1.4"));
     assert_ne!(base, pin("reg.example/web", "^1.3"));

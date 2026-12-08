@@ -9,37 +9,21 @@ use golemd::report::{
     FailClassReport, GlyphAction, GlyphOutcome, ReconcileReport, TopOutcome, UnitOutcome,
 };
 use golemd::testing::{
-    failed_units, foreman_over, foreman_with_registry, h1_manifest, line, rebuilt_latest_report,
-    unit_path, unit_report, FakeRegistry, MemoryHost,
+    failed_units, foreman_with_registry, foreman_with_registry_over, h1_manifest, line,
+    rebuilt_latest_report, unit_path, unit_report, FakeRegistry, MemoryHost,
 };
-use scroll_format::testing::{apt, branch, image_tag, leaf, manifest_bytes, quadlet, service};
-use scroll_format::{Chunk, Glyph, Scroll, Text};
-
-const APP_QUADLET: &str = "/etc/containers/systemd/app.container";
-const WEB_QUADLET: &str = "/etc/containers/systemd/web.container";
-
-fn pinned_line(image: &str, range: &str) -> Glyph {
-    Glyph::LineInFile {
-        path: "/etc/golem/pins".to_string(),
-        line: Text::composed(vec![
-            Chunk::Lit(format!("{image}=")),
-            image_tag(image, range),
-        ]),
-    }
-}
+use scroll_format::testing::{
+    apt, branch, container_unit, image_tag, leaf, manifest_bytes, pin_line, quadlet, quadlet_path,
+    service,
+};
+use scroll_format::{Glyph, Scroll};
 
 fn app_unit() -> Scroll {
-    leaf(
-        "app",
-        vec![
-            quadlet(APP_QUADLET, "reg/app", "^1.3"),
-            service("app.service"),
-        ],
-    )
+    container_unit("app", "reg/app", "^1.3")
 }
 
 fn web_unit() -> Scroll {
-    leaf("web", vec![quadlet(WEB_QUADLET, "reg/web", "^3")])
+    container_unit("web", "reg/web", "^3")
 }
 
 #[test]
@@ -56,7 +40,7 @@ fn first_apply_writes_the_highest_matching_tag() {
 
     assert_eq!(report.units[0].outcome, UnitOutcome::Settled);
     assert_eq!(
-        rec.file(APP_QUADLET).as_deref(),
+        rec.file(&quadlet_path("app")).as_deref(),
         Some("Image=reg/app:v1.4.2")
     );
 }
@@ -74,13 +58,13 @@ fn a_new_tag_replaces_the_file_and_restarts_the_unit() {
     registry.publish("reg/app", &["v1.4.3"]);
     let report = f.apply_manifest(&bytes).unwrap();
 
-    let quadlet_line = line(&report, &format!("file:{APP_QUADLET}"));
+    let quadlet_line = line(&report, &format!("file:{}", quadlet_path("app")));
     assert_eq!(
         (quadlet_line.action, quadlet_line.outcome),
         (GlyphAction::Replace, GlyphOutcome::Applied)
     );
     assert_eq!(
-        rec.file(APP_QUADLET).as_deref(),
+        rec.file(&quadlet_path("app")).as_deref(),
         Some("Image=reg/app:v1.4.3")
     );
     assert_eq!(rec.restarts()[restarts_before..], ["app.service"]);
@@ -96,13 +80,13 @@ fn an_unresolvable_unit_fails_alone_and_removes_nothing() {
     let app = leaf(
         "app",
         vec![
-            quadlet(APP_QUADLET, "reg/app", "^1.3"),
-            pinned_line("reg/app", "^1.3"),
+            quadlet(&quadlet_path("app"), "reg/app", "^1.3"),
+            pin_line("reg/app", image_tag("reg/app", "^1.3")),
             service("app.service"),
         ],
     );
     let web = |extra: Vec<Glyph>| {
-        let mut glyphs = vec![quadlet(WEB_QUADLET, "reg/web", "^3")];
+        let mut glyphs = vec![quadlet(&quadlet_path("web"), "reg/web", "^3")];
         glyphs.extend(extra);
         leaf("web", glyphs)
     };
@@ -134,7 +118,7 @@ fn an_unresolvable_unit_fails_alone_and_removes_nothing() {
         .flat_map(|unit| &unit.glyphs)
         .all(|line| line.action != GlyphAction::Remove));
     assert_eq!(
-        rec.file(APP_QUADLET).as_deref(),
+        rec.file(&quadlet_path("app")).as_deref(),
         Some("Image=reg/app:v1.4.2")
     );
 }
@@ -198,7 +182,7 @@ fn plan_against_host_observes_the_resolved_contents() {
     let quadlet_op = plan
         .ops
         .iter()
-        .find(|op| op.glyph_key == format!("file:{APP_QUADLET}"))
+        .find(|op| op.glyph_key == format!("file:{}", quadlet_path("app")))
         .unwrap();
     assert_eq!(quadlet_op.action, GlyphAction::Noop);
     assert_eq!(quadlet_op.observed, Some(Observed::Realized));
@@ -242,7 +226,7 @@ fn an_unchanged_tag_reapplies_as_noop_without_restart() {
 
     let report = f.apply_manifest(&bytes).unwrap();
 
-    let quadlet_line = line(&report, &format!("file:{APP_QUADLET}"));
+    let quadlet_line = line(&report, &format!("file:{}", quadlet_path("app")));
     assert_eq!(
         (quadlet_line.action, quadlet_line.outcome),
         (GlyphAction::Noop, GlyphOutcome::Unchanged)
@@ -257,8 +241,7 @@ fn a_rebuilt_report_matches_the_live_one_for_a_unit_held_by_an_unreachable_regis
     registry.publish("reg/web", &["v3.1.0"]);
     registry.go_dark("reg/app");
 
-    let live = foreman_over(room.clone(), MemoryHost::new())
-        .with_tag_lister(Box::new(registry))
+    let live = foreman_with_registry_over(room.clone(), MemoryHost::new(), registry)
         .apply_manifest(&h1_manifest(vec![app_unit(), web_unit()]))
         .unwrap();
     let rebuilt = rebuilt_latest_report(room);
@@ -286,8 +269,7 @@ fn apply_again_once_the_registry_goes_dark(arrange: impl FnOnce(&MemoryHost)) ->
     let rec = MemoryHost::new();
     let registry = FakeRegistry::new();
     registry.publish("reg/app", &["v1.4.2"]);
-    let foreman =
-        foreman_over(room.clone(), rec.clone()).with_tag_lister(Box::new(registry.clone()));
+    let foreman = foreman_with_registry_over(room.clone(), rec.clone(), registry.clone());
     let bytes = h1_manifest(vec![app_unit()]);
     foreman.apply_manifest(&bytes).unwrap();
     registry.go_dark("reg/app");
@@ -378,10 +360,10 @@ fn a_held_unit_still_starts_its_down_service_and_every_view_reports_it_held() {
             && step.action == WalAction::Converge
             && step.state == WalStepState::Done
             && step.unit_path == unit_path("app")));
-    assert!(!rows
-        .iter()
-        .any(|step| step.glyph_key == format!("file:{APP_QUADLET}")
-            && step.state == WalStepState::Done));
+    assert!(!rows.iter().any(
+        |step| step.glyph_key == format!("file:{}", quadlet_path("app"))
+            && step.state == WalStepState::Done
+    ));
     assert!(held.rec.is_running("app.service"));
     assert_eq!(held.live.units[0].outcome, UnitOutcome::Partial);
     assert_the_rebuilt_report_and_the_progress_view_agree_with_the_live_report(&held);
@@ -432,10 +414,10 @@ fn resolution_runs_under_the_write_lock() {
         bytes: bytes.clone(),
         saw: Mutex::new(Vec::new()),
     });
-    let f = Arc::new(
-        foreman_over(Arc::new(MemoryPlanRoom::new()), MemoryHost::new())
-            .with_tag_lister(Box::new(ProbingRegistry(probe.clone()))),
-    );
+    let f = Arc::new(foreman_with_registry(
+        MemoryHost::new(),
+        ProbingRegistry(probe.clone()),
+    ));
     probe.foreman.set(Arc::downgrade(&f)).unwrap();
 
     f.apply_manifest(&bytes).unwrap();

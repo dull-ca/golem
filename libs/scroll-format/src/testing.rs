@@ -78,6 +78,27 @@ pub fn quadlet(path: &str, image: &str, range: &str) -> Glyph {
     file(path, image_line(image, range))
 }
 
+pub fn quadlet_path(name: &str) -> String {
+    format!("/etc/containers/systemd/{name}.container")
+}
+
+pub fn container_unit(name: &str, image: &str, range: &str) -> Scroll {
+    leaf(
+        name,
+        vec![
+            quadlet(&quadlet_path(name), image, range),
+            service(&format!("{name}.service")),
+        ],
+    )
+}
+
+pub fn pin_line(name: &str, value: Chunk) -> Glyph {
+    Glyph::LineInFile {
+        path: "/etc/golem/pins".into(),
+        line: Text::composed(vec![Chunk::Lit(format!("{name}=")), value]),
+    }
+}
+
 pub fn leaf(name: &str, glyphs: Vec<Glyph>) -> Scroll {
     Scroll {
         name: name.into(),
