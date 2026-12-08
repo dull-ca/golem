@@ -675,5 +675,8 @@ fn a_rebuilt_report_keeps_the_class_reason_and_attempts_of_a_failed_restart_onto
         .as_str()
         .unwrap()
         .contains("could not restart app.service onto the restored config"));
-    assert_eq!(restored(&rebuilt_latest_report(room)), live_restored);
+    assert_eq!(
+        failed_units_json(&rebuilt_latest_report(room)),
+        failed_units_json(&live)
+    );
 }
