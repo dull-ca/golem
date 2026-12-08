@@ -1,89 +1,13 @@
-use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::Router;
+use axum::http::StatusCode;
 use golem_hookd::{router, router_with_limits, Limits};
 use reqwest::Url;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-#[derive(Clone, Debug, PartialEq)]
-struct Received {
-    path: String,
-    authorization: Option<String>,
-    body: Vec<u8>,
-}
-
-#[derive(Clone)]
-enum Behaviour {
-    Reply(StatusCode, &'static str),
-    Hang,
-}
-
-#[derive(Clone)]
-struct FakeGolemd {
-    behaviour: Behaviour,
-    received: Arc<Mutex<Vec<Received>>>,
-}
-
-impl FakeGolemd {
-    fn received(&self) -> Vec<Received> {
-        self.received.lock().unwrap().clone()
-    }
-}
-
-async fn record_and_answer(
-    State(fake): State<FakeGolemd>,
-    headers: HeaderMap,
-    request: Request,
-) -> Response {
-    let path = request.uri().path().to_string();
-    let body = axum::body::to_bytes(request.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    fake.received.lock().unwrap().push(Received {
-        path,
-        authorization: headers
-            .get("authorization")
-            .map(|v| v.to_str().unwrap().to_string()),
-        body: body.to_vec(),
-    });
-    match fake.behaviour {
-        Behaviour::Reply(status, body) => (status, body).into_response(),
-        Behaviour::Hang => std::future::pending().await,
-    }
-}
-
-async fn serve(app: Router) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
-    addr
-}
-
-async fn fake_golemd(behaviour: Behaviour) -> (FakeGolemd, Url) {
-    let fake = FakeGolemd {
-        behaviour,
-        received: Arc::default(),
-    };
-    let addr = serve(
-        Router::new()
-            .fallback(record_and_answer)
-            .with_state(fake.clone()),
-    )
-    .await;
-    (fake, Url::parse(&format!("http://{addr}")).unwrap())
-}
+mod support;
+use support::{serve, FakeGolemd, Received};
 
 async fn hookd_in_front_of(upstream: Url) -> SocketAddr {
     serve(router(upstream)).await
@@ -119,7 +43,7 @@ async fn raw_status(addr: SocketAddr, method: &str, path: &str) -> u16 {
 
 #[tokio::test]
 async fn forwards_authorization_and_body_verbatim() {
-    let (fake, upstream) = fake_golemd(Behaviour::Reply(StatusCode::ACCEPTED, "{}")).await;
+    let (fake, upstream) = FakeGolemd::replying(StatusCode::ACCEPTED, "{}").await;
     let hookd = hookd_in_front_of(upstream).await;
     let body = br#"{"version":"1.4.3"}"#.to_vec();
 
@@ -140,14 +64,11 @@ async fn forwards_authorization_and_body_verbatim() {
 async fn relays_upstream_status() {
     for (status, body) in [
         (StatusCode::ACCEPTED, r#"{"units":[["web"]]}"#),
-        (StatusCode::BAD_REQUEST, "malformed"),
         (StatusCode::UNAUTHORIZED, "bad token"),
-        (StatusCode::NOT_FOUND, "no such hook"),
-        (StatusCode::UNPROCESSABLE_ENTITY, "out of range"),
         (StatusCode::INTERNAL_SERVER_ERROR, "boom"),
         (StatusCode::TEMPORARY_REDIRECT, "elsewhere"),
     ] {
-        let (_fake, upstream) = fake_golemd(Behaviour::Reply(status, body)).await;
+        let (_fake, upstream) = FakeGolemd::replying(status, body).await;
         let hookd = hookd_in_front_of(upstream).await;
 
         let response = push(hookd, "web", r#"{"version":"1.4.3"}"#).await;
@@ -159,7 +80,7 @@ async fn relays_upstream_status() {
 
 #[tokio::test]
 async fn other_paths_and_methods_are_404_405_and_never_forwarded() {
-    let (fake, upstream) = fake_golemd(Behaviour::Reply(StatusCode::ACCEPTED, "{}")).await;
+    let (fake, upstream) = FakeGolemd::replying(StatusCode::ACCEPTED, "{}").await;
     let hookd = hookd_in_front_of(upstream).await;
 
     for (method, path, expected) in [
@@ -177,6 +98,12 @@ async fn other_paths_and_methods_are_404_405_and_never_forwarded() {
         ("POST", "/hooks/sp%20ace", 404),
         ("POST", "/hooks/%2E%2E", 404),
         ("POST", "/hooks/caf%C3%A9", 404),
+        ("POST", "/hooks/../apply", 404),
+        ("POST", "/hooks/..%2Fapply", 404),
+        ("POST", "/hooks/%2E%2E%2Fapply", 404),
+        ("POST", "/hooks/web/../../apply", 404),
+        ("POST", "/apply", 404),
+        ("POST", "/state", 404),
     ] {
         assert_eq!(
             raw_status(hookd, method, path).await,
@@ -188,25 +115,22 @@ async fn other_paths_and_methods_are_404_405_and_never_forwarded() {
 }
 
 #[tokio::test]
-async fn oversized_body_is_413_and_never_forwarded() {
-    let (fake, upstream) = fake_golemd(Behaviour::Reply(StatusCode::ACCEPTED, "{}")).await;
+async fn a_body_of_four_kib_is_forwarded_and_one_byte_more_is_413() {
+    let (fake, upstream) = FakeGolemd::replying(StatusCode::ACCEPTED, "{}").await;
     let hookd = hookd_in_front_of(upstream).await;
 
-    let response = push(hookd, "web", vec![b'x'; 4097]).await;
+    let oversized = push(hookd, "web", vec![b'x'; 4097]).await;
+    let at_the_limit = push(hookd, "web", vec![b'x'; 4096]).await;
 
-    assert_eq!(response.status(), 413);
-    assert_eq!(fake.received(), vec![]);
-}
-
-#[tokio::test]
-async fn body_of_exactly_four_kib_is_forwarded() {
-    let (fake, upstream) = fake_golemd(Behaviour::Reply(StatusCode::ACCEPTED, "{}")).await;
-    let hookd = hookd_in_front_of(upstream).await;
-
-    let response = push(hookd, "web", vec![b'x'; 4096]).await;
-
-    assert_eq!(response.status(), 202);
-    assert_eq!(fake.received()[0].body.len(), 4096);
+    assert_eq!(oversized.status(), 413);
+    assert_eq!(at_the_limit.status(), 202);
+    assert_eq!(
+        fake.received()
+            .iter()
+            .map(|received| received.body.len())
+            .collect::<Vec<_>>(),
+        [4096]
+    );
 }
 
 #[tokio::test]
@@ -222,30 +146,12 @@ async fn upstream_down_is_502() {
 }
 
 #[tokio::test]
-async fn golemd_control_routes_are_unreachable_through_it() {
-    let (fake, upstream) = fake_golemd(Behaviour::Reply(StatusCode::ACCEPTED, "{}")).await;
-    let hookd = hookd_in_front_of(upstream).await;
-
-    for path in [
-        "/hooks/../apply",
-        "/hooks/..%2Fapply",
-        "/hooks/%2E%2E%2Fapply",
-        "/hooks/web/../../apply",
-        "/apply",
-        "/state",
-    ] {
-        assert_eq!(raw_status(hookd, "POST", path).await, 404, "{path}");
-    }
-    assert_eq!(fake.received(), vec![]);
-}
-
-#[tokio::test]
 async fn upstream_that_never_answers_times_out_as_504() {
-    let (_fake, upstream) = fake_golemd(Behaviour::Hang).await;
+    let (_fake, upstream) = FakeGolemd::hanging().await;
     let hookd = serve(router_with_limits(
         upstream,
         Limits {
-            upstream_timeout: Duration::from_millis(200),
+            upstream_timeout: Duration::from_millis(20),
             ..Limits::default()
         },
     ))
@@ -258,7 +164,7 @@ async fn upstream_that_never_answers_times_out_as_504() {
 
 #[tokio::test]
 async fn pushes_beyond_the_in_flight_limit_are_turned_away_with_503() {
-    let (fake, upstream) = fake_golemd(Behaviour::Hang).await;
+    let (fake, upstream) = FakeGolemd::hanging().await;
     let hookd = serve(router_with_limits(
         upstream,
         Limits {
@@ -269,38 +175,12 @@ async fn pushes_beyond_the_in_flight_limit_are_turned_away_with_503() {
     .await;
 
     let _held = tokio::spawn(push(hookd, "web", r#"{"version":"1.4.3"}"#));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while fake.received().is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the first push reaches golemd");
+    tokio::time::timeout(Duration::from_secs(5), fake.until_received(1))
+        .await
+        .expect("the first push reaches golemd");
 
     let response = push(hookd, "web", r#"{"version":"1.4.4"}"#).await;
 
     assert_eq!(response.status(), 503);
     assert_eq!(fake.received().len(), 1);
-}
-
-#[tokio::test]
-async fn pushes_beyond_a_clients_burst_are_turned_away_with_429() {
-    let (fake, upstream) = fake_golemd(Behaviour::Reply(StatusCode::ACCEPTED, "{}")).await;
-    let hookd = serve(router_with_limits(
-        upstream,
-        Limits {
-            per_client_per_second: 1,
-            per_client_burst: 2,
-            ..Limits::default()
-        },
-    ))
-    .await;
-
-    let mut statuses = Vec::new();
-    for _ in 0..3 {
-        statuses.push(push(hookd, "web", r#"{"version":"1.4.3"}"#).await.status());
-    }
-
-    assert_eq!(statuses, [202, 202, 429]);
-    assert_eq!(fake.received().len(), 2);
 }

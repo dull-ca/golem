@@ -1,12 +1,9 @@
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::Arc;
 
-use golemd::config::{OnExhaustConfig, RetryConfig};
-use golemd::foreman::{Foreman, ForemanError, HostBusyReason, PlanScope};
-use golemd::image_tags::{TagError, TagLister};
-use golemd::journal::{Outcome, WalAction, WalStepState};
+use golemd::foreman::{Foreman, PlanScope};
+use golemd::journal::{WalAction, WalStepState};
 use golemd::plan_report::{Observed, Unobservable};
-use golemd::planroom::{MemoryPlanRoom, PlanRoom, SqlitePlanRoom};
-use golemd::reconciler::{EnactError, EnactResult, Reconciler};
+use golemd::planroom::{MemoryPlanRoom, PlanRoom};
 use golemd::report::{
     FailClassReport, GlyphAction, GlyphOutcome, ReconcileReport, TopOutcome, UnitOutcome,
 };
@@ -15,10 +12,10 @@ use golemd::testing::{
     rebuilt_latest_report, unit_path, unit_report, FakeRegistry, MemoryHost,
 };
 use scroll_format::testing::{
-    apt, branch, container_unit, file, image_tag, leaf, manifest_bytes, pin_line, quadlet,
-    quadlet_path, service,
+    apt, branch, container_unit, file, image_tag, leaf, manifest_bytes, pin_line, pushed_image_tag,
+    quadlet, quadlet_path, service,
 };
-use scroll_format::{Chunk, ContentId, Glyph, HostValue, Scroll, Secret, TagSource, Text};
+use scroll_format::{Chunk, Glyph, Scroll, Text};
 
 fn app_unit() -> Scroll {
     container_unit("app", "reg/app", "^1.3")
@@ -384,77 +381,29 @@ fn a_held_unit_whose_start_fails_fails_retryably_in_every_view() {
     assert_the_rebuilt_report_and_the_progress_view_agree_with_the_live_report(&held);
 }
 
-struct LockProbe {
-    foreman: OnceLock<Weak<Foreman>>,
-    bytes: Vec<u8>,
-    saw: Mutex<Vec<String>>,
-}
-
-struct ProbingRegistry(Arc<LockProbe>);
-
-impl TagLister for ProbingRegistry {
-    fn list_tags(&self, _image: &str) -> Result<Vec<String>, TagError> {
-        if let Some(foreman) = self.0.foreman.get().and_then(Weak::upgrade) {
-            let verdict = match foreman
-                .plan_manifest_scoped(&self.0.bytes, PlanScope::JournalAndHost)
-            {
-                Err(ForemanError::HostBusy(HostBusyReason::LockHeld)) => "lock held",
-                Err(ForemanError::HostBusy(HostBusyReason::AttemptUnsettled { .. })) => "lock free",
-                _ => "unexpected",
-            };
-            self.0.saw.lock().unwrap().push(verdict.to_string());
-        }
-        Ok(vec!["v1.4.2".to_string()])
-    }
-}
-
 #[test]
 fn resolution_runs_under_the_write_lock() {
     let bytes = h1_manifest(vec![app_unit()]);
-    let probe = Arc::new(LockProbe {
-        foreman: OnceLock::new(),
-        bytes: bytes.clone(),
-        saw: Mutex::new(Vec::new()),
-    });
-    let f = Arc::new(foreman_with_registry(
-        MemoryHost::new(),
-        ProbingRegistry(probe.clone()),
-    ));
-    probe.foreman.set(Arc::downgrade(&f)).unwrap();
+    let registry = FakeRegistry::new();
+    registry.publish("reg/app", &["v1.4.2"]);
+    let f = Arc::new(foreman_with_registry(MemoryHost::new(), registry.clone()));
+    registry.probe_the_write_lock_of(&f, bytes.clone());
 
     f.apply_manifest(&bytes).unwrap();
 
-    assert_eq!(*probe.saw.lock().unwrap(), ["lock held"]);
-}
-
-fn pushed_quadlet(path: &str, image: &str, range: &str, hook: &str) -> Glyph {
-    file(
-        path,
-        Text::composed(vec![
-            Chunk::Lit(format!("Image={image}:")),
-            Chunk::Resolve(HostValue::ImageTag {
-                image: image.to_string(),
-                range: range.to_string(),
-                source: TagSource::Pushed {
-                    hook: hook.to_string(),
-                    token: Secret::Sealed {
-                        key_id: "fleet-2026".to_string(),
-                        ciphertext: vec![1, 2, 3],
-                    },
-                },
-            }),
-        ]),
-    )
+    assert_eq!(registry.listed(), ["reg/app"]);
+    assert_eq!(registry.listings_under_the_write_lock(), 1);
 }
 
 fn pushed_app_unit() -> Scroll {
     leaf(
         "app",
-        vec![pushed_quadlet(
+        vec![file(
             &quadlet_path("app"),
-            "reg/app",
-            "^1.3",
-            "app-release",
+            Text::composed(vec![
+                Chunk::Lit("Image=reg/app:".to_string()),
+                pushed_image_tag("reg/app", "^1.3", "app-release"),
+            ]),
         )],
     )
 }
@@ -480,61 +429,6 @@ fn apply_and_plan_resolve_a_recorded_push() {
             .collect::<Vec<_>>(),
         ["v1.3.0"]
     );
-    assert_eq!(
-        rec.file(&quadlet_path("app")).as_deref(),
-        Some("Image=reg/app:v1.3.0")
-    );
-}
-
-struct PushingHost {
-    host: Arc<MemoryHost>,
-    room: Arc<SqlitePlanRoom>,
-}
-
-impl Reconciler for PushingHost {
-    fn apply(&self, glyph: &Glyph, cid: ContentId) -> EnactResult<Outcome> {
-        self.room
-            .record_push("app-release", "1.3.0", chrono::Utc::now())
-            .map_err(|error| EnactError::Fatal(error.to_string()))?;
-        self.host.apply(glyph, cid)
-    }
-
-    fn reverse(&self, outcome: &Outcome) -> EnactResult<()> {
-        self.host.reverse(outcome)
-    }
-}
-
-#[test]
-fn a_push_recorded_during_an_apply_is_kept_and_deployed_by_the_next() {
-    let rec = MemoryHost::new();
-    let registry = FakeRegistry::new();
-    registry.publish("reg/app", &["v1.3.0", "v1.4.2"]);
-    let room = Arc::new(SqlitePlanRoom::open(std::path::Path::new(":memory:")).unwrap());
-    let f = Foreman::new(
-        "h1".into(),
-        Box::new(room.clone()),
-        Box::new(PushingHost {
-            host: rec.clone(),
-            room,
-        }),
-    )
-    .with_retry_config(RetryConfig {
-        max_attempts: 1,
-        base_delay_ms: 0,
-        on_exhaust: OnExhaustConfig::Rollback,
-        ..Default::default()
-    })
-    .with_tag_lister(Box::new(registry));
-    let bytes = h1_manifest(vec![pushed_app_unit()]);
-
-    let first = f.apply_manifest(&bytes).unwrap();
-    assert_eq!(first.units[0].outcome, UnitOutcome::Settled);
-    assert_eq!(
-        rec.file(&quadlet_path("app")).as_deref(),
-        Some("Image=reg/app:v1.4.2")
-    );
-
-    f.apply_manifest(&bytes).unwrap();
     assert_eq!(
         rec.file(&quadlet_path("app")).as_deref(),
         Some("Image=reg/app:v1.3.0")

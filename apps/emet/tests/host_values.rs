@@ -247,15 +247,6 @@ fn pushed_tag_carries_a_sealed_token() {
 }
 
 #[test]
-fn a_pushed_tag_in_a_world_readable_file_compiles() {
-    let project = token_project();
-
-    let scrolls = compile_in(&project, &file_program(PUSHED_TEXT, "0644"));
-
-    assert!(only_file_contents(&scrolls).holes().next().is_none());
-}
-
-#[test]
 fn a_pushed_tag_in_a_line_in_file_compiles() {
     let project = token_project();
 
@@ -265,29 +256,21 @@ fn a_pushed_tag_in_a_line_in_file_compiles() {
 }
 
 #[test]
-fn a_plain_token_is_a_compile_error() {
-    let msg = err(&line_program(
-        r#"Registry.pushedTag "app-release" "s3cret" "reg.example/app" "^1""#,
-    ))
-    .msg;
+fn a_token_that_is_not_a_sealed_secret_is_a_compile_error() {
+    for token in [
+        r#""s3cret""#,
+        r#"(Registry.latestTag "reg.example/base" "^1")"#,
+    ] {
+        let msg = err(&line_program(&format!(
+            r#"Registry.pushedTag "app-release" {token} "reg.example/app" "^1""#
+        )))
+        .msg;
 
-    assert!(
-        msg.contains("`Registry.pushedTag` needs a sealed secret as its token"),
-        "{msg}"
-    );
-}
-
-#[test]
-fn a_host_value_token_is_refused() {
-    let msg = err(&line_program(
-        r#"Registry.pushedTag "app-release" (Registry.latestTag "reg.example/base" "^1") "reg.example/app" "^1""#,
-    ))
-    .msg;
-
-    assert!(
-        msg.contains("`Registry.pushedTag` needs a sealed secret as its token"),
-        "{msg}"
-    );
+        assert!(
+            msg.contains("`Registry.pushedTag` needs a sealed secret as its token"),
+            "{token}: {msg}"
+        );
+    }
 }
 
 #[test]

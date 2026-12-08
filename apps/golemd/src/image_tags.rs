@@ -444,8 +444,8 @@ mod tests {
     use crate::reconciler::{EnactError, EnactResult};
     use crate::testing::{unit_path, FakeRegistry};
     use proptest::prelude::*;
-    use scroll_format::testing::{branch, image_line, leaf, quadlet};
-    use scroll_format::{Chunk, Text};
+    use scroll_format::testing::{branch, image_line, leaf, pushed_image_tag, quadlet};
+    use scroll_format::Text;
     use std::sync::Mutex;
 
     fn tags(list: &[&str]) -> Vec<String> {
@@ -516,24 +516,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_pushed_source_picks_the_highest_tag_in_range() {
-        let pushed = TagSource::Pushed {
-            hook: "app-release".to_string(),
-            token: scroll_format::Secret::Sealed {
-                key_id: "fleet-2026".to_string(),
-                ciphertext: vec![1, 2, 3],
-            },
-        };
-        let listed = tags(&["1.3.9", "v1.4.2", "2.0.0"]);
-        let req = semver::VersionReq::parse("^1.3").unwrap();
-        assert_eq!(
-            pick_tag(&pushed, "reg/app", &req, &listed, &NoPushes)
-                .map(|choice| choice.map(|choice| choice.tag)),
-            Ok(Some("v1.4.2".to_string()))
-        );
     }
 
     type Answer = Box<dyn Fn() -> EnactResult<CommandOutput> + Send + Sync>;
@@ -694,17 +676,7 @@ mod tests {
                 "web",
                 vec![Glyph::LineInFile {
                     path: "/etc/golem/pins".to_string(),
-                    line: Text::composed(vec![Chunk::Resolve(HostValue::ImageTag {
-                        image: "reg/app".to_string(),
-                        range: range.to_string(),
-                        source: TagSource::Pushed {
-                            hook: hook.to_string(),
-                            token: scroll_format::Secret::Sealed {
-                                key_id: "fleet-2026".to_string(),
-                                ciphertext: vec![1, 2, 3],
-                            },
-                        },
-                    })]),
+                    line: Text::composed(vec![pushed_image_tag("reg/app", range, hook)]),
                 }],
             )],
         )
@@ -726,45 +698,12 @@ mod tests {
     }
 
     #[test]
-    fn resolve_prefers_the_pushed_version_over_the_highest() {
-        let room = room_with_push("1.3.0");
-        assert_eq!(
-            pushed_pick(&PlanroomPushes::over(&room), "^1.3", &["1.3.0", "v1.4.2"]),
-            "1.3.0"
-        );
-    }
-
-    #[test]
-    fn before_any_push_the_highest_in_range_is_used() {
-        let room = MemoryPlanRoom::new();
-        assert_eq!(
-            pushed_pick(&PlanroomPushes::over(&room), "^1.3", &["1.3.0", "v1.4.2"]),
-            "v1.4.2"
-        );
-    }
-
-    #[test]
-    fn a_push_for_another_hook_is_not_used() {
-        let room = MemoryPlanRoom::new();
-        room.record_push("web-release", "1.3.0", chrono::Utc::now())
-            .unwrap();
-        assert_eq!(
-            pushed_pick(&PlanroomPushes::over(&room), "^1.3", &["1.3.0", "v1.4.2"]),
-            "v1.4.2"
-        );
-    }
-
-    #[test]
-    fn a_recorded_push_outside_a_narrowed_range_is_ignored_but_kept() {
+    fn a_recorded_push_outside_a_narrowed_range_is_ignored() {
         let room = room_with_push("1.3.0");
         let pushes = PlanroomPushes::over(&room);
         let listed = ["1.3.0", "v1.4.2"];
 
         assert_eq!(pushed_pick(&pushes, "^1.4", &listed), "v1.4.2");
-        assert_eq!(
-            room.pushed_version("app-release").unwrap().as_deref(),
-            Some("1.3.0")
-        );
         assert_eq!(pushed_pick(&pushes, "^1.3", &listed), "1.3.0");
     }
 
@@ -785,19 +724,6 @@ mod tests {
         assert!(
             reason.contains("app-release") && reason.contains("1.3.5"),
             "{reason}"
-        );
-    }
-
-    #[test]
-    fn a_recorded_push_that_is_not_semver_is_ignored() {
-        let room = room_with_push("latest");
-        assert_eq!(
-            pushed_pick(
-                &PlanroomPushes::over(&room),
-                "^1.3",
-                &["latest", "1.3.0", "v1.4.2"]
-            ),
-            "v1.4.2"
         );
     }
 

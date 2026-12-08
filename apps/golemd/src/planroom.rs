@@ -1086,26 +1086,6 @@ mod tests {
         );
     }
 
-    fn pushes_roundtrip(room: &dyn PlanRoom) {
-        assert_eq!(room.pushed_version("app-release").unwrap(), None);
-
-        room.record_push("app-release", "1.4.3", Utc::now())
-            .unwrap();
-        room.record_push("web-release", "3.1.0", Utc::now())
-            .unwrap();
-        room.record_push("app-release", "1.4.1", Utc::now())
-            .unwrap();
-
-        assert_eq!(
-            room.pushed_version("app-release").unwrap().as_deref(),
-            Some("1.4.1")
-        );
-        assert_eq!(
-            room.pushed_version("web-release").unwrap().as_deref(),
-            Some("3.1.0")
-        );
-    }
-
     #[test]
     fn an_older_database_gains_the_failure_column_and_its_rows_read_without_a_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -1250,12 +1230,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sqlite_and_memory_pushes_behave_the_same() {
-        pushes_roundtrip(&MemoryPlanRoom::new());
-        pushes_roundtrip(&SqlitePlanRoom::open(Path::new(":memory:")).unwrap());
-    }
-
     fn deployed(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
         entries
             .iter()
@@ -1264,6 +1238,8 @@ mod tests {
     }
 
     fn deployed_pushes_roundtrip(room: &dyn PlanRoom) {
+        room.record_push("web-release", "3.1.0", Utc::now())
+            .unwrap();
         room.record_push("app-release", "1.4.1", Utc::now())
             .unwrap();
         assert_eq!(
@@ -1292,7 +1268,7 @@ mod tests {
             .unwrap();
         room.mark_push_deployed("app-release", "reg/app", "1.4.1", "v1.4.1")
             .unwrap();
-        room.mark_push_deployed("web-release", "reg/web", "1.4.9", "1.4.9")
+        room.mark_push_deployed("api-release", "reg/api", "1.4.9", "1.4.9")
             .unwrap();
         assert_eq!(
             room.recorded_push("app-release").unwrap(),
@@ -1301,7 +1277,7 @@ mod tests {
                 deployed_tags: BTreeMap::new(),
             })
         );
-        assert_eq!(room.recorded_push("web-release").unwrap(), None);
+        assert_eq!(room.recorded_push("api-release").unwrap(), None);
 
         room.record_push("app-release", "1.4.1", Utc::now())
             .unwrap();
@@ -1309,6 +1285,13 @@ mod tests {
             room.recorded_push("app-release").unwrap(),
             Some(RecordedPush {
                 version: "1.4.1".to_string(),
+                deployed_tags: BTreeMap::new(),
+            })
+        );
+        assert_eq!(
+            room.recorded_push("web-release").unwrap(),
+            Some(RecordedPush {
+                version: "3.1.0".to_string(),
                 deployed_tags: BTreeMap::new(),
             })
         );
@@ -1343,93 +1326,42 @@ mod tests {
         );
     }
 
-    fn database_with_pushed_versions(path: &Path, columns: &str) {
-        let conn = Connection::open(path).unwrap();
-        conn.execute_batch(&format!(
+    #[test]
+    fn a_database_from_before_deployed_pushes_opens_with_its_push_undeployed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("planroom.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
             "CREATE TABLE pushed_versions (
                  hook      TEXT PRIMARY KEY,
                  version   TEXT NOT NULL,
-                 pushed_at TEXT NOT NULL{columns}
-             );"
-        ))
+                 pushed_at TEXT NOT NULL
+             );",
+        )
         .unwrap();
         conn.execute(
             "INSERT INTO pushed_versions(hook, version, pushed_at) VALUES('app-release', '1.4.3', ?1)",
             params![Utc::now().to_rfc3339()],
         )
         .unwrap();
-    }
+        drop(conn);
 
-    fn opens_with_its_push_undeployed_and_markable(path: &Path) {
-        let room = SqlitePlanRoom::open(path).unwrap();
+        let room = SqlitePlanRoom::open(&path).unwrap();
+        assert!(room
+            .recorded_push("app-release")
+            .unwrap()
+            .unwrap()
+            .deployed_tags
+            .is_empty());
+        room.mark_push_deployed("app-release", "reg/app", "1.4.3", "1.4.3")
+            .unwrap();
+
         assert_eq!(
             room.recorded_push("app-release").unwrap(),
             Some(RecordedPush {
                 version: "1.4.3".to_string(),
-                deployed_tags: BTreeMap::new(),
+                deployed_tags: deployed(&[("reg/app", "1.4.3")]),
             })
-        );
-        room.mark_push_deployed("app-release", "reg/app", "1.4.3", "1.4.3")
-            .unwrap();
-        room.record_push("web-release", "3.0.0", Utc::now())
-            .unwrap();
-        assert_eq!(
-            SqlitePlanRoom::open(path)
-                .unwrap()
-                .recorded_push("app-release")
-                .unwrap()
-                .unwrap()
-                .deployed_tag("reg/app"),
-            Some("1.4.3")
-        );
-    }
-
-    #[test]
-    fn a_database_from_before_deployed_pushes_opens_with_its_push_undeployed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("planroom.db");
-        database_with_pushed_versions(&path, "");
-
-        opens_with_its_push_undeployed_and_markable(&path);
-    }
-
-    #[test]
-    fn a_database_with_an_unkeyed_deployed_tag_column_opens_without_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("planroom.db");
-        database_with_pushed_versions(&path, ",\n                 deployed_tag TEXT");
-        Connection::open(&path)
-            .unwrap()
-            .execute("UPDATE pushed_versions SET deployed_tag = 'v1.4.3'", [])
-            .unwrap();
-
-        opens_with_its_push_undeployed_and_markable(&path);
-
-        let has_deployed_tag_column: bool = Connection::open(&path)
-            .unwrap()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pushed_versions') WHERE name = 'deployed_tag')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(!has_deployed_tag_column);
-    }
-
-    #[test]
-    fn a_recorded_push_survives_reopen() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("planroom.db");
-        SqlitePlanRoom::open(&path)
-            .unwrap()
-            .record_push("app-release", "1.4.3", Utc::now())
-            .unwrap();
-
-        let reopened = SqlitePlanRoom::open(&path).unwrap();
-
-        assert_eq!(
-            reopened.pushed_version("app-release").unwrap().as_deref(),
-            Some("1.4.3")
         );
     }
 

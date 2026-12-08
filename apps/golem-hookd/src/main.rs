@@ -80,91 +80,21 @@ mod tests {
     }
 
     #[test]
-    fn zero_max_in_flight_is_refused() {
-        assert!(parse_with("--max-in-flight", "0").is_err());
-        assert_eq!(parse_with("--max-in-flight", "1").unwrap().max_in_flight, 1);
-    }
-
-    #[test]
-    fn zero_per_client_per_second_is_refused() {
-        assert!(parse_with("--per-client-per-second", "0").is_err());
-        assert_eq!(
-            parse_with("--per-client-per-second", "1")
-                .unwrap()
-                .per_client_per_second,
-            1
-        );
-    }
-
-    #[test]
-    fn zero_per_client_burst_is_refused() {
-        assert!(parse_with("--per-client-burst", "0").is_err());
-        assert_eq!(
-            parse_with("--per-client-burst", "1")
-                .unwrap()
-                .per_client_burst,
-            1
-        );
-    }
-
-    #[test]
-    fn zero_failures_before_block_is_refused() {
-        assert!(parse_with("--failures-before-block", "0").is_err());
-        assert_eq!(
-            parse_with("--failures-before-block", "1")
-                .unwrap()
-                .failures_before_block,
-            1
-        );
-    }
-
-    #[test]
-    fn zero_failure_window_is_refused() {
-        assert!(parse_with("--failure-window-secs", "0").is_err());
-        assert_eq!(
-            parse_with("--failure-window-secs", "1")
-                .unwrap()
-                .failure_window_secs,
-            1
-        );
-    }
-
-    #[test]
-    fn penalties_longer_than_a_day_are_refused() {
-        assert!(parse_with("--block-secs", "86401").is_err());
-        assert!(parse_with("--failure-window-secs", "86401").is_err());
-        assert_eq!(
-            parse_with("--block-secs", "86400").unwrap().block_secs,
-            86400
-        );
-        assert_eq!(
-            parse_with("--failure-window-secs", "86400")
-                .unwrap()
-                .failure_window_secs,
-            86400
-        );
-    }
-
-    #[test]
-    fn zero_block_is_refused() {
-        assert!(parse_with("--block-secs", "0").is_err());
-        assert_eq!(parse_with("--block-secs", "1").unwrap().block_secs, 1);
-    }
-
-    #[test]
-    fn zero_max_clients_is_refused() {
-        assert!(parse_with("--max-clients", "0").is_err());
-        assert_eq!(parse_with("--max-clients", "1").unwrap().max_clients, 1);
-    }
-
-    #[test]
-    fn zero_upstream_timeout_is_refused() {
-        assert!(parse_with("--upstream-timeout-secs", "0").is_err());
-        assert_eq!(
-            parse_with("--upstream-timeout-secs", "1")
-                .unwrap()
-                .upstream_timeout_secs,
-            1
-        );
+    fn a_limit_of_zero_or_a_penalty_longer_than_a_day_is_refused() {
+        for (flag, refused, accepted) in [
+            ("--max-in-flight", "0", "1"),
+            ("--per-client-per-second", "0", "1"),
+            ("--per-client-burst", "0", "1"),
+            ("--failures-before-block", "0", "1"),
+            ("--failure-window-secs", "0", "1"),
+            ("--failure-window-secs", "86401", "86400"),
+            ("--block-secs", "0", "1"),
+            ("--block-secs", "86401", "86400"),
+            ("--max-clients", "0", "1"),
+            ("--upstream-timeout-secs", "0", "1"),
+        ] {
+            assert!(parse_with(flag, refused).is_err(), "{flag} {refused}");
+            assert!(parse_with(flag, accepted).is_ok(), "{flag} {accepted}");
+        }
     }
 }

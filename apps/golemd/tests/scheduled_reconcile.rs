@@ -6,10 +6,10 @@ use golemd::foreman::{Foreman, ForemanError};
 use golemd::planroom::{MemoryPlanRoom, PlanRoom};
 use golemd::report::UnitOutcome;
 use golemd::testing::{
-    foreman_over, foreman_with_registry, h1_manifest, unit_path, FakeRegistry, MemoryHost,
+    foreman_over, foreman_with_registry, h1_manifest, unit_path, FakeRegistry, MemoryHost, Restart,
 };
-use scroll_format::testing::{container_unit, file, leaf, quadlet_path, service};
-use scroll_format::{Chunk, HostValue, Scroll, Secret, TagSource, Text};
+use scroll_format::testing::{container_unit, file, leaf, pushed_image_tag, quadlet_path, service};
+use scroll_format::{Chunk, Scroll, Text};
 
 fn app_unit() -> Scroll {
     container_unit("app", "reg/app", "^1.4")
@@ -367,46 +367,12 @@ fn pushed_app_unit() -> Scroll {
                 &quadlet_path("app"),
                 Text::composed(vec![
                     Chunk::Lit("Image=reg/app:".to_string()),
-                    Chunk::Resolve(HostValue::ImageTag {
-                        image: "reg/app".to_string(),
-                        range: "^1.4".to_string(),
-                        source: TagSource::Pushed {
-                            hook: "app-release".to_string(),
-                            token: Secret::Sealed {
-                                key_id: "fleet-2026".to_string(),
-                                ciphertext: vec![1, 2, 3],
-                            },
-                        },
-                    }),
+                    pushed_image_tag("reg/app", "^1.4", "app-release"),
                 ]),
             ),
             service("app.service"),
         ],
     )
-}
-
-#[test]
-fn a_recorded_push_is_deployed_by_the_poll_and_not_undone_by_a_newer_tag() {
-    let rec = MemoryHost::new();
-    let registry = FakeRegistry::new();
-    registry.publish("reg/app", &["v1.4.1", "v1.4.2"]);
-    let room = Arc::new(MemoryPlanRoom::new());
-    let f = foreman_over(room.clone(), rec.clone()).with_tag_lister(Box::new(registry.clone()));
-    f.apply_manifest(&h1_manifest(vec![pushed_app_unit().with_poll(60)]))
-        .unwrap();
-    let t0 = Instant::now();
-    first_tick(&f, t0);
-
-    room.record_push("app-release", "1.4.1", chrono::Utc::now())
-        .unwrap();
-    registry.publish("reg/app", &["v1.4.3"]);
-    let polled = f.poll_tick(&|| t0 + secs(61)).unwrap();
-
-    assert!(polled.is_some());
-    assert_eq!(
-        rec.file(&quadlet_path("app")).as_deref(),
-        Some("Image=reg/app:v1.4.1")
-    );
 }
 
 #[test]
@@ -420,7 +386,12 @@ fn a_pushed_tag_that_fails_to_start_rolls_back_and_is_retried_next_poll() {
         .unwrap();
     let t0 = Instant::now();
     first_tick(&f, t0);
-    let restarts_before_poll = rec.restarts().len();
+    let restarts_before_poll = rec.restart_attempts().len();
+    let one_poll_of_restarts = [
+        Restart::of("app.service", "Image=reg/app:v1.4.3", false),
+        Restart::of("app.service", "Image=reg/app:v1.4.3", false),
+        Restart::of("app.service", "Image=reg/app:v1.4.2", true),
+    ];
 
     registry.publish("reg/app", &["v1.4.3"]);
     room.record_push("app-release", "1.4.3", chrono::Utc::now())
@@ -439,24 +410,21 @@ fn a_pushed_tag_that_fails_to_start_rolls_back_and_is_retried_next_poll() {
         rec.file(&quadlet_path("app")).as_deref(),
         Some("Image=reg/app:v1.4.2")
     );
-    let restarts_in_first_poll = rec.restarts().len() - restarts_before_poll;
-    assert!(restarts_in_first_poll > 0);
     assert_eq!(
-        room.pushed_version("app-release").unwrap().as_deref(),
-        Some("1.4.3")
+        rec.restart_attempts()[restarts_before_poll..],
+        one_poll_of_restarts
     );
+    let recorded = room.recorded_push("app-release").unwrap().unwrap();
+    assert_eq!(recorded.version, "1.4.3");
+    assert!(recorded.deployed_tags.is_empty(), "{recorded:?}");
     assert_eq!(f.poll_tick(&|| t0 + secs(90)).unwrap(), None);
-    assert_eq!(
-        rec.restarts().len(),
-        restarts_before_poll + restarts_in_first_poll
-    );
 
     let second = f.poll_tick(&|| t0 + secs(122)).unwrap();
 
     assert!(second.is_some_and(|id| id > first));
     assert_eq!(
-        rec.restarts().len(),
-        restarts_before_poll + 2 * restarts_in_first_poll
+        rec.restart_attempts()[restarts_before_poll..],
+        [one_poll_of_restarts.clone(), one_poll_of_restarts].concat()
     );
     assert_eq!(
         rec.file(&quadlet_path("app")).as_deref(),

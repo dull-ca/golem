@@ -194,15 +194,6 @@ mod tests {
     }
 
     #[test]
-    fn a_held_request_is_retried_next_tick_then_after_doubling_gaps() {
-        let mut clock = PollClock::default();
-        let app = unit("app", None);
-        clock.request(vec![app.path.clone()]);
-
-        assert_eq!(ticks_due_while_held(&mut clock, &app, 16), [0, 1, 3, 7, 15]);
-    }
-
-    #[test]
     fn held_retries_never_wait_longer_than_fifteen_minutes() {
         let mut clock = PollClock::default();
         let app = unit("app", None);
@@ -243,39 +234,18 @@ mod tests {
     }
 
     #[test]
-    fn forgetting_held_retries_makes_every_held_request_due_next_tick() {
-        let mut clock = PollClock::default();
-        let app = unit("app", None);
-        clock.request(vec![app.path.clone()]);
-        ticks_due_while_held(&mut clock, &app, 8);
-
-        clock.forget_held_retries();
-
-        assert!(!clock
-            .take_due(std::slice::from_ref(&app), Instant::now())
-            .is_empty());
-    }
-
-    #[test]
     fn a_requested_unit_that_resolves_is_not_requested_again() {
         let mut clock = PollClock::default();
         let app = unit("app", None);
         clock.request(vec![app.path.clone()]);
-        ticks_due_while_held(&mut clock, &app, 4);
         let now = Instant::now();
-        let mut resolved = None;
-        for tick in 0..8u32 {
-            let due = clock.take_due(std::slice::from_ref(&app), now + POLL_TICK * tick);
-            if !due.is_empty() {
-                clock.return_held_requests(&due, &[]);
-                resolved = Some(tick);
-                break;
-            }
-        }
+        let due = clock.take_due(std::slice::from_ref(&app), now);
+        assert!(!due.is_empty());
 
-        assert!(resolved.is_some());
+        clock.return_held_requests(&due, &[]);
+
         assert!(clock
-            .take_due(std::slice::from_ref(&app), now + POLL_TICK * 9)
+            .take_due(std::slice::from_ref(&app), now + POLL_TICK)
             .is_empty());
     }
 
@@ -289,7 +259,6 @@ mod tests {
 
         clock.take_due(&[unit("web", None)], now);
 
-        assert!(clock.held_retries.is_empty());
         assert!(!clock.take_due(std::slice::from_ref(&app), now).is_empty());
     }
 

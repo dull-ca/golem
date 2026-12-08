@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use scroll_format::testing::{branch, manifest_bytes};
+use scroll_format::testing::{branch, manifest_bytes, quadlet_path};
 use scroll_format::{content_id, ContentId, Entry, Glyph, Perms, Scroll, Text};
 
 use crate::config::{OnExhaustConfig, RetryConfig};
-use crate::foreman::Foreman;
+use crate::foreman::{Foreman, ForemanError, HostBusyReason, PlanScope};
 use crate::host::CommandSink;
 use crate::image_tags::{TagError, TagLister};
 use crate::journal::{
@@ -200,6 +201,9 @@ struct RegistryState {
     unreachable: Mutex<BTreeSet<String>>,
     listed: Mutex<Vec<String>>,
     panics_on_next_listing: AtomicBool,
+    write_lock_probe: OnceLock<(Weak<Foreman>, Vec<u8>)>,
+    probing_the_write_lock: AtomicBool,
+    listed_under_the_write_lock: AtomicUsize,
 }
 
 #[derive(Clone, Default)]
@@ -220,8 +224,18 @@ impl FakeRegistry {
             .extend(tags.iter().map(|tag| tag.to_string()));
     }
 
+    pub fn retire(&self, image: &str, tag: &str) {
+        if let Some(tags) = self.0.tags.lock().unwrap().get_mut(image) {
+            tags.retain(|listed| listed != tag);
+        }
+    }
+
     pub fn go_dark(&self, image: &str) {
         self.0.unreachable.lock().unwrap().insert(image.to_string());
+    }
+
+    pub fn come_back(&self, image: &str) {
+        self.0.unreachable.lock().unwrap().remove(image);
     }
 
     pub fn listed(&self) -> Vec<String> {
@@ -235,6 +249,37 @@ impl FakeRegistry {
     pub fn panic_on_next_listing(&self) {
         self.0.panics_on_next_listing.store(true, Ordering::SeqCst);
     }
+
+    pub fn probe_the_write_lock_of(&self, foreman: &Arc<Foreman>, manifest: Vec<u8>) {
+        if self
+            .0
+            .write_lock_probe
+            .set((Arc::downgrade(foreman), manifest))
+            .is_err()
+        {
+            panic!("the registry already probes a foreman's write lock");
+        }
+    }
+
+    pub fn listings_under_the_write_lock(&self) -> usize {
+        self.0.listed_under_the_write_lock.load(Ordering::SeqCst)
+    }
+
+    fn write_lock_held(&self) -> bool {
+        let Some((foreman, manifest)) = self.0.write_lock_probe.get() else {
+            return false;
+        };
+        let Some(foreman) = foreman.upgrade() else {
+            return false;
+        };
+        self.0.probing_the_write_lock.store(true, Ordering::SeqCst);
+        let held = matches!(
+            foreman.plan_manifest_scoped(manifest, PlanScope::JournalAndHost),
+            Err(ForemanError::HostBusy(HostBusyReason::LockHeld))
+        );
+        self.0.probing_the_write_lock.store(false, Ordering::SeqCst);
+        held
+    }
 }
 
 impl TagLister for FakeRegistry {
@@ -242,7 +287,18 @@ impl TagLister for FakeRegistry {
         if self.0.panics_on_next_listing.swap(false, Ordering::SeqCst) {
             panic!("registry client panicked listing {image}");
         }
+        if self.0.probing_the_write_lock.load(Ordering::SeqCst) {
+            return Err(TagError::NoRegistry {
+                image: image.to_string(),
+                reason: "probing the write lock".to_string(),
+            });
+        }
         self.0.listed.lock().unwrap().push(image.to_string());
+        if self.write_lock_held() {
+            self.0
+                .listed_under_the_write_lock
+                .fetch_add(1, Ordering::SeqCst);
+        }
         if self.0.unreachable.lock().unwrap().contains(image) {
             return Err(TagError::SkopeoFailed {
                 image: image.to_string(),
@@ -420,6 +476,34 @@ impl MemoryFiles {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Restart {
+    pub unit: String,
+    pub quadlet: Option<String>,
+    pub succeeded: bool,
+}
+
+impl Restart {
+    pub fn of(unit: &str, quadlet: &str, succeeded: bool) -> Self {
+        Self {
+            unit: unit.to_string(),
+            quadlet: Some(quadlet.to_string()),
+            succeeded,
+        }
+    }
+}
+
+struct RecordedRestart {
+    unit: String,
+    files: BTreeMap<String, String>,
+    succeeded: bool,
+}
+
+struct HeldPackage {
+    entered: Sender<()>,
+    release: Receiver<()>,
+}
+
 /// A host model that applies files and services, remembers what is present so a
 /// re-apply reads back its real inverse, records every restart, and captures the
 /// inverse each `reverse` receives. A service key can be scripted to fail every
@@ -429,8 +513,8 @@ impl MemoryFiles {
 pub struct MemoryHost {
     files: MemoryFiles,
     services: Mutex<BTreeMap<String, ContentId>>,
-    restarts: Mutex<Vec<String>>,
-    files_at_each_restart: Mutex<Vec<BTreeMap<String, String>>>,
+    restarts: Mutex<Vec<RecordedRestart>>,
+    held_package: Mutex<Option<HeldPackage>>,
     reversed: Mutex<Vec<(String, Inverse)>>,
     failing_applies: Mutex<Vec<String>>,
     failing_reverses: Mutex<Vec<String>>,
@@ -451,16 +535,44 @@ impl MemoryHost {
     }
 
     pub fn restarts(&self) -> Vec<String> {
-        self.restarts.lock().unwrap().clone()
-    }
-
-    pub fn file_at_each_restart(&self, path: &str) -> Vec<Option<String>> {
-        self.files_at_each_restart
+        self.restarts
             .lock()
             .unwrap()
             .iter()
-            .map(|files| files.get(path).cloned())
+            .map(|restart| restart.unit.clone())
             .collect()
+    }
+
+    pub fn file_at_each_restart(&self, path: &str) -> Vec<Option<String>> {
+        self.restarts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|restart| restart.files.get(path).cloned())
+            .collect()
+    }
+
+    pub fn restart_attempts(&self) -> Vec<Restart> {
+        self.restarts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|restart| Restart {
+                unit: restart.unit.clone(),
+                quadlet: restart
+                    .unit
+                    .strip_suffix(".service")
+                    .and_then(|name| restart.files.get(&quadlet_path(name)).cloned()),
+                succeeded: restart.succeeded,
+            })
+            .collect()
+    }
+
+    pub fn hold_the_next_package(&self) -> (Receiver<()>, Sender<()>) {
+        let (entered, entered_rx) = channel();
+        let (release_tx, release) = channel();
+        *self.held_package.lock().unwrap() = Some(HeldPackage { entered, release });
+        (entered_rx, release_tx)
     }
 
     pub fn reversed_keys(&self) -> Vec<String> {
@@ -565,6 +677,14 @@ impl Reconciler for MemoryHost {
             Glyph::LineInFile { line, .. } if line.plain().is_none() => {
                 return Err(EnactError::Fatal("unresolved line".to_string()))
             }
+            Glyph::AptPackage { .. } => {
+                let held = self.held_package.lock().unwrap().take();
+                if let Some(held) = held {
+                    held.entered.send(()).unwrap();
+                    held.release.recv().unwrap();
+                }
+                (inverse_of(glyph), true)
+            }
             _ => (inverse_of(glyph), true),
         };
         Ok(Outcome {
@@ -619,12 +739,13 @@ impl Reconciler for MemoryHost {
         if self.scripted_to_fail(&self.crashing_restarts, unit) {
             panic!("golemd died restarting {unit}");
         }
-        self.restarts.lock().unwrap().push(unit.to_string());
-        self.files_at_each_restart
-            .lock()
-            .unwrap()
-            .push(self.files.snapshot());
-        if self.scripted_to_fail(&self.failing_restarts, unit) {
+        let fails = self.scripted_to_fail(&self.failing_restarts, unit);
+        self.restarts.lock().unwrap().push(RecordedRestart {
+            unit: unit.to_string(),
+            files: self.files.snapshot(),
+            succeeded: !fails,
+        });
+        if fails {
             if let Some((clock, spent)) = self.failed_restarts_take.lock().unwrap().as_ref() {
                 *clock.lock().unwrap() += *spent;
             }

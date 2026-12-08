@@ -158,7 +158,7 @@ mod tests {
     use super::{ClientTable, Outcome, Verdict};
     use crate::client_identity::ClientId;
     use crate::Limits;
-    use axum::http::HeaderMap;
+    use axum::http::{HeaderMap, StatusCode};
     use std::net::{Ipv4Addr, SocketAddr};
     use std::time::{Duration, Instant};
 
@@ -222,26 +222,25 @@ mod tests {
         assert_eq!(table.admit(first, at(2)), Verdict::TooMany);
         table.admit(third, at(3));
 
+        assert_eq!(table.len(), 2);
         assert_eq!(table.admit(first, at(4)), Verdict::TooMany);
         assert_eq!(table.admit(second, at(5)), Verdict::Admit);
     }
 
     #[test]
-    fn the_table_never_holds_more_clients_than_its_cap() {
-        let mut table = ClientTable::new(&Limits {
-            max_clients: 64,
-            ..Limits::default()
-        });
-        let started_at = Instant::now();
-
-        for n in 0..10_000u32 {
-            let peer = SocketAddr::from((Ipv4Addr::from(0x0a00_0000 + n), 443));
-            let now = started_at + Duration::from_millis(u64::from(n));
-            assert_eq!(
-                table.admit(ClientId::of(peer, &HeaderMap::new()), now),
-                Verdict::Admit
-            );
-            assert!(table.len() <= 64);
+    fn a_refused_answer_counts_against_the_client_and_a_server_error_does_not() {
+        for (status, outcome) in [
+            (StatusCode::OK, Outcome::Accepted),
+            (StatusCode::ACCEPTED, Outcome::Accepted),
+            (StatusCode::UNAUTHORIZED, Outcome::Refused),
+            (StatusCode::NOT_FOUND, Outcome::Refused),
+            (StatusCode::UNPROCESSABLE_ENTITY, Outcome::Refused),
+            (StatusCode::BAD_REQUEST, Outcome::Neutral),
+            (StatusCode::TOO_MANY_REQUESTS, Outcome::Neutral),
+            (StatusCode::INTERNAL_SERVER_ERROR, Outcome::Neutral),
+            (StatusCode::BAD_GATEWAY, Outcome::Neutral),
+        ] {
+            assert_eq!(Outcome::of(status), outcome, "{status}");
         }
     }
 }

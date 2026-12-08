@@ -1,6 +1,6 @@
 use crate::{
-    to_bytes, Chunk, Contents, Entry, Glyph, HostValue, Manifest, Perms, Policy, Scroll, TagSource,
-    Text,
+    to_bytes, Chunk, Contents, Entry, Glyph, HostValue, Manifest, Perms, Policy, Scroll, Secret,
+    TagSource, Text,
 };
 
 pub fn service(unit: &str) -> Glyph {
@@ -60,10 +60,29 @@ pub fn sealed(plaintext: &str) -> crate::Secret {
 }
 
 pub fn image_tag(image: &str, range: &str) -> Chunk {
+    image_tag_from(image, range, TagSource::Registry)
+}
+
+pub fn pushed_image_tag(image: &str, range: &str, hook: &str) -> Chunk {
+    let placeholder_token = Secret::Sealed {
+        key_id: "fleet-2026".into(),
+        ciphertext: vec![1, 2, 3],
+    };
+    image_tag_from(image, range, pushed_by(hook, placeholder_token))
+}
+
+pub fn pushed_by(hook: &str, token: Secret) -> TagSource {
+    TagSource::Pushed {
+        hook: hook.into(),
+        token,
+    }
+}
+
+pub fn image_tag_from(image: &str, range: &str, source: TagSource) -> Chunk {
     Chunk::Resolve(HostValue::ImageTag {
         image: image.into(),
         range: range.into(),
-        source: TagSource::Registry,
+        source,
     })
 }
 
