@@ -8,8 +8,10 @@ use golemd::report::UnitOutcome;
 use golemd::testing::{
     foreman_over, foreman_with_registry, h1_manifest, unit_path, FakeRegistry, MemoryHost, Restart,
 };
-use scroll_format::testing::{container_unit, file, leaf, pushed_image_tag, quadlet_path, service};
-use scroll_format::{Chunk, Scroll, Text};
+use scroll_format::testing::{
+    container_unit, leaf, pushed_with_placeholder_token, quadlet_from, quadlet_path, service,
+};
+use scroll_format::Scroll;
 
 fn app_unit() -> Scroll {
     container_unit("app", "reg/app", "^1.4")
@@ -363,12 +365,11 @@ fn pushed_app_unit() -> Scroll {
     leaf(
         "app",
         vec![
-            file(
+            quadlet_from(
                 &quadlet_path("app"),
-                Text::composed(vec![
-                    Chunk::Lit("Image=reg/app:".to_string()),
-                    pushed_image_tag("reg/app", "^1.4", "app-release"),
-                ]),
+                "reg/app",
+                "^1.4",
+                pushed_with_placeholder_token("app-release"),
             ),
             service("app.service"),
         ],

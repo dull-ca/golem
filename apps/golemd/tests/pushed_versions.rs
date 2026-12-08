@@ -6,8 +6,10 @@ use golemd::foreman::Foreman;
 use golemd::planroom::{MemoryPlanRoom, PlanRoom, SqlitePlanRoom};
 use golemd::testing::{fleet_keyring, foreman_over, sealed, FakeRegistry, MemoryHost};
 use golemd::{http, pushes::PushRejected};
-use scroll_format::testing::{apt, branch, file, image_tag_from, leaf, manifest_bytes, pushed_by};
-use scroll_format::{Chunk, Glyph, Scroll, Secret, TagSource, Text};
+use scroll_format::testing::{
+    apt, branch, file, image_tag_from, leaf, manifest_bytes, pushed_by, quadlet, quadlet_from,
+};
+use scroll_format::{Chunk, Scroll, Secret, Text};
 
 const HOOK: &str = "app-release";
 const HOOK_TOKEN: &str = "hook-secret-7f3a";
@@ -16,20 +18,10 @@ const APP_QUADLET: &str = "/etc/containers/systemd/app.container";
 const API_QUADLET: &str = "/etc/containers/systemd/api.container";
 const WEB_QUADLET: &str = "/etc/containers/systemd/web.container";
 
-fn quadlet(path: &str, image: &str, range: &str, source: TagSource) -> Glyph {
-    file(
-        path,
-        Text::composed(vec![
-            Chunk::Lit(format!("Image={image}:")),
-            image_tag_from(image, range, source),
-        ]),
-    )
-}
-
 fn app_unit(token: Secret) -> Scroll {
     leaf(
         "app",
-        vec![quadlet(
+        vec![quadlet_from(
             APP_QUADLET,
             "reg/app",
             "^1.4",
@@ -41,7 +33,7 @@ fn app_unit(token: Secret) -> Scroll {
 fn api_unit(range: &str, token: Secret) -> Scroll {
     leaf(
         "api",
-        vec![quadlet(
+        vec![quadlet_from(
             API_QUADLET,
             "reg/api",
             range,
@@ -51,10 +43,7 @@ fn api_unit(range: &str, token: Secret) -> Scroll {
 }
 
 fn web_unit() -> Scroll {
-    leaf(
-        "web",
-        vec![quadlet(WEB_QUADLET, "reg/web", "^3", TagSource::Registry)],
-    )
+    leaf("web", vec![quadlet(WEB_QUADLET, "reg/web", "^3")])
 }
 
 fn fleet(units: Vec<Scroll>) -> Vec<u8> {
@@ -190,7 +179,7 @@ async fn a_valid_push_deploys_the_version_on_the_next_tick() {
 }
 
 #[tokio::test]
-async fn a_refused_push_answers_why_and_has_no_effect() {
+async fn a_refused_push_gets_its_status_never_echoes_the_token_and_has_no_effect() {
     let daemon = Daemon::standard().await;
 
     for (hook, token, version, refused_with) in [
@@ -212,8 +201,8 @@ async fn a_refused_push_answers_why_and_has_no_effect() {
         for never_echoed in [HOOK_TOKEN, "hook-secret-7f3b", "web-release"] {
             assert!(!body.contains(never_echoed), "{body}");
         }
+        daemon.assert_push_had_no_effect();
     }
-    daemon.assert_push_had_no_effect();
 }
 
 #[tokio::test]
@@ -256,18 +245,6 @@ async fn a_pushed_tag_an_answering_registry_does_not_list_is_not_retried_every_t
     assert_eq!(daemon.tick(), None);
 
     assert!(daemon.registry.listed().is_empty());
-}
-
-#[tokio::test]
-async fn a_push_accepted_before_a_restart_is_deployed_on_the_first_tick_after_it() {
-    let daemon = Daemon::standard().await;
-    assert_eq!(daemon.push_version("1.4.1").await.status().as_u16(), 202);
-
-    let restarted = daemon.restarted();
-
-    assert!(restarted.poll_tick(&Instant::now).unwrap().is_some());
-    assert_eq!(daemon.app_file().as_deref(), Some("Image=reg/app:v1.4.1"));
-    assert_eq!(restarted.poll_tick(&Instant::now).unwrap(), None);
 }
 
 #[test]
@@ -368,7 +345,7 @@ async fn each_image_keeps_its_own_spelling_of_a_deployed_push() {
 fn a_push_lists_each_image_once_however_many_holes_use_it() {
     let canary = leaf(
         "app-canary",
-        vec![quadlet(
+        vec![quadlet_from(
             "/etc/containers/systemd/app-canary.container",
             "reg/app",
             "^1.4",

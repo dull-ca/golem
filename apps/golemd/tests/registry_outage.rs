@@ -5,8 +5,10 @@ use golemd::fake_reconciler::FakeReconciler;
 use golemd::foreman::{Foreman, POLL_TICK};
 use golemd::planroom::{MemoryPlanRoom, PlanRoom};
 use golemd::testing::{foreman_over, FakeRegistry};
-use scroll_format::testing::{branch, file, leaf, manifest_bytes, pushed_image_tag, service};
-use scroll_format::{Chunk, Scroll, Text};
+use scroll_format::testing::{
+    branch, leaf, manifest_bytes, pushed_with_placeholder_token, quadlet_from, service,
+};
+use scroll_format::Scroll;
 
 const IMAGES: [&str; 4] = ["reg/app", "reg/api", "reg/db", "reg/old"];
 
@@ -14,12 +16,11 @@ fn pushed_unit(name: &str, image: &str, range: &str, hook: &str) -> Scroll {
     leaf(
         name,
         vec![
-            file(
+            quadlet_from(
                 &format!("/etc/containers/systemd/{name}.container"),
-                Text::composed(vec![
-                    Chunk::Lit(format!("Image={image}:")),
-                    pushed_image_tag(image, range, hook),
-                ]),
+                image,
+                range,
+                pushed_with_placeholder_token(hook),
             ),
             service(&format!("{name}.service")),
         ],

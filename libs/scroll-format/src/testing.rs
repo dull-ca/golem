@@ -64,11 +64,15 @@ pub fn image_tag(image: &str, range: &str) -> Chunk {
 }
 
 pub fn pushed_image_tag(image: &str, range: &str, hook: &str) -> Chunk {
+    image_tag_from(image, range, pushed_with_placeholder_token(hook))
+}
+
+pub fn pushed_with_placeholder_token(hook: &str) -> TagSource {
     let placeholder_token = Secret::Sealed {
         key_id: "fleet-2026".into(),
         ciphertext: vec![1, 2, 3],
     };
-    image_tag_from(image, range, pushed_by(hook, placeholder_token))
+    pushed_by(hook, placeholder_token)
 }
 
 pub fn pushed_by(hook: &str, token: Secret) -> TagSource {
@@ -87,14 +91,22 @@ pub fn image_tag_from(image: &str, range: &str, source: TagSource) -> Chunk {
 }
 
 pub fn image_line(image: &str, range: &str) -> Text {
+    image_line_from(image, range, TagSource::Registry)
+}
+
+pub fn image_line_from(image: &str, range: &str, source: TagSource) -> Text {
     Text::composed(vec![
         Chunk::Lit(format!("Image={image}:")),
-        image_tag(image, range),
+        image_tag_from(image, range, source),
     ])
 }
 
 pub fn quadlet(path: &str, image: &str, range: &str) -> Glyph {
-    file(path, image_line(image, range))
+    quadlet_from(path, image, range, TagSource::Registry)
+}
+
+pub fn quadlet_from(path: &str, image: &str, range: &str, source: TagSource) -> Glyph {
+    file(path, image_line_from(image, range, source))
 }
 
 pub fn quadlet_path(name: &str) -> String {
